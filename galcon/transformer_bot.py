@@ -192,6 +192,7 @@ def extract_galcon_features_from_cpp(
     feature_version: int = 1,
     need_heuristic: bool = False,
     planets_pair: Optional[Tuple[List[int], List[Planet]]] = None,
+    timeline_horizon: int = GALCON_TIMELINE_HORIZON,
 ) -> Tuple[Optional[EncodedGalconState], float, bool]:
     """Zero-copy feature extraction + optional C++ heuristic eval directly from ``FastGalconCppSim``.
 
@@ -203,7 +204,7 @@ def extract_galcon_features_from_cpp(
         if need_heuristic and cpp_sim.done:
             return None, cpp_sim.evaluate_heuristic(player, 24), True
         res = extract_features_fast_c_from_cpp(
-            cpp_sim, player, GALCON_TIMELINE_HORIZON, feature_version, PRODUCTION_DIVISOR
+            cpp_sim, player, int(timeline_horizon), feature_version, PRODUCTION_DIVISOR
         )
         if res is not None:
             my_arrs, en_arrs, po_all, ps_all, pf, tf, ef, legal, owned_mask, safe_surplus, done = res
@@ -231,7 +232,7 @@ def extract_galcon_features_from_cpp(
     h_val = evaluate_galcon_state(r_sum, player) if need_heuristic else 0.0
     if need_heuristic and r_sum.done:
         return None, h_val, True
-    enc = extract_galcon_features(r_sum, player, feature_version=feature_version)
+    enc = extract_galcon_features(r_sum, player, feature_version=feature_version, timeline_horizon=timeline_horizon)
     return enc, h_val, r_sum.done
 
 
@@ -241,8 +242,14 @@ def extract_galcon_features(
     *,
     feature_version: int = 1,
     _use_fast_c: bool = True,
+    timeline_horizon: int = GALCON_TIMELINE_HORIZON,
 ) -> EncodedGalconState:
-    """Extract lossless, scale-invariant entity + arrival-timeline + edge features for Galcon."""
+    """Extract lossless, scale-invariant entity + arrival-timeline + edge features for Galcon.
+
+    ``timeline_horizon`` sets the arrival-timeline length ``H`` (20 for Gen 2-5 checkpoints; larger values give
+    Large-map models visibility past 20-tick home-to-home ETAs).
+    """
+    H = int(timeline_horizon)
     planets = sorted(sim.planets.values(), key=lambda p: p.id)[:GALCON_MAX_PLANETS]
     n = len(planets)
     planet_ids = [p.id for p in planets]
@@ -255,7 +262,7 @@ def extract_galcon_features(
             planet_ids=[],
             planets=[],
             planet_feats=np.zeros((0, p_dim), dtype=np.float32),
-            timeline_feats=np.zeros((0, GALCON_TIMELINE_HORIZON, GALCON_TIMELINE_DIM), dtype=np.float32),
+            timeline_feats=np.zeros((0, H, GALCON_TIMELINE_DIM), dtype=np.float32),
             edge_feats=np.zeros((0, 0, e_dim), dtype=np.float32),
             legal_edges=np.zeros((0, 0), dtype=bool),
             owned_mask=np.zeros((0,), dtype=bool),
@@ -266,7 +273,7 @@ def extract_galcon_features(
 
     if _use_fast_c and HAS_FAST_C and len(sim.planets) <= GALCON_MAX_PLANETS:
         res_c = extract_features_fast_c(
-            sim, planets, player, GALCON_TIMELINE_HORIZON, feature_version, PRODUCTION_DIVISOR
+            sim, planets, player, H, feature_version, PRODUCTION_DIVISOR
         )
         if res_c is not None:
             my_arrs, en_arrs, po_all, ps_all, pf, tf, ef, legal, owned_mask, safe_surplus = res_c
@@ -306,9 +313,7 @@ def extract_galcon_features(
     prod_ratio = (my_tot_prod - en_tot_prod) / max(40.0, my_tot_prod + en_tot_prod)
     step_prog = min(1.0, float(sim.tick) / max(1.0, float(sim.max_ticks)))
 
-    my_arrs, en_arrs, po_all, ps_all = project_all_planet_futures(
-        sim, planets, player, horizon=GALCON_TIMELINE_HORIZON
-    )
+    my_arrs, en_arrs, po_all, ps_all = project_all_planet_futures(sim, planets, player, horizon=H)
     futures = [(my_arrs[i], en_arrs[i], po_all[i], ps_all[i]) for i in range(n)]
 
     # Vectorized exact pairwise ETA matrix (N, N) matching sim.planet_eta_ticks bit-for-bit
@@ -407,7 +412,7 @@ def extract_galcon_features(
         pf[:, 21] = rush_threat
 
     # Vectorized timeline features (N, H, 8)
-    tf = np.empty((n, GALCON_TIMELINE_HORIZON, GALCON_TIMELINE_DIM), dtype=np.float32)
+    tf = np.empty((n, H, GALCON_TIMELINE_DIM), dtype=np.float32)
     tf[:, :, 0] = np.log1p(my_arrs) / 5.0
     tf[:, :, 1] = np.log1p(en_arrs) / 5.0
     tf[:, :, 2] = (po_all > 0.0).astype(np.float32)
@@ -416,18 +421,18 @@ def extract_galcon_features(
     tf[:, :, 5] = np.log1p(np.maximum(0.0, ps_all)) / 5.5
     tf[:, 0, 6] = 0.0
     tf[:, 1:, 6] = (po_all[:, 1:] != po_all[:, :-1]).astype(np.float32)
-    tf[:, :, 7] = (np.arange(GALCON_TIMELINE_HORIZON, dtype=np.float32) / float(GALCON_TIMELINE_HORIZON))[None, :]
+    tf[:, :, 7] = (np.arange(H, dtype=np.float32) / float(H))[None, :]
 
     # Vectorized D4-invariant edge features (N, N, e_dim)
     legal = ~np.eye(n, dtype=bool)
-    t_idx = np.clip(etas.astype(np.int64) - 1, 0, GALCON_TIMELINE_HORIZON - 1)  # (N, N)
+    t_idx = np.clip(etas.astype(np.int64) - 1, 0, H - 1)  # (N, N)
     j_grid = np.broadcast_to(np.arange(n)[None, :], (n, n))
     owner_eta = po_all[j_grid, t_idx]  # (N, N)
     ships_eta = ps_all[j_grid, t_idx]  # (N, N)
     prod_rate_j = (prods64 / PRODUCTION_DIVISOR).astype(np.float32)[None, :]  # (1, N)
     extra = np.where(
         owner_eta < 0.0,
-        prod_rate_j * float(sim.tick_dt) * np.maximum(0.0, etas - float(GALCON_TIMELINE_HORIZON)),
+        prod_rate_j * float(sim.tick_dt) * np.maximum(0.0, etas - float(H)),
         0.0,
     ).astype(np.float32)
     need = ships_eta + extra + 1.5
@@ -706,7 +711,7 @@ def pad_galcon_state(enc: EncodedGalconState) -> Dict[str, np.ndarray]:
         GALCON_EDGE_DIM_V2 if enc.feature_version >= 2 else GALCON_EDGE_DIM
     )
     pf = np.zeros((GALCON_MAX_PLANETS, p_dim), dtype=np.float32)
-    tf = np.zeros((GALCON_MAX_PLANETS, GALCON_TIMELINE_HORIZON, GALCON_TIMELINE_DIM), dtype=np.float32)
+    tf = np.zeros((GALCON_MAX_PLANETS, enc.timeline_feats.shape[1], GALCON_TIMELINE_DIM), dtype=np.float32)
     ef = np.zeros((GALCON_MAX_PLANETS, GALCON_MAX_PLANETS, e_dim), dtype=np.float32)
     le = np.zeros((GALCON_MAX_PLANETS, GALCON_MAX_PLANETS), dtype=bool)
     om = np.zeros((GALCON_MAX_PLANETS,), dtype=bool)
@@ -998,6 +1003,7 @@ def load_galcon_model_from_checkpoint(
     """
     ckpt = torch.load(str(checkpoint_path), map_location=device, weights_only=False)
     cfg = dict(ckpt.get("model_config", {}))
+    t_hor = int(cfg.pop("timeline_horizon", ckpt.get("timeline_horizon", GALCON_TIMELINE_HORIZON)))
     model_cls = cfg.pop("model_class", None) or ckpt.get("model_class")
     has_redir = bool(ckpt.get("has_trained_redir", False))
     sd = ckpt["model_state_dict"]
@@ -1023,6 +1029,7 @@ def load_galcon_model_from_checkpoint(
         model.has_trained_multi_send = bool(ckpt.get("has_trained_multi_send", True))
         model.use_canonical_d4_trained = bool(ckpt.get("use_canonical_d4", True))
         model.eval()
+        model.timeline_horizon = t_hor
         return model, fv, has_redir
 
     if model_cls == "GalconPlanetTransformer" or "redir_dim" in cfg or any(
@@ -1045,6 +1052,7 @@ def load_galcon_model_from_checkpoint(
         model.has_trained_multi_send = bool(ckpt.get("has_trained_multi_send", has_ms))
         model.use_canonical_d4_trained = bool(ckpt.get("use_canonical_d4", False))
         model.eval()
+        model.timeline_horizon = t_hor
         return model, fv, has_redir
 
     fv = 2 if int(cfg.get("planet_dim", 18)) >= 22 else 1
@@ -1054,6 +1062,7 @@ def load_galcon_model_from_checkpoint(
     model.has_trained_multi_send = False
     model.use_canonical_d4_trained = False
     model.eval()
+    model.timeline_horizon = t_hor
     return model, fv, False
 
 
@@ -1097,6 +1106,7 @@ class GalconTransformerAgent:
         self.model, self.feature_version, self.has_trained_redir = load_galcon_model_from_checkpoint(
             checkpoint_path, device=self.device
         )
+        self.timeline_horizon = int(getattr(self.model, "timeline_horizon", GALCON_TIMELINE_HORIZON))
         if contempt is not None and hasattr(self.model, "contempt"):
             self.model.contempt = float(contempt)
         self.has_trained_multi_send = bool(getattr(self.model, "has_trained_multi_send", False))
@@ -1160,7 +1170,7 @@ class GalconTransformerAgent:
             tf_b = enc.timeline_feats[None]
             ef_b = enc.edge_feats[None]
         else:
-            tf_b = np.broadcast_to(enc.timeline_feats[None], (k_b, n, GALCON_TIMELINE_HORIZON, GALCON_TIMELINE_DIM)).copy()
+            tf_b = np.broadcast_to(enc.timeline_feats[None], (k_b, n, enc.timeline_feats.shape[1], GALCON_TIMELINE_DIM)).copy()
             ef_b = np.broadcast_to(enc.edge_feats[None], (k_b, n, n, enc.edge_feats.shape[-1])).copy()
 
         pf_t = torch.from_numpy(pf_b).to(self.device)
@@ -1457,7 +1467,7 @@ class GalconTransformerAgent:
 
     @torch.inference_mode()
     def act(self, sim: GalconSim, player: int) -> List[Order]:
-        enc = extract_galcon_features(sim, player, feature_version=self.feature_version)
+        enc = extract_galcon_features(sim, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon)
         if not enc.planet_ids or not np.any(enc.owned_mask):
             return []
         redir_enc = (
@@ -1527,6 +1537,8 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
         opp_stream_pct: int = 100,
         opp_model_path: Optional[str | Path] = None,
         opp_model_threshold: float = 0.50,
+        large_checkpoint_path: Optional[str | Path] = None,
+        large_min_planets: int = 22,
         contempt: Optional[float] = None,
         use_cpp_search: Optional[bool] = None,
         use_fast_infer: bool = True,
@@ -1577,6 +1589,42 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                 device=device,
             )
             if opp_model_path
+            else None
+        )
+        # Optional map-size routing: on maps with >= ``large_min_planets`` planets, delegate the whole search to a
+        # second agent (e.g. an H=32-timeline Large specialist) built with the same search settings.
+        self.large_min_planets = int(large_min_planets)
+        self._large_agent: Optional["GalconSearchTransformerAgent"] = (
+            GalconSearchTransformerAgent(
+                large_checkpoint_path,
+                launch_threshold=launch_threshold,
+                redir_threshold=redir_threshold,
+                multi_send_threshold=multi_send_threshold,
+                use_d4_tta=use_d4_tta,
+                use_d4_canonical=use_d4_canonical,
+                rollout_horizon=rollout_horizon,
+                num_plies=num_plies,
+                time_budget_sec=time_budget_sec,
+                neural_value_weight=neural_value_weight,
+                reactive_mid_ply=reactive_mid_ply,
+                opponent_adaptive=opponent_adaptive,
+                adversarial_search=adversarial_search,
+                enable_rescue_snipe=enable_rescue_snipe,
+                enable_opp_direct_rush=enable_opp_direct_rush,
+                enable_def_stream=enable_def_stream,
+                enable_opening_def_guard=enable_opening_def_guard,
+                prior_bonus=prior_bonus,
+                opp_stream_every=opp_stream_every,
+                opp_stream_pct=opp_stream_pct,
+                opp_model_path=opp_model_path,
+                opp_model_threshold=opp_model_threshold,
+                contempt=contempt,
+                use_cpp_search=use_cpp_search,
+                use_fast_infer=use_fast_infer,
+                num_threads=num_threads,
+                device=device,
+            )
+            if large_checkpoint_path
             else None
         )
         self.use_cpp_search = bool(HAS_FAST_SIM_CPP) if use_cpp_search is None else bool(use_cpp_search and HAS_FAST_SIM_CPP)
@@ -2353,9 +2401,9 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
         if not opp_enc.planet_ids or not np.any(opp_enc.owned_mask):
             return []
         if self.use_multi_send and self.has_trained_multi_send and oms_p is not None and oms_f is not None:
-            if self._opp_agent is not None:
+            if self._opp_agent is not None and self.opp_model_threshold > 0.0:
                 thr = self.opp_model_threshold
-            else:
+            else:  # classic adaptive rule (also used with an opp model when opp_model_threshold <= 0)
                 thr = max(0.32, self.multi_send_threshold - (0.08 if self._opp_multi_send_ema >= 0.30 else 0.0))
             return self._decode_multi_send_orders(
                 sim, opp_enc, oms_p, oms_f, threshold=thr, include_redirects=False
@@ -2399,7 +2447,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                 if rem > 0:
                     work_cpp.step_n_ticks(rem)
                 enc_i, h_i, d_i = extract_galcon_features_from_cpp(
-                    work_cpp, player, feature_version=self.feature_version, need_heuristic=True
+                    work_cpp, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon, need_heuristic=True
                 )
                 h_vals.append(h_i)
                 done_flags.append(d_i)
@@ -2418,7 +2466,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                 done_flags.append(r_sim.done)
                 if not r_sim.done:
                     pos.append(loc_i)
-                    encs.append(extract_galcon_features(r_sim, player, feature_version=self.feature_version))
+                    encs.append(extract_galcon_features(r_sim, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon))
         nn_vals = self._batch_evaluate_leaves(encs)
         nn_map = {p_i: float(nn_vals[idx_l]) for idx_l, p_i in enumerate(pos)}
         out_sc = [
@@ -2436,10 +2484,15 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
         player: int,
     ) -> Tuple[List[Order], List[List[Order]], List[float], float]:
         """Run batched opponent-adaptive reactive lookahead search and return ``(best_plan, candidates, scores, best_score)``."""
+        if self._large_agent is not None and len(sim.planets) >= self.large_min_planets:
+            res = self._large_agent.act_with_search_info(sim, player)
+            self._last_root_ms_probs = getattr(self._large_agent, "_last_root_ms_probs", None)
+            self._last_root_val = getattr(self._large_agent, "_last_root_val", float(res[3]))
+            return res
         t0 = time.perf_counter()
         if self.opponent_adaptive:
             self._update_opp_profile(sim, player)
-        enc = extract_galcon_features(sim, player, feature_version=self.feature_version)
+        enc = extract_galcon_features(sim, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon)
         n = len(enc.planet_ids)
         if n == 0 or not np.any(enc.owned_mask):
             return [], [], [], 0.0
@@ -2453,7 +2506,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
         )
         opp = 2 if player == 1 else 1
         d4_root = (not self.use_d4_canonical) and self.use_d4_tta
-        opp_enc = extract_galcon_features(sim, opp, feature_version=self.feature_version)
+        opp_enc = extract_galcon_features(sim, opp, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon)
         opp_pred_cached: Optional[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]] = None
         if (not d4_root) and opp_enc.planet_ids and np.any(opp_enc.owned_mask) and len(opp_enc.planet_ids) == n:
             (probs, mean_fracs, root_val, redir_probs, ms_probs, ms_fracs), opp_pred_cached = self._predict_root_pair(
@@ -2759,10 +2812,10 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                             live_sums.append(None)
                             p_pair = r_c.read_planets_light()
                             p_enc_i, _, _ = extract_galcon_features_from_cpp(
-                                r_c, player, feature_version=self.feature_version, planets_pair=p_pair
+                                r_c, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon, planets_pair=p_pair
                             )
                             o_enc_i, _, _ = extract_galcon_features_from_cpp(
-                                r_c, opp, feature_version=self.feature_version, planets_pair=p_pair
+                                r_c, opp, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon, planets_pair=p_pair
                             )
                             assert p_enc_i is not None and o_enc_i is not None
                             mid_encs.append(p_enc_i)
@@ -2770,8 +2823,8 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                         else:
                             r_sum = r_c.to_summary_sim()
                             live_sums.append(r_sum)
-                            mid_encs.append(extract_galcon_features(r_sum, player, feature_version=self.feature_version))
-                            mid_encs.append(extract_galcon_features(r_sum, opp, feature_version=self.feature_version))
+                            mid_encs.append(extract_galcon_features(r_sum, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon))
+                            mid_encs.append(extract_galcon_features(r_sum, opp, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon))
                     m_probs, m_fracs, _, m_msp, m_msf = self._batch_forward_policy_and_val(
                         mid_encs, need_value=False, ms_only=using_ms
                     )
@@ -2814,7 +2867,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                 # Leaf evaluation: ONE batched forward pass across all non-terminal leaves
                 for idx, r_cpp in enumerate(rolls_cpp):
                     l_enc, l_h, l_done = extract_galcon_features_from_cpp(
-                        r_cpp, player, feature_version=self.feature_version, need_heuristic=True
+                        r_cpp, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon, need_heuristic=True
                     )
                     h_vals.append(l_h)
                     done_flags.append(l_done)
@@ -2846,8 +2899,8 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                         break
                     mid_encs = []
                     for i in live_indices:
-                        mid_encs.append(extract_galcon_features(rolls[i], player, feature_version=self.feature_version))
-                        mid_encs.append(extract_galcon_features(rolls[i], opp, feature_version=self.feature_version))
+                        mid_encs.append(extract_galcon_features(rolls[i], player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon))
+                        mid_encs.append(extract_galcon_features(rolls[i], opp, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon))
                     m_probs, m_fracs, _, m_msp, m_msf = self._batch_forward_policy_and_val(
                         mid_encs, need_value=False, ms_only=using_ms
                     )
@@ -2892,7 +2945,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                     done_flags.append(roll.done)
                     if not roll.done:
                         leaf_pos.append(idx)
-                        leaf_encs.append(extract_galcon_features(roll, player, feature_version=self.feature_version))
+                        leaf_encs.append(extract_galcon_features(roll, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon))
 
             nn_vals = self._batch_evaluate_leaves(leaf_encs)
             nn_map = {pos: float(nn_vals[i]) for i, pos in enumerate(leaf_pos)}
@@ -2928,7 +2981,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                         if rem_adv > 0:
                             work_cpp.step_n_ticks(rem_adv)
                         a_enc, a_h, a_done = extract_galcon_features_from_cpp(
-                            work_cpp, player, feature_version=self.feature_version, need_heuristic=True
+                            work_cpp, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon, need_heuristic=True
                         )
                         adv_h.append(a_h)
                         adv_done.append(a_done)
@@ -2947,7 +3000,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                         adv_done.append(r_adv.done)
                         if not r_adv.done:
                             adv_pos.append(loc_i)
-                            adv_encs.append(extract_galcon_features(r_adv, player, feature_version=self.feature_version))
+                            adv_encs.append(extract_galcon_features(r_adv, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon))
                 adv_nn = self._batch_evaluate_leaves(adv_encs)
                 adv_nn_map = {pos: float(adv_nn[idx_l]) for idx_l, pos in enumerate(adv_pos)}
                 for loc_i, cand_i in enumerate(top_k):
@@ -3280,7 +3333,7 @@ class EnsembleGalconSearchAgent(GalconSearchTransformerAgent):
     @torch.inference_mode()
     def act_pure(self, sim: GalconSim, player: int) -> List[Order]:
         """Pure ensemble forward pass without multi-ply search."""
-        enc = extract_galcon_features(sim, player, feature_version=self.feature_version)
+        enc = extract_galcon_features(sim, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon)
         if not enc.planet_ids or not np.any(enc.owned_mask):
             return []
         redir_enc = (

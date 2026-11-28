@@ -208,6 +208,7 @@ from galcon.heuristic_bot import (
 from galcon.sim import GalconSim, Order, RedirOrder, SendOrder, evaluate_galcon_state
 from galcon.transformer_bot import (
     GALCON_MAX_PLANETS,
+    GALCON_TIMELINE_HORIZON,
     GALCON_REDIR_DIM,
     GalconPlanetTransformer,
     EnsembleGalconSearchAgent,
@@ -2639,6 +2640,7 @@ def _gen4_ei_worker(
     act_every: int = 2,
     compact_map_prob: float = 0.0,
     league_opp_strs: Tuple[str, ...] = (),
+    student_horizon: int = GALCON_TIMELINE_HORIZON,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
     torch.set_num_threads(1)
     return collect_gen4_multisend_ei_dataset(
@@ -2657,6 +2659,7 @@ def _gen4_ei_worker(
         filter_draw_policy=filter_draw_policy,
         act_every=act_every,
         workers=1,
+        student_horizon=student_horizon,
     )
 
 
@@ -2687,6 +2690,7 @@ def collect_gen4_multisend_ei_dataset(
     filter_draw_policy: bool = False,
     act_every: int = 2,
     workers: int = 1,
+    student_horizon: int = GALCON_TIMELINE_HORIZON,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
     """Collect winning/drawing multi-send trajectories from our Opponent-Adaptive Reactive Search.
 
@@ -2697,6 +2701,7 @@ def collect_gen4_multisend_ei_dataset(
     When ``filter_draw_policy=True``, boss stalemate draws still supervise the value & aux heads while
     masking passive draw trajectories from policy updates.
     Set ``act_every=1`` to play full-speed 1-tick tournament cadence (recording alternating even/odd ticks).
+    ``student_horizon`` sets the recorded timeline length (the teacher Search still plays with its own horizon).
     """
     act_every = max(1, int(act_every))
     league_strs = tuple(str(Path(p).resolve()) for p in (league_opp_ckpts or ()) if Path(p).is_file())
@@ -2729,6 +2734,7 @@ def collect_gen4_multisend_ei_dataset(
                     act_every,
                     compact_map_prob,
                     league_strs,
+                    int(student_horizon),
                 )
                 for idx, cnt in enumerate(shards)
             ]
@@ -2950,7 +2956,7 @@ def collect_gen4_multisend_ei_dataset(
                     rec_tick = (act_every >= 2) or (sim.tick <= 12) or (sim.tick % 2 == (g % 2))
                     for pid in search_pids:
                         ag = search_ag if (is_selfplay or pid == our_pid or league_opp is None) else league_opp
-                        enc = extract_galcon_features(sim, pid, feature_version=2)
+                        enc = extract_galcon_features(sim, pid, feature_version=2, timeline_horizon=student_horizon)
                         so, ss = _snapshot_planet_state(sim, enc.planet_ids, pid)
                         snaps_by_p[pid].append((sim.tick, so, ss))
                         best_plan, _, _, best_sc = ag.act_with_search_info(sim, pid)
@@ -3458,6 +3464,7 @@ def train_gen4_multisend_supervised(
                     "has_trained_redir": True,
                     "has_trained_multi_send": True,
                     "use_canonical_d4": True,
+                    "timeline_horizon": int(data["timeline_feats"].shape[2]),
                     "val_ms_bce": v_bce,
                     "val_v_loss": v_vloss,
                 },
@@ -5532,6 +5539,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compact-map-prob", type=float, default=0.0, help="Fraction of compact 6pl 200x200 arenas (when >0, balances Standard/Large/Compact).")
     parser.add_argument("--league-opps", default="", help="Optional comma-separated neural Search opponent checkpoints (gen4_ei: dual-recorded Search league games; gen4_ppo: fixed never-pruned sparring snapshots).")
     parser.add_argument("--league-share", type=float, default=0.25, help="gen4_ppo: fraction of pairs per iteration played vs --league-opps checkpoints.")
+    parser.add_argument("--timeline-horizon", type=int, default=GALCON_TIMELINE_HORIZON, help="gen4_ei: arrival-timeline length H recorded for the student (Gen 5 checkpoints use 20; the timeline conv is H-agnostic so H=32 warm-starts).")
     parser.add_argument("--imit-window", type=int, default=8, help="boss_imit: aggregate the boss's actual sends over this many ticks into each target.")
     parser.add_argument("--snapshot-every", type=int, default=0, help="gen4_ppo: also save <out>_itNN.pt every N iterations (0=off).")
     parser.add_argument("--kl-coef", type=float, default=0.030)
@@ -5691,6 +5699,7 @@ def main(argv: list[str] | None = None) -> int:
                 filter_draw_policy=args.filter_draws,
                 act_every=args.act_every,
                 workers=args.workers,
+                student_horizon=args.timeline_horizon,
             )
             if args.save_ei_npz and fresh_data:
                 save_ei_dataset_npz(args.save_ei_npz, fresh_data)

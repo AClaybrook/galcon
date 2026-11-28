@@ -3932,3 +3932,62 @@ def test_wave26_boss_imit_targets_and_search_opp_model(tmp_path):
         orders = ag.act(sim, 1)
         sim.step({1: orders, 2: []})
     assert calls, "opponent model was never consulted"
+
+
+def test_wave27_timeline_horizon_features_and_checkpoint(tmp_path):
+    """H=32 timelines agree across Python/C/C++ extractors, default stays 20, and checkpoints carry their horizon."""
+    from galcon.fast_sim_cpp import HAS_FAST_SIM_CPP, FastGalconCppSim
+    from galcon.gen5_model import build_galcon_gen5_transformer
+    from galcon.transformer_bot import (
+        GALCON_TIMELINE_HORIZON,
+        GalconSearchTransformerAgent,
+        extract_galcon_features,
+        extract_galcon_features_from_cpp,
+        pad_galcon_state,
+    )
+
+    sim = GalconSim.create(seed=2701, num_planets=24, width=560.0, height=340.0, max_ticks=240, symmetric=False)
+    for _ in range(12):
+        sim.step({})
+    assert extract_galcon_features(sim, 1, feature_version=2).timeline_feats.shape[1] == GALCON_TIMELINE_HORIZON == 20
+    a = extract_galcon_features(sim, 1, feature_version=2, timeline_horizon=32)
+    b = extract_galcon_features(sim, 1, feature_version=2, timeline_horizon=32, _use_fast_c=False)
+    assert a.timeline_feats.shape[1:] == (32, 8)
+    for x, y in ((a.timeline_feats, b.timeline_feats), (a.planet_feats, b.planet_feats), (a.edge_feats, b.edge_feats)):
+        assert np.abs(x - y).max() < 1e-5
+    if HAS_FAST_SIM_CPP:
+        c, _, _ = extract_galcon_features_from_cpp(FastGalconCppSim.from_sim(sim), 1, feature_version=2, timeline_horizon=32)
+        assert c is not None and np.abs(c.timeline_feats - a.timeline_feats).max() < 1e-5
+    assert pad_galcon_state(a)["timeline_feats"].shape[1] == 32
+
+    m = build_galcon_gen5_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64, edge_hidden=8, num_val_queries=2, dropout=0.0).eval()
+    base = {"model_config": m.config, "model_state_dict": m.state_dict(), "has_trained_redir": True, "has_trained_multi_send": True, "use_canonical_d4": True}
+    torch.save(base, tmp_path / "h20.pt")
+    torch.save({**base, "timeline_horizon": 32}, tmp_path / "h32.pt")
+    assert GalconSearchTransformerAgent(tmp_path / "h20.pt", use_d4_tta=False).timeline_horizon == 20
+    ag = GalconSearchTransformerAgent(tmp_path / "h32.pt", use_d4_tta=False, time_budget_sec=2.0)
+    assert ag.timeline_horizon == 32
+    for _ in range(3):  # full search path (root, plies, leaves) runs on 32-step timelines
+        sim.step({1: ag.act(sim, 1), 2: []})
+
+
+def test_wave27_large_map_routing(tmp_path):
+    """large_checkpoint_path routes >= large_min_planets maps to the Large specialist and leaves smaller maps alone."""
+    from galcon.gen5_model import build_galcon_gen5_transformer
+    from galcon.transformer_bot import GalconSearchTransformerAgent
+
+    m = build_galcon_gen5_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64, edge_hidden=8, num_val_queries=2, dropout=0.0).eval()
+    base = {"model_config": m.config, "model_state_dict": m.state_dict(), "has_trained_redir": True, "has_trained_multi_send": True, "use_canonical_d4": True}
+    torch.save(base, tmp_path / "std.pt")
+    torch.save({**base, "timeline_horizon": 32}, tmp_path / "lg.pt")
+    ag = GalconSearchTransformerAgent(tmp_path / "std.pt", use_d4_tta=False, large_checkpoint_path=tmp_path / "lg.pt", time_budget_sec=2.0)
+    assert ag.timeline_horizon == 20 and ag._large_agent is not None and ag._large_agent.timeline_horizon == 32
+    calls = []
+    inner = ag._large_agent.act_with_search_info
+    ag._large_agent.act_with_search_info = lambda sim, p: (calls.append(len(sim.planets)), inner(sim, p))[1]
+    small = GalconSim.create(seed=2702, num_planets=18, width=400.0, height=240.0, max_ticks=200, symmetric=True)
+    big = GalconSim.create(seed=2702, num_planets=24, width=560.0, height=340.0, max_ticks=240, symmetric=False)
+    ag.act(small, 1)
+    assert calls == []
+    ag.act(big, 1)
+    assert calls == [24] and ag._last_root_ms_probs is not None
