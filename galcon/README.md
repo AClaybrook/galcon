@@ -2,6 +2,20 @@
 
 A competitive, self-contained Galcon AI stack featuring our **Gen 5 Edge-Gated Residual-Edge WDL Transformer** ([`galcon/gen5_model.py`](gen5_model.py), `2.93M` params + fused TorchScript [`FastGen5Infer`](gen5_model.py)), **`esparano`'s real Galcon 2 C++ multi-ship physics simulator** ([`galcon/sim_core.cpp`](sim_core.cpp)), Phil Hassey's official **`gbots`** protocol, and zero-copy head-to-head benchmarking against Evan Sparano's (`esparano/GalconModVault`) unmodified Lua tournament bots (`Sparky v1.6`, `Waffle3z-GA / bots_waffle3z_optimized`, & `EsparanBot v0.2`) via [`galcon/lua_bridge.py`](lua_bridge.py).
 
+## Wave 27 — H=32 Timeline Large-Map Retrain + Size Routing (NOT promoted; plumbing landed, `w25_search` stays champion)
+- **New, defaults unchanged:**
+  - `extract_galcon_features*(..., timeline_horizon=H)`: Python, C99 and C++ extractors agree to `2.4e-7` at H=32.
+  - Checkpoints carry `timeline_horizon` (default 20) and agents pick it up automatically.
+  - `train.py --stage gen4_ei --timeline-horizon 32` records H=32 student features while the H=20 teacher plays. The Gen 5 timeline conv + pooling is H-agnostic, so `w24` warm-starts with no architecture change.
+  - `GalconSearchTransformerAgent(large_checkpoint_path=..., large_min_planets=22)` routes Large maps to a specialist (spec: `search:checkpoints/galcon_gen5_w24.pt?large_checkpoint_path=checkpoints/galcon_gen5_w27_lg.pt`).
+- **Data:** 480 `w25_search` EI games at 45/40/15 Large/Std/Compact vs `w21`/`w19`/Sparky/Waffle, giving 50,229 H=32 states (4 sequential 120-game chunks; a single 480-game run OOM'd at ~10 GB).
+- **Recipe matters more than H:**
+  - `lr 2e-4 x 6 ep` collapsed Search to `56.6%` Elo-Wtd.
+  - `lr 5e-5 x 3 ep` (`w27_lg`): Search `71.5%` Elo-Wtd / `71.9%` total (baseline `76.25 / 73.1`); Pure `60.6%` vs `56.0%` for its `w24` init.
+  - Dedicated 96-game Large screen vs Sparky + Waffle: `w27_lg` **`51.0%`** vs `w25_search` `43.8%` (Sparky `37.5` vs `29.2`, Waffle `64.6` vs `58.3`).
+- **3-ladder gate (24 g/pair) for routed `w27_search`:** Overall `1889.0` vs `w25_search` `1912.1`; Large24 `1811.0` vs `1801.5` (**+9.5**); Std18 `1908.1` vs `1959.1`; Compact6 `1948.0` vs `1975.8`.
+- **Ladder-noise finding:** on Compact and Standard, `w27_search` *is* `w25_search` (routing only kicks in at 22+ planets), yet it landed `−51` / `−28` Elo below it. A `--resume` catch-up (~8 pairs × 24 g) can't resolve per-size differences under ~50 Elo, and the `+15 Overall` promotion bar sits inside that noise. Future gates should compare candidates on the affected map size with many more paired games vs a fixed panel.
+
 ## Wave 26 — Search Opponent-Model Study (NOT promoted; tooling landed, `w25_search` stays champion)
 - **Diagnosis ([`scripts/galcon_opp_model_diag.py`](../scripts/galcon_opp_model_diag.py), 24 games vs Sparky/Waffle on Std18 + Large24):** Search's root opponent reply (self-mirror multi-send prior) predicts `1.5–3.1` sends/tick and `4–14` ships in one burst, while the bosses actually send `0.3–0.8`/tick, streaming `9–22` ships per 10 ticks. Only `5–14%` of predicted (src, dst) pairs are played that tick (`24–35%` within 10 ticks).
 - **New, all off by default:**
