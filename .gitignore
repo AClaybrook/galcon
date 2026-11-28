@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.venv/
+venv/
+
+# External Lua bots (scripts/fetch_lua_bots.sh)
+external
+
+# Training outputs: only promoted / ladder-roster checkpoints are committed.
+# Snapshots, EI datasets and logs are regenerable; publish large artifacts as Release assets.
+outputs/
+runs/
+*.npz
+*.log
+checkpoints/*
+!checkpoints/galcon_gen3_champion.pt
+!checkpoints/galcon_gen4_ppo_s2.pt
+!checkpoints/galcon_gen5_w18.pt
+!checkpoints/galcon_gen5_w18_pure.pt
+!checkpoints/galcon_gen5_w19.pt
+!checkpoints/galcon_gen5_w20.pt
+!checkpoints/galcon_gen5_w20_pure.pt
+!checkpoints/galcon_gen5_w21.pt
+!checkpoints/galcon_gen5_w21_pure.pt
+!checkpoints/galcon_gen5_w24.pt
+!checkpoints/galcon_gen5_w24_pure.pt
+!checkpoints/galcon_wave14_kd.pt
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
