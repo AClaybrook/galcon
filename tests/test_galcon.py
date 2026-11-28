@@ -3843,3 +3843,92 @@ def test_wave24_gen4_ppo_league_opps_schedule_and_cli(tmp_path, capsys):
     with pytest.raises(FileNotFoundError):
         main(["--stage", "gen4_ppo", "--resume", str(ckpts["hero"]), "--gen2-anchor", "", "--league-opps", str(tmp_path / "missing.pt"),
               "--ppo-iters", "1", "--mirror-pairs", "1", "--redir-npz", str(tmp_path / "none.npz"), "--out", str(out)])
+
+
+def test_wave26_spec_kwargs_and_rollout_opp_stream(tmp_path):
+    """search:/pure: specs accept ?key=val agent options; opp_stream re-issues opponent sends every k rollout ticks."""
+    import pytest
+
+    from galcon.fast_sim_cpp import HAS_FAST_SIM_CPP, FastGalconCppSim
+    from galcon.gen5_model import build_galcon_gen5_transformer
+    from galcon.tournament import _split_spec_kwargs, build_bot, validate_spec
+
+    assert _split_spec_kwargs("checkpoints/x.pt") == ("checkpoints/x.pt", {})
+    assert _split_spec_kwargs("x.pt?opp_stream_every=3&opp_stream_pct=40&time_budget_sec=0.5&adversarial_search=false") == (
+        "x.pt",
+        {"opp_stream_every": 3, "opp_stream_pct": 40, "time_budget_sec": 0.5, "adversarial_search": False},
+    )
+    with pytest.raises(ValueError):
+        _split_spec_kwargs("x.pt?broken")
+
+    m = build_galcon_gen5_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64, edge_hidden=8, num_val_queries=2, dropout=0.0).eval()
+    ck = tmp_path / "g5.pt"
+    torch.save({"model_config": m.config, "model_state_dict": m.state_dict(), "has_trained_redir": True, "has_trained_multi_send": True, "use_canonical_d4": True}, ck)
+    spec = f"search:{ck}?opp_stream_every=3&opp_stream_pct=40"
+    validate_spec(spec)
+    ag = build_bot(spec)
+    assert ag.opp_stream_every == 3 and ag.opp_stream_pct == 40
+    assert build_bot(f"search:{ck}").opp_stream_every == 0
+
+    if not HAS_FAST_SIM_CPP:
+        return
+    sim = GalconSim.create(seed=2601, num_planets=12, width=300.0, height=200.0, max_ticks=200, symmetric=True)
+    opp = 2
+    src = next(p.id for p in sim.planets.values() if p.owner == opp)
+    dst = next(p.id for p in sim.planets.values() if p.owner == 0)
+    orders = [SendOrder(src, dst, 90)]
+
+    def run(every):
+        ag.opp_stream_every = every
+        r = FastGalconCppSim.from_sim(sim)
+        ag._advance_cpp_rollout(r, 9, opp, orders)
+        return r
+
+    off = run(0)
+    ref = FastGalconCppSim.from_sim(sim)
+    ref.step_n_ticks(9)
+    assert off.tick == ref.tick == sim.tick + 9 and off.num_fleets == ref.num_fleets == 0
+    on = run(3)
+    assert on.tick == sim.tick + 9
+    def src_ships(r):
+        ids, pl = r.read_planets_light()
+        return float(pl[ids.index(src)].ships)
+
+    assert src_ships(on) < src_ships(ref) - 1.0  # sends issued at rollout ticks 3, 6, 9 (pct capped at 40)
+    assert ag._advance_cpp_rollout(FastGalconCppSim.from_sim(sim), 0, opp, orders) is None
+
+
+def test_wave26_boss_imit_targets_and_search_opp_model(tmp_path):
+    """Window-aggregated boss sends -> multi-send targets; Search routes opponent replies through opp_model_path."""
+    from galcon.gen5_model import build_galcon_gen5_transformer
+    from galcon.train import _window_sends_to_targets
+    from galcon.transformer_bot import GALCON_MAX_PLANETS, GalconSearchTransformerAgent, extract_galcon_features
+
+    sim = GalconSim.create(seed=2602, num_planets=12, width=300.0, height=200.0, max_ticks=200, symmetric=True)
+    enc = extract_galcon_features(sim, 2, feature_version=2)
+    own = [pid for i, pid in enumerate(enc.planet_ids) if enc.owned_mask[i]]
+    oth = [pid for i, pid in enumerate(enc.planet_ids) if not enc.owned_mask[i]]
+    src, dst = own[0], oth[0]
+    si, di = enc.planet_ids.index(src), enc.planet_ids.index(dst)
+    base = max(1.0, float(enc.planets[si].ships))
+    mt, mf = _window_sends_to_targets(enc, [(src, dst, 0.25 * base), (src, dst, 0.25 * base), (oth[1], dst, 5.0), (src, 99999, 3.0)])
+    assert mt.shape == (GALCON_MAX_PLANETS, GALCON_MAX_PLANETS)
+    assert mt[si, di] == 1.0 and abs(mf[si, di] - 0.5) < 1e-5
+    assert mt.sum() == 1.0  # non-owned source and unknown planet ignored
+
+    torch.manual_seed(2602)
+    paths = []
+    for name in ("main", "opp"):
+        m = build_galcon_gen5_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64, edge_hidden=8, num_val_queries=2, dropout=0.0).eval()
+        p = tmp_path / f"{name}.pt"
+        torch.save({"model_config": m.config, "model_state_dict": m.state_dict(), "has_trained_redir": True, "has_trained_multi_send": True, "use_canonical_d4": True}, p)
+        paths.append(p)
+    ag = GalconSearchTransformerAgent(paths[0], use_d4_tta=False, opp_model_path=paths[1], time_budget_sec=2.0)
+    assert ag._opp_agent is not None and GalconSearchTransformerAgent(paths[0], use_d4_tta=False)._opp_agent is None
+    calls = []
+    orig = ag._opp_model_ms
+    ag._opp_model_ms = lambda encs: (calls.append(len(encs)), orig(encs))[1]
+    for _ in range(4):
+        orders = ag.act(sim, 1)
+        sim.step({1: orders, 2: []})
+    assert calls, "opponent model was never consulted"

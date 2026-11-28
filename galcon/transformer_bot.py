@@ -1523,6 +1523,10 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
         enable_def_stream: bool = True,
         enable_opening_def_guard: bool = True,
         prior_bonus: float = 0.040,
+        opp_stream_every: int = 0,
+        opp_stream_pct: int = 100,
+        opp_model_path: Optional[str | Path] = None,
+        opp_model_threshold: float = 0.50,
         contempt: Optional[float] = None,
         use_cpp_search: Optional[bool] = None,
         use_fast_infer: bool = True,
@@ -1555,6 +1559,26 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
         self.enable_def_stream = bool(enable_def_stream)
         self.enable_opening_def_guard = bool(enable_opening_def_guard)
         self.prior_bonus = float(prior_bonus)
+        # Rollout opponent streaming: between reactive plies, re-issue the opponent's predicted sends every
+        # ``opp_stream_every`` ticks (pct capped at ``opp_stream_pct``) so 1-tick streaming bosses aren't modeled
+        # as idle for a whole ply. 0 = off (classic ply-only opponent).
+        self.opp_stream_every = max(0, int(opp_stream_every))
+        self.opp_stream_pct = max(1, min(100, int(opp_stream_pct)))
+        # Optional dedicated opponent model (e.g. trained by ``train.py --stage boss_imit`` on Lua-boss sends) that
+        # replaces the self-mirror multi-send prior for predicted opponent replies at the root and in reactive plies.
+        self.opp_model_threshold = float(opp_model_threshold)
+        self._opp_agent: Optional["GalconSearchTransformerAgent"] = (
+            GalconSearchTransformerAgent(
+                opp_model_path,
+                use_d4_tta=False,
+                use_d4_canonical=use_d4_canonical,
+                use_fast_infer=use_fast_infer,
+                num_threads=num_threads,
+                device=device,
+            )
+            if opp_model_path
+            else None
+        )
         self.use_cpp_search = bool(HAS_FAST_SIM_CPP) if use_cpp_search is None else bool(use_cpp_search and HAS_FAST_SIM_CPP)
         # Online opponent style tracker (reset automatically whenever sim.tick decreases)
         self._last_obs_tick = 10**9
@@ -1588,6 +1612,35 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
             rush_ships = sum(fl.ships for fls in new_by_src.values() for fl in fls if fl.target in my_homes)
             rush_sig = 1.0 if rush_ships >= 45.0 else 0.0
             self._opp_rush_ema = 0.60 * self._opp_rush_ema + 0.40 * rush_sig
+
+    def _opp_model_ms(self, encs: Sequence[EncodedGalconState]) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Multi-send probs/fracs for opponent-perspective encodings from the dedicated opponent model."""
+        assert self._opp_agent is not None
+        _, _, _, msp, msf = self._opp_agent._batch_forward_policy_and_val(encs, need_value=False, ms_only=True)
+        return msp, msf
+
+    def _advance_cpp_rollout(self, r_cpp: "FastGalconCppSim", n_ticks: int, opp: int, opp_orders: Sequence[Order]) -> None:
+        """Advance ``n_ticks`` rollout ticks, optionally re-streaming the opponent's predicted sends."""
+        k = self.opp_stream_every
+        if n_ticks <= 0:
+            return
+        stream = (
+            [SendOrder(o.src_id, o.dst_id, min(int(o.percent), self.opp_stream_pct)) for o in opp_orders if isinstance(o, SendOrder)]
+            if k > 0
+            else []
+        )
+        if not stream:
+            r_cpp.step_n_ticks(n_ticks)
+            return
+        t = 0
+        while t < n_ticks and not r_cpp.done:
+            gap = min(k - 1, n_ticks - t)
+            if gap > 0:
+                r_cpp.step_n_ticks(gap)
+                t += gap
+            if t < n_ticks and not r_cpp.done:
+                r_cpp.step({opp: stream})
+                t += 1
 
     def _prep_pf(self, enc: EncodedGalconState) -> np.ndarray:
         return canonicalize_galcon_d4(enc.planet_feats) if self.use_d4_canonical else enc.planet_feats
@@ -2300,7 +2353,10 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
         if not opp_enc.planet_ids or not np.any(opp_enc.owned_mask):
             return []
         if self.use_multi_send and self.has_trained_multi_send and oms_p is not None and oms_f is not None:
-            thr = max(0.32, self.multi_send_threshold - (0.08 if self._opp_multi_send_ema >= 0.30 else 0.0))
+            if self._opp_agent is not None:
+                thr = self.opp_model_threshold
+            else:
+                thr = max(0.32, self.multi_send_threshold - (0.08 if self._opp_multi_send_ema >= 0.30 else 0.0))
             return self._decode_multi_send_orders(
                 sim, opp_enc, oms_p, oms_f, threshold=thr, include_redirects=False
             )
@@ -2628,6 +2684,10 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                 op, of, _, _, oms_p, oms_f = self._predict_all(
                     opp_enc, use_d4_tta=False, need_value=False, ms_only=(using_ms and not use_adv)
                 )
+            if self._opp_agent is not None:
+                o_msp, o_msf = self._opp_model_ms([opp_enc])
+                if o_msp is not None and o_msf is not None:
+                    oms_p, oms_f = o_msp[0], o_msf[0]
             opp_orders = self._predict_opponent_reply(sim, opp_enc, op, of, oms_p, oms_f)
             if self.enable_opening_def_guard and sim.tick <= 10:
                 opp_def_orders = self._build_fanout_plan(
@@ -2678,7 +2738,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                     r_cpp = root_cpp.clone()
                     r_cpp.step({player: plan, opp: opp_orders})
                     if rem_ply0 > 0:
-                        r_cpp.step_n_ticks(rem_ply0)
+                        self._advance_cpp_rollout(r_cpp, rem_ply0, opp, opp_orders)
                     eval_cands.append(plan)
                     rolls_cpp.append(r_cpp)
 
@@ -2715,6 +2775,13 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                     m_probs, m_fracs, _, m_msp, m_msf = self._batch_forward_policy_and_val(
                         mid_encs, need_value=False, ms_only=using_ms
                     )
+                    if self._opp_agent is not None and m_msp is not None and m_msf is not None:
+                        o_msp, o_msf = self._opp_model_ms(mid_encs[1::2])
+                        if o_msp is not None and o_msf is not None:
+                            m_msp = np.array(m_msp, copy=True)
+                            m_msf = np.array(m_msf, copy=True)
+                            m_msp[1::2] = o_msp
+                            m_msf[1::2] = o_msf
                     rem_mid = next_t - prev_t - 1
                     for k_idx, r_idx in enumerate(live_indices):
                         r_cpp = rolls_cpp[r_idx]
@@ -2742,7 +2809,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                         )
                         r_cpp.step({player: p_ord, opp: o_ord})
                         if rem_mid > 0:
-                            r_cpp.step_n_ticks(rem_mid)
+                            self._advance_cpp_rollout(r_cpp, rem_mid, opp, o_ord)
 
                 # Leaf evaluation: ONE batched forward pass across all non-terminal leaves
                 for idx, r_cpp in enumerate(rolls_cpp):
@@ -2784,6 +2851,13 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                     m_probs, m_fracs, _, m_msp, m_msf = self._batch_forward_policy_and_val(
                         mid_encs, need_value=False, ms_only=using_ms
                     )
+                    if self._opp_agent is not None and m_msp is not None and m_msf is not None:
+                        o_msp, o_msf = self._opp_model_ms(mid_encs[1::2])
+                        if o_msp is not None and o_msf is not None:
+                            m_msp = np.array(m_msp, copy=True)
+                            m_msf = np.array(m_msf, copy=True)
+                            m_msp[1::2] = o_msp
+                            m_msf[1::2] = o_msf
                     for k_idx, r_idx in enumerate(live_indices):
                         r = rolls[r_idx]
                         p_enc = mid_encs[2 * k_idx]

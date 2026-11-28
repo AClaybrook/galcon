@@ -116,6 +116,32 @@ def _resolve_repo_path(raw: str) -> Path:
     raise FileNotFoundError(f"Bot asset not found: {raw} (also checked {cand})")
 
 
+def _split_spec_kwargs(rest: str) -> Tuple[str, Dict[str, Any]]:
+    """Split ``path?key=val&key2=val2`` into ``(path, kwargs)`` with int/float/bool coercion."""
+    if "?" not in rest:
+        return rest, {}
+    path, query = rest.split("?", 1)
+    kwargs: Dict[str, Any] = {}
+    for part in query.split("&"):
+        if not part:
+            continue
+        if "=" not in part:
+            raise ValueError(f"Bad spec option {part!r} (expected key=value)")
+        k, v = part.split("=", 1)
+        low = v.lower()
+        if low in ("true", "false"):
+            kwargs[k] = low == "true"
+        else:
+            try:
+                kwargs[k] = int(v)
+            except ValueError:
+                try:
+                    kwargs[k] = float(v)
+                except ValueError:
+                    kwargs[k] = v
+    return path, kwargs
+
+
 def validate_spec(spec: str) -> None:
     """Validate that a bot spec refers to a supported kind and existing files."""
     if ":" not in spec:
@@ -128,7 +154,7 @@ def validate_spec(spec: str) -> None:
         lua_path = rest.split("::", 1)[0]
         _resolve_repo_path(lua_path)
     elif kind in {"search", "pure"}:
-        _resolve_repo_path(rest)
+        _resolve_repo_path(_split_spec_kwargs(rest)[0])
     elif kind == "ens":
         parts = [s.strip() for s in rest.split("+") if s.strip()]
         if not parts:
@@ -177,11 +203,11 @@ def build_bot(spec: str):
             lua_path = _resolve_repo_path(rest)
             bot = GalconLuaBotBridge(str(lua_path))
     elif kind == "search":
-        ckpt = _resolve_repo_path(rest)
-        bot = GalconSearchTransformerAgent(ckpt, use_d4_canonical=True, use_d4_tta=False)
+        raw, kw = _split_spec_kwargs(rest)
+        bot = GalconSearchTransformerAgent(_resolve_repo_path(raw), use_d4_canonical=True, use_d4_tta=False, **kw)
     elif kind == "pure":
-        ckpt = _resolve_repo_path(rest)
-        bot = GalconTransformerAgent(ckpt, use_d4_canonical=True, use_d4_tta=False)
+        raw, kw = _split_spec_kwargs(rest)
+        bot = GalconTransformerAgent(_resolve_repo_path(raw), use_d4_canonical=True, use_d4_tta=False, **kw)
     elif kind == "ens":
         ckpts = [_resolve_repo_path(p.strip()) for p in rest.split("+") if p.strip()]
         bot = EnsembleGalconSearchAgent(ckpts, use_d4_canonical=True, use_d4_tta=False)
@@ -844,7 +870,7 @@ def run_tournament(args: argparse.Namespace) -> Optional[EloLadder]:
                         player_id=pid,
                         kind=_infer_kind(spec),
                         spec=spec,
-                        ckpt_path=spec.split(":", 1)[1] if _infer_kind(spec) == "checkpoint" else None,
+                        ckpt_path=_split_spec_kwargs(spec.split(":", 1)[1])[0] if _infer_kind(spec) == "checkpoint" else None,
                         bot_type=pid.split(":", 1)[-1] if _infer_kind(spec) == "bot" else None,
                         active=True,
                     )
@@ -882,7 +908,7 @@ def run_tournament(args: argparse.Namespace) -> Optional[EloLadder]:
                     player_id=pid,
                     kind=_infer_kind(spec),
                     spec=spec,
-                    ckpt_path=spec.split(":", 1)[1] if _infer_kind(spec) == "checkpoint" else None,
+                    ckpt_path=_split_spec_kwargs(spec.split(":", 1)[1])[0] if _infer_kind(spec) == "checkpoint" else None,
                     bot_type=pid.split(":", 1)[-1] if _infer_kind(spec) == "bot" else None,
                     active=True,
                 )

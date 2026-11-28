@@ -2,6 +2,25 @@
 
 A competitive, self-contained Galcon AI stack featuring our **Gen 5 Edge-Gated Residual-Edge WDL Transformer** ([`galcon/gen5_model.py`](gen5_model.py), `2.93M` params + fused TorchScript [`FastGen5Infer`](gen5_model.py)), **`esparano`'s real Galcon 2 C++ multi-ship physics simulator** ([`galcon/sim_core.cpp`](sim_core.cpp)), Phil Hassey's official **`gbots`** protocol, and zero-copy head-to-head benchmarking against Evan Sparano's (`esparano/GalconModVault`) unmodified Lua tournament bots (`Sparky v1.6`, `Waffle3z-GA / bots_waffle3z_optimized`, & `EsparanBot v0.2`) via [`galcon/lua_bridge.py`](lua_bridge.py).
 
+## Wave 26 — Search Opponent-Model Study (NOT promoted; tooling landed, `w25_search` stays champion)
+- **Diagnosis ([`scripts/galcon_opp_model_diag.py`](../scripts/galcon_opp_model_diag.py), 24 games vs Sparky/Waffle on Std18 + Large24):** Search's root opponent reply (self-mirror multi-send prior) predicts `1.5–3.1` sends/tick and `4–14` ships in one burst, while the bosses actually send `0.3–0.8`/tick, streaming `9–22` ships per 10 ticks. Only `5–14%` of predicted (src, dst) pairs are played that tick (`24–35%` within 10 ticks).
+- **New, all off by default:**
+  - `tournament.py` bot specs accept agent options: `search:ckpt.pt?opp_stream_every=3&opp_stream_pct=40`.
+  - `GalconSearchTransformerAgent(opp_stream_every, opp_stream_pct)` re-issues the predicted opponent sends every k rollout ticks between plies.
+  - `GalconSearchTransformerAgent(opp_model_path, opp_model_threshold)` uses a dedicated opponent model for predicted opponent replies (root + reactive plies).
+  - `train.py --stage boss_imit --imit-window W` collects Lua-boss imitation data: targets are each boss's actual sends over the next `W` ticks; 650 games gives ~35.7k states in ~6.5 min on 4 CPUs. Fine-tune with `--stage gen4_ei --load-ei-npz ... --kd-alpha 0 --pos-weight 1.0`.
+- **160g Boss Suite, Search mode (`w25_search` baseline `76.25%` Elo-Wtd / `73.1%` total):**
+
+| Variant | Elo-Wtd | Total | Sparky | Waffle | Heur |
+|---|---:|---:|---:|---:|---:|
+| baseline (`galcon_gen5_w24.pt`) | **76.25%** | **73.1%** | 80.0% | 75.0% | 90.6% |
+| stream self-mirror sends every 5t @60% | 73.75% | 68.1% | 75.0% | 75.0% | 81.2% |
+| stream every 3t @40% / 2t @25% / 3t @100% | 66.8 / 61.9 / 64.9% | 67.5 / 62.5 / 64.4% | — | — | — |
+| boss-imitation opp model, W=8 (edge prec `57%`/rec `38%`), thr 0.50 / 0.35 | 59.2 / 62.8% | 58.8 / 59.4% | 63.7 / 73.8% | 53.8 / 51.2% | 68.8% |
+| W=1 opp model + stream every tick, thr 0.30 / 0.20 (every 2t thr 0.25) | 64.5 / 60.1% (62.2%) | 63.8 / 60.0% (60.6%) | 70.0 / 60.0% | 55.0 / 57.5% | 71.9 / 78.1% |
+
+- **Takeaway:** every change to the opponent model, whether more frequent, more accurate, or both, lost `2.5–17` pts. Search's other parts (Guard75-Minimax80, `prior_bonus`, plies/horizon) are co-tuned around the over-sending one-burst self-mirror opponent, which implicitly stands in for a ply's worth of boss streaming. A better opponent model only pays off if it's re-tuned jointly with those parts (or with a short-step PUCT/MCTS), which is too costly for a 4-CPU box.
+
 ## Wave 25 Highlights — `Guard75-Minimax80`, First `1900+` Overall Search & `1800+` Overall Pure BT Elo, and Gen 5 Plateau Analysis
 - **Zero-Latency Search Engine Upgrade ([`galcon/transformer_bot.py`](transformer_bot.py)):**
   - **`Guard75-Minimax80`:** Tightened the opening defensive soft-minimax blend (`sim.tick <= 10`) from `0.50 * scores + 0.50 * min(scores, s_def)` to **`0.20 * scores + 0.80 * min(scores, s_def)`** with zero extra compute latency.
