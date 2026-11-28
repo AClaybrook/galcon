@@ -3991,3 +3991,31 @@ def test_wave27_large_map_routing(tmp_path):
     assert calls == []
     ag.act(big, 1)
     assert calls == [24] and ag._last_root_ms_probs is not None
+
+
+def test_paired_gate_stats_tasks_and_cache(tmp_path):
+    """galcon.gate: paired stats math, mirrored task layout, and cache-hit skipping."""
+    from galcon import gate
+
+    s = gate.paired_stats([1.0, 1.0, 0.0, 0.5], [0.0, 1.0, 0.0, 0.5])
+    assert s["n"] == 4 and abs(s["delta"] - 0.25) < 1e-9 and s["ci95"] > 0 and s["elo"] > 0 and abs(s["disagree"] - 0.25) < 1e-9
+    z = gate.paired_stats([0.5] * 6, [0.5] * 6)
+    assert z["delta"] == 0.0 and z["ci95"] == 0.0 and z["elo"] == 0.0
+
+    tasks = gate.build_tasks(["A", "B"], ["heuristic:classic", "heuristic:tactical"], "compact6", seeds=3, seed_base=100)
+    assert len(tasks) == 2 * 2 * 3 * 2
+    keys_a = {(t["spec_b"], t["map_seed"], t["seat_a"]) for t in tasks if t["spec_a"] == "A"}
+    keys_b = {(t["spec_b"], t["map_seed"], t["seat_a"]) for t in tasks if t["spec_a"] == "B"}
+    assert keys_a == keys_b  # every candidate game has an identical baseline twin
+
+    cache = tmp_path / "cache.json"
+    panel = ["heuristic:classic"]
+    full = {
+        gate.game_key(spec, panel[0], "compact6", 100 + k, seat): ("win" if spec == "heuristic:tactical" else "loss")
+        for spec in ("heuristic:tactical", "heuristic:random") for k in range(2) for seat in (1, 2)
+    }
+    cache.write_text(__import__("json").dumps(full))
+    st = gate.run_gate(arena="compact6", baseline="heuristic:random", candidate="heuristic:tactical", panel=panel,
+                       seeds=2, seed_base=100, workers=1, cache_path=cache)
+    assert st["ALL"]["n"] == 4 and st["ALL"]["delta"] == 1.0
+    assert "ALL" in gate.format_report("compact6", st)
