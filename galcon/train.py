@@ -5335,6 +5335,153 @@ def evaluate_matchup(
     return w, l, d, avg_t
 
 
+def _window_sends_to_targets(enc, sends: Sequence[Tuple[int, int, float]]) -> Tuple[np.ndarray, np.ndarray]:
+    """Aggregate ``(src_id, dst_id, ships)`` launches over a window into ``(ms_target, ms_frac)``.
+
+    ``ms_frac[i, j]`` is the total ships sent i->j in the window over planet i's ships at the window start
+    (capped at 1). Only sources owned at the window start count.
+    """
+    ms_tar = np.zeros((GALCON_MAX_PLANETS, GALCON_MAX_PLANETS), dtype=np.float32)
+    ms_frac = np.zeros((GALCON_MAX_PLANETS, GALCON_MAX_PLANETS), dtype=np.float32)
+    idx = {pid: i for i, pid in enumerate(enc.planet_ids)}
+    base = {i: max(1.0, float(pl.ships)) for i, pl in enumerate(enc.planets)}
+    for src, dst, ships in sends:
+        si, di = idx.get(src), idx.get(dst)
+        if si is None or di is None or not enc.owned_mask[si] or not enc.legal_edges[si, di]:
+            continue
+        ms_tar[si, di] = 1.0
+        ms_frac[si, di] = min(1.0, ms_frac[si, di] + float(ships) / base[si])
+    return ms_tar, ms_frac
+
+
+def _boss_imit_worker(args_tuple):
+    """Play boss games and record boss-perspective states with W-tick aggregated actual sends as targets."""
+    jobs, partner_ckpt_str, lua_specs, window, seed = args_tuple
+    torch.set_num_threads(1)
+    rng = random.Random(seed)
+    from galcon.lua_bridge import GalconLuaBotBridge
+
+    bosses = {k: GalconLuaBotBridge(v) for k, v in lua_specs.items() if v}
+    partners: Dict[str, object] = {}
+    if partner_ckpt_str:
+        partners["pure"] = GalconTransformerAgent(Path(partner_ckpt_str), use_d4_canonical=True, use_d4_tta=False)
+        partners["search"] = GalconSearchTransformerAgent(Path(partner_ckpt_str), use_d4_canonical=True, use_d4_tta=False)
+    out: Dict[str, List] = {k: [] for k in ("pf", "tf", "ef", "le", "om", "pm", "mt", "mf", "vt", "ao", "as")}
+    stats = {"games": 0, "states": 0, "boss_wins": 0}
+    try:
+        for g_seed, boss_key, partner_key in jobs:
+            if boss_key not in bosses:
+                continue
+            n_pl, w, h, sym = _sample_gen3_map_config(random.Random(g_seed), large_prob=0.35, compact_prob=0.15)
+            sim = GalconSim.create(seed=g_seed, num_planets=n_pl, width=w, height=h, max_ticks=_galcon_max_ticks_for_planets(n_pl), symmetric=sym)
+            boss_pid = 1 if rng.random() < 0.5 else 2
+            other_pid = 3 - boss_pid
+            if partner_key in bosses:
+                other = bosses[partner_key] if partner_key != boss_key else GalconLuaBotBridge(lua_specs[boss_key])
+                rec_pids = (boss_pid, other_pid)
+            else:
+                other = partners.get(partner_key) or GalconTacticalBot()
+                rec_pids = (boss_pid,)
+            actors = {boss_pid: bosses[boss_key], other_pid: other}
+            pending: Dict[int, List] = {pid: [] for pid in rec_pids}  # (tick, enc, pad)
+            sends: Dict[int, List[Tuple[int, int, int, float]]] = {pid: [] for pid in rec_pids}
+            snaps: Dict[int, List] = {pid: [] for pid in rec_pids}
+            seen = set(sim.fleets.keys())
+            while not sim.done:
+                t = sim.tick
+                for pid in rec_pids:
+                    if t <= 12 or t % 2 == g_seed % 2:
+                        enc = extract_galcon_features(sim, pid, feature_version=2)
+                        so, ss = _snapshot_planet_state(sim, enc.planet_ids, pid)
+                        snaps[pid].append((t, so, ss))
+                        if np.any(enc.owned_mask):
+                            enc_c = copy.copy(enc)
+                            enc_c.planet_feats = canonicalize_galcon_d4(enc.planet_feats)
+                            pending[pid].append((t, enc, pad_galcon_state(enc_c)))
+                orders = {pid: actors[pid].act(sim, pid) for pid in (1, 2)}
+                sim.step(orders)
+                for fid, fl in sim.fleets.items():
+                    if fid not in seen and fl.owner in sends:
+                        sends[fl.owner].append((t, fl.source, fl.target, float(fl.ships)))
+                seen = set(sim.fleets.keys())
+            win = sim.winner()
+            stats["games"] += 1
+            stats["boss_wins"] += int(win == boss_pid)
+            for pid in rec_pids:
+                z = 1.0 if win == pid else (0.0 if win == 0 else -1.0)
+                snaps[pid].append((sim.tick, *_snapshot_planet_state(sim, extract_galcon_features(sim, pid, feature_version=2).planet_ids, pid)))
+                for t0, enc, pad in pending[pid]:
+                    win_sends = [(s, d, sh) for (ts, s, d, sh) in sends[pid] if t0 <= ts < t0 + window]
+                    mt, mf = _window_sends_to_targets(enc, win_sends)
+                    fut = next(((o, sh) for (st, o, sh) in snaps[pid] if st >= t0 + 10), snaps[pid][-1][1:])
+                    out["pf"].append(pad["planet_feats"]); out["tf"].append(pad["timeline_feats"]); out["ef"].append(pad["edge_feats"])
+                    out["le"].append(pad["legal_edges"]); out["om"].append(pad["owned_mask"]); out["pm"].append(pad["pad_mask"])
+                    out["mt"].append(mt); out["mf"].append(mf); out["vt"].append(z); out["ao"].append(fut[0]); out["as"].append(fut[1])
+                    stats["states"] += 1
+            if partner_key == boss_key and other is not bosses.get(partner_key):
+                other.close()
+    finally:
+        for b in bosses.values():
+            b.close()
+    if not out["pf"]:
+        return {}, stats
+    data = {
+        "planet_feats": np.stack(out["pf"]), "timeline_feats": np.stack(out["tf"]), "edge_feats": np.stack(out["ef"]),
+        "legal_edges": np.stack(out["le"]), "owned_mask": np.stack(out["om"]), "pad_mask": np.stack(out["pm"]),
+        "ms_target": np.stack(out["mt"]), "ms_frac": np.stack(out["mf"]),
+        "val_targets": np.array(out["vt"], dtype=np.float32), "aux_owner": np.stack(out["ao"]), "aux_ships": np.stack(out["as"]),
+    }
+    return data, stats
+
+
+def collect_boss_imitation_dataset(
+    *,
+    num_games: int,
+    lua_specs: Dict[str, str],
+    partner_ckpt: Optional[Path],
+    window: int = 8,
+    seed: int = 26000,
+    workers: int = 1,
+) -> Dict[str, np.ndarray]:
+    """Collect Lua-boss imitation data for a Search opponent model (targets = boss sends over the next ``window`` ticks).
+
+    Game mix: 40% boss vs our Search, 40% boss vs our Pure policy, 20% boss vs boss (both sides recorded);
+    bosses cycle Sparky 45% / Waffle3z 40% / EsparanBot 15%; maps 50/35/15 Std/Large/Compact.
+    """
+    boss_keys = [k for k in ("sparky", "waffle", "esparan") if lua_specs.get(k)]
+    if not boss_keys:
+        raise ValueError("boss_imit needs at least one Lua boss (--lua-opp / --lua-opp3 / --lua-opp2)")
+    weights = {"sparky": 0.45, "waffle": 0.40, "esparan": 0.15}
+    rng = random.Random(seed)
+    jobs = []
+    for g in range(int(num_games)):
+        bk = rng.choices(boss_keys, weights=[weights[k] for k in boss_keys])[0]
+        u = rng.random()
+        pk = ("search" if u < 0.40 else "pure") if (partner_ckpt is not None and u < 0.80) else rng.choice(boss_keys)
+        jobs.append((seed + g, bk, pk))
+    jobs.sort(key=lambda j: j[2] != "search")  # spread slow Search games across workers first
+    n_w = max(1, min(int(workers), len(jobs)))
+    shards = [jobs[i::n_w] for i in range(n_w)]
+    specs = {k: _lua_spec_resolve(v) for k, v in lua_specs.items() if v}
+    args = [(sh, str(partner_ckpt) if partner_ckpt else "", specs, int(window), seed + 7919 * i) for i, sh in enumerate(shards)]
+    t0 = time.time()
+    if n_w == 1:
+        results = [_boss_imit_worker(args[0])]
+    else:
+        with ProcessPoolExecutor(max_workers=n_w, mp_context=mp.get_context("spawn")) as ex:
+            results = list(ex.map(_boss_imit_worker, args))
+    data = _merge_datasets([r[0] for r in results if r[0]])
+    tot = {k: sum(r[1][k] for r in results) for k in ("games", "states", "boss_wins")}
+    n_s = len(data.get("val_targets", []))
+    pos = float(data["ms_target"].sum()) / max(1, n_s) if n_s else 0.0
+    print(
+        f"[Galcon BossImit W={window} x{n_w}w] {tot['games']} games, {n_s} states ({pos:.2f} target edges/state), "
+        f"boss wins {tot['boss_wins']}/{tot['games']} in {time.time()-t0:.0f}s",
+        flush=True,
+    )
+    return data
+
+
 def _merge_datasets(ds_list: Sequence[Dict[str, np.ndarray]]) -> Dict[str, np.ndarray]:
     valid = [d for d in ds_list if d and len(next(iter(d.values()))) > 0]
     if not valid:
@@ -5368,7 +5515,7 @@ def load_ei_dataset_npz(paths_spec: str | Sequence[str | Path]) -> Dict[str, np.
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Train GalconPlanetTransformer (v1, Gen 2, Gen 3, or Gen 4 Multi-Send).")
     parser.add_argument("--mode", choices=["gen2", "v1"], default="gen2")
-    parser.add_argument("--stage", choices=["all", "ei", "ppo", "mirror_ppo", "gen4_ei", "gen4_ppo", "eval"], default="all")
+    parser.add_argument("--stage", choices=["all", "ei", "ppo", "mirror_ppo", "gen4_ei", "gen4_ppo", "boss_imit", "eval"], default="all")
     parser.add_argument("--resume", default="")
     parser.add_argument("--resume2", default="")
     parser.add_argument("--student-init", default="")
@@ -5385,6 +5532,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compact-map-prob", type=float, default=0.0, help="Fraction of compact 6pl 200x200 arenas (when >0, balances Standard/Large/Compact).")
     parser.add_argument("--league-opps", default="", help="Optional comma-separated neural Search opponent checkpoints (gen4_ei: dual-recorded Search league games; gen4_ppo: fixed never-pruned sparring snapshots).")
     parser.add_argument("--league-share", type=float, default=0.25, help="gen4_ppo: fraction of pairs per iteration played vs --league-opps checkpoints.")
+    parser.add_argument("--imit-window", type=int, default=8, help="boss_imit: aggregate the boss's actual sends over this many ticks into each target.")
     parser.add_argument("--snapshot-every", type=int, default=0, help="gen4_ppo: also save <out>_itNN.pt every N iterations (0=off).")
     parser.add_argument("--kl-coef", type=float, default=0.030)
     parser.add_argument("--v-anchor-coef", type=float, default=0.0)
@@ -5580,6 +5728,21 @@ def main(argv: list[str] | None = None) -> int:
             train_threads=args.train_threads,
             device=args.device,
         )
+        return 0
+
+    if args.stage == "boss_imit":
+        if not args.save_ei_npz:
+            raise ValueError("boss_imit requires --save-ei-npz")
+        bi_data = collect_boss_imitation_dataset(
+            num_games=args.search_games,
+            lua_specs={"sparky": args.lua_opp, "esparan": args.lua_opp2, "waffle": args.lua_opp3},
+            partner_ckpt=Path(args.resume) if args.resume else None,
+            window=args.imit_window,
+            seed=args.seed,
+            workers=args.workers,
+        )
+        save_ei_dataset_npz(args.save_ei_npz, bi_data)
+        print(f"[Galcon BossImit] Saved {len(bi_data['val_targets'])} states -> {args.save_ei_npz}", flush=True)
         return 0
 
     if args.stage == "gen4_ppo":
