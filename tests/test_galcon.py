@@ -3991,3 +3991,107 @@ def test_wave27_large_map_routing(tmp_path):
     assert calls == []
     ag.act(big, 1)
     assert calls == [24] and ag._last_root_ms_probs is not None
+
+
+def test_paired_gate_stats_tasks_and_cache(tmp_path):
+    """galcon.gate: paired stats math, mirrored task layout, and cache-hit skipping."""
+    from galcon import gate
+
+    s = gate.paired_stats([1.0, 1.0, 0.0, 0.5], [0.0, 1.0, 0.0, 0.5])
+    assert s["n"] == 4 and abs(s["delta"] - 0.25) < 1e-9 and s["ci95"] > 0 and s["elo"] > 0 and abs(s["disagree"] - 0.25) < 1e-9
+    z = gate.paired_stats([0.5] * 6, [0.5] * 6)
+    assert z["delta"] == 0.0 and z["ci95"] == 0.0 and z["elo"] == 0.0
+
+    tasks = gate.build_tasks(["A", "B"], ["heuristic:classic", "heuristic:tactical"], "compact6", seeds=3, seed_base=100)
+    assert len(tasks) == 2 * 2 * 3 * 2
+    keys_a = {(t["spec_b"], t["map_seed"], t["seat_a"]) for t in tasks if t["spec_a"] == "A"}
+    keys_b = {(t["spec_b"], t["map_seed"], t["seat_a"]) for t in tasks if t["spec_a"] == "B"}
+    assert keys_a == keys_b  # every candidate game has an identical baseline twin
+
+    cache = tmp_path / "cache.json"
+    panel = ["heuristic:classic"]
+    full = {
+        gate.game_key(spec, panel[0], "compact6", 100 + k, seat): ("win" if spec == "heuristic:tactical" else "loss")
+        for spec in ("heuristic:tactical", "heuristic:random") for k in range(2) for seat in (1, 2)
+    }
+    cache.write_text(__import__("json").dumps(full))
+    st = gate.run_gate(arena="compact6", baseline="heuristic:random", candidate="heuristic:tactical", panel=panel,
+                       seeds=2, seed_base=100, workers=1, cache_path=cache)
+    assert st["ALL"]["n"] == 4 and st["ALL"]["delta"] == 1.0
+    assert "ALL" in gate.format_report("compact6", st)
+
+
+def test_wave28_ppo_preserves_timeline_horizon(tmp_path):
+    """gen4_ppo loads, extracts, and saves H=32 checkpoints without silently reverting to H=20."""
+    from galcon.gen5_model import build_galcon_gen5_transformer
+    from galcon.train import _load_gen4_policy_from_ckpt, rl_mirror_league_ppo_gen4
+
+    m = build_galcon_gen5_transformer(
+        d_model=32, n_heads=4, n_layers=1, dim_ff=64, edge_hidden=8, num_val_queries=2, dropout=0.0
+    ).eval()
+    in_p = tmp_path / "init_h32.pt"
+    out_p = tmp_path / "ppo_h32.pt"
+    torch.save(
+        {
+            "model_config": m.config,
+            "model_state_dict": m.state_dict(),
+            "timeline_horizon": 32,
+            "has_trained_redir": True,
+            "has_trained_multi_send": True,
+            "use_canonical_d4": True,
+        },
+        in_p,
+    )
+    loaded = _load_gen4_policy_from_ckpt(in_p)
+    assert getattr(loaded, "timeline_horizon", None) == 32
+
+    rl_mirror_league_ppo_gen4(
+        in_p,
+        out_p,
+        iters=1,
+        pairs_per_iter=1,
+        lr=1e-5,
+        act_every=2,
+        rollout_temp=0.55,
+        eval_every=2,
+        seed=28001,
+        workers=1,
+        compact_map_prob=1.0,
+        large_map_prob=0.0,
+    )
+    for p in (out_p, out_p.with_name(out_p.stem + "_final.pt")):
+        ck = torch.load(str(p), map_location="cpu", weights_only=False)
+        assert ck.get("timeline_horizon") == 32
+
+
+def test_wave28_pure_large_map_routing(tmp_path):
+    """GalconTransformerAgent(large_checkpoint_path=...) routes >= large_min_planets maps to the Pure Large specialist."""
+    from galcon.gen5_model import build_galcon_gen5_transformer
+    from galcon.transformer_bot import GalconTransformerAgent
+
+    m = build_galcon_gen5_transformer(
+        d_model=32, n_heads=4, n_layers=1, dim_ff=64, edge_hidden=8, num_val_queries=2, dropout=0.0
+    ).eval()
+    base = {
+        "model_config": m.config,
+        "model_state_dict": m.state_dict(),
+        "has_trained_redir": True,
+        "has_trained_multi_send": True,
+        "use_canonical_d4": True,
+    }
+    torch.save(base, tmp_path / "std_pure.pt")
+    torch.save(base, tmp_path / "lg_pure.pt")
+    ag = GalconTransformerAgent(
+        tmp_path / "std_pure.pt", use_d4_tta=False, large_checkpoint_path=tmp_path / "lg_pure.pt"
+    )
+    assert ag._large_agent is not None
+    calls = []
+    inner = ag._large_agent.act
+    ag._large_agent.act = lambda sim, p: (calls.append(len(sim.planets)), inner(sim, p))[1]
+    small = GalconSim.create(seed=2802, num_planets=18, width=400.0, height=240.0, max_ticks=200, symmetric=True)
+    big = GalconSim.create(seed=2802, num_planets=24, width=560.0, height=340.0, max_ticks=240, symmetric=False)
+    ag.act(small, 1)
+    assert calls == []
+    ag.act(big, 1)
+    assert calls == [24]
+

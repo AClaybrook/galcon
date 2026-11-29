@@ -1,6 +1,25 @@
-# Galcon AI Wave 25 — `#1` Overall Cross-Map Champion (`1915.5` BT Elo Search • `1814.6` BT Elo Zero-Search Pure • `Guard75-Minimax80`!)
+# Galcon AI Wave 28 — Zero-Search Pure Large 24pl Breakthrough (`+52.4 ± 44.0 Elo` Paired Gate) + Paired Promotion Gate (`galcon.gate`)
 
 A competitive, self-contained Galcon AI stack featuring our **Gen 5 Edge-Gated Residual-Edge WDL Transformer** ([`galcon/gen5_model.py`](gen5_model.py), `2.93M` params + fused TorchScript [`FastGen5Infer`](gen5_model.py)), **`esparano`'s real Galcon 2 C++ multi-ship physics simulator** ([`galcon/sim_core.cpp`](sim_core.cpp)), Phil Hassey's official **`gbots`** protocol, and zero-copy head-to-head benchmarking against Evan Sparano's (`esparano/GalconModVault`) unmodified Lua tournament bots (`Sparky v1.6`, `Waffle3z-GA / bots_waffle3z_optimized`, & `EsparanBot v0.2`) via [`galcon/lua_bridge.py`](lua_bridge.py).
+
+## Wave 28 — Paired Low-Noise Gate, `H=32` PPO Fix, Large-24pl Pure Specialist Promotion (`+52.4 Elo`!) & `H=32` Large Search Study
+- **Infrastructure & Bug Fixes:**
+  - **Paired Low-Noise Promotion Gate ([`galcon/gate.py`](gate.py)):** Candidate and baseline play identical `(opponent, seed, seat)` games against a fixed per-arena panel with 95% CIs, Elo deltas, and an atomic disk cache (`outputs/gate_cache.json`).
+  - **Native `H=32` Preservation in `gen4_ppo` ([`galcon/train.py`](train.py)):** Fixed `_load_gen4_policy_from_ckpt`, `_fast_gen4_neural_act`, `_run_gen4_ppo_episode*`, `_run_gen4_val_wave_batched`, and all PPO checkpoint saves so `timeline_horizon` is preserved through rollouts, validation, and parallel worker temp files instead of silently reverting to `H=20`.
+  - **Pure Large-Map Routing ([`galcon/transformer_bot.py`](transformer_bot.py), [`galcon/gbots_client.py`](gbots_client.py)):** Added `large_checkpoint_path` + `large_min_planets=22` to `GalconTransformerAgent` (mirroring `GalconSearchTransformerAgent`), wired by default in `--bot transformer` to route `>=22`-planet maps to `checkpoints/galcon_gen5_w28_pure_lg.pt` while keeping `galcon_gen5_w24_pure.pt` bit-identical on Compact 6pl & Standard 18pl.
+- **Track 2 (PROMOTED!) — Zero-Search Pure Large 24pl Champion ([`checkpoints/galcon_gen5_w28_pure_lg.pt`](../checkpoints/galcon_gen5_w28_pure_lg.pt), `6.5 ms/tick`, ZERO Search!):**
+  - Trained via 2-stage native `H=20` `--ppo-temp 0.55` 3-size League PPO directly from `galcon_gen5_w24_pure.pt` against Sparky v1.6, Waffle3z-GA, EsparanBot v0.2, `w24_pure`, and `w21_pure` (`--freeze-value-head --v-anchor-coef 0.50 --boss-draw-penalty -0.45`).
+  - **240-Game Paired Large 24pl Gate (`galcon.gate --arena large24 --seeds 24`, vs `w24_pure`):** **Statistically significant `+7.5 ± 6.3 pts (+52.4 ± 44.0 Elo)` (`57.7%` vs `50.2%`)**, beating **all 5 panel opponents** with zero search:
+    - `Sparky v1.6` (48g): **`44.8%`** vs `38.5%` (`+6.2 pts / +44.7 Elo`)
+    - `Waffle3z-GA` (48g): **`58.3%`** vs `50.0%` (`+8.3 pts / +58.3 Elo`)
+    - `EsparanBot v0.2` (48g): **`64.6%`** vs `58.3%` (`+6.2 pts / +45.8 Elo`)
+    - `w21_pure` (48g): **`66.7%`** vs `54.2%` (`+12.5 pts / +90.8 Elo`)
+    - `w24_pure` (48g): **`54.2%`** vs `50.0%` (`+4.2 pts / +29.0 Elo`)
+  - **Key Pure Training Findings:**
+    - Post-PPO supervised EI (`w28_pure_ei_from_w24p`) regressed Pure `-7.1 / -19.2 / -11.2 pts` across sizes by pulling PPO-sharpened logits back toward sparse EI; zero-shot `H=20 → H=32` boosted Compact (`+16.3 Elo`) & Large (`+14.5 Elo`) but diluted `timeline_conv`'s mean pooling on Standard 18pl (`-20.8%` vs Sparky).
+    - Stage 1 native `H=20` PPO (`w28_pure_h20_ppo`, iter 4) hit a new single-model Pure Boss Suite total (`70.94%` vs `70.00%`, `76.88%` 18pl Dual-Boss, `37.5%` Large24) and `+34.8 ± 39.3 Elo` on 240g Large24, while revealing an edge-count gradient imbalance (`24pl` sums ~15× more edge log-probs than `6pl`, trading `-41.7 Elo` on Compact 6pl for `+34.8 Elo` on Large 24pl). Routing `galcon_gen5_w28_pure_lg.pt` (`+52.4 ± 44.0 Elo` Large24) on `>=22` planets captures the full Large 24pl breakthrough with **zero Compact/Standard regression**.
+- **Track 1 (Positive Signal, Not Promoted) — `H=32` Large 24pl Search Specialist (`w28_lg_from_w24`):**
+  - Collected `9,745` fresh 1-tick `H=32` EI states (`6,332` Large / `2,484` Std / `929` Compact) from both `w25_search` and `w19_search` + league matches; fine-tuning `w24` (`lr=5e-5 × 3ep`, `vloss=0.370`, `vsign=86.7%`) scored **`60.0%` vs `w25_search` `57.5%` (`+2.5 ± 9.4 pts / +17.9 Elo`)** and beat **`w19_search` `55.8%` (`+4.2 pts / +30 Elo`)** on a 120-game paired Large 24pl gate (`Sparky 42.5% vs 37.5%`, `w24_pure 77.5% vs 65.0%`, `Waffle 60.0% vs 70.0%`). Because `+2.5 ± 9.4 pts` sits inside the 95% CI, `w25_search` remains default `--bot search`.
 
 ## Wave 27 — H=32 Timeline Large-Map Retrain + Size Routing (NOT promoted; plumbing landed, `w25_search` stays champion)
 - **New, defaults unchanged:**
