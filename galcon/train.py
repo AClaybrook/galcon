@@ -1326,6 +1326,9 @@ def _redir_batch_loss(
     exp_pdim = int(getattr(model, "config", {}).get("planet_dim", pf.shape[-1]))
     if pf.shape[-1] < exp_pdim:
         pf = F.pad(pf, (0, exp_pdim - pf.shape[-1]))
+    exp_edim = int(getattr(model, "config", {}).get("edge_dim", ef.shape[-1]))
+    if ef.shape[-1] < exp_edim:
+        ef = F.pad(ef, (0, exp_edim - ef.shape[-1]))
     h = model.encode_planets(pf, tf, ef, pm)
     rlogits = model.predict_redir_logits(h, cur_idx, rfeats, pm)
     if not rmask.any():
@@ -3339,8 +3342,10 @@ def train_gen4_multisend_supervised(
         if is_gen5_ckpt and ckpt is not None:
             cfg = ckpt["model_config"]
             fv_g5 = int(cfg.get("feature_version", 2))
+            has_coord = bool(cfg.get("enable_ms_coord", False) or any(k.startswith("ms_coord_") for k in ckpt["model_state_dict"]))
             model: nn.Module = GalconGen5Transformer(
                 planet_dim=int(cfg.get("planet_dim", 28 if fv_g5 >= 3 else 22)),
+                edge_dim=int(cfg.get("edge_dim", 16 if fv_g5 >= 4 else 12)),
                 d_model=int(cfg.get("d_model", 192)),
                 n_heads=int(cfg.get("n_heads", 6)),
                 n_layers=int(cfg.get("n_layers", 6)),
@@ -3348,6 +3353,7 @@ def train_gen4_multisend_supervised(
                 edge_hidden=int(cfg.get("edge_hidden", 24)),
                 num_val_queries=int(cfg.get("num_val_queries", 4)),
                 feature_version=fv_g5,
+                enable_ms_coord=has_coord,
                 dropout=float(cfg.get("dropout", 0.08)),
             )
             model.load_state_dict(ckpt["model_state_dict"], strict=False)
@@ -3590,8 +3596,10 @@ def _load_gen4_policy_from_ckpt(ckpt_path: Path, *, allow_non_ms: bool = False):
     if cfg.get("model_class") == "GalconGen5Transformer" or any(
         k.startswith("val_wdl_head.") for k in ckpt["model_state_dict"]
     ):
+        has_coord = bool(cfg.get("enable_ms_coord", False) or any(k.startswith("ms_coord_") for k in ckpt["model_state_dict"]))
         model = GalconGen5Transformer(
             planet_dim=int(cfg.get("planet_dim", 28 if fv >= 3 else 22)),
+            edge_dim=int(cfg.get("edge_dim", 16 if fv >= 4 else 12)),
             d_model=int(cfg.get("d_model", 192)),
             n_heads=int(cfg.get("n_heads", 6)),
             n_layers=int(cfg.get("n_layers", 6)),
@@ -3599,6 +3607,7 @@ def _load_gen4_policy_from_ckpt(ckpt_path: Path, *, allow_non_ms: bool = False):
             edge_hidden=int(cfg.get("edge_hidden", 24)),
             num_val_queries=int(cfg.get("num_val_queries", 4)),
             feature_version=fv,
+            enable_ms_coord=has_coord,
         )
         model.load_state_dict(ckpt["model_state_dict"])
         model.timeline_horizon = t_hor
@@ -4616,8 +4625,12 @@ def rl_mirror_league_ppo_gen4(
     pairs_per_iter: int = 8,
     lr: float = 4.5e-5,
     kl_coef: float = 0.030,
+    ent_coef: float = 0.004,
     v_anchor_coef: float = 0.0,
     freeze_value_head: bool = False,
+    freeze_trunk: bool = False,
+    ppo_epochs: int = 2,
+    new_feat_lr_mult: float = 1.0,
     ema_tau: float = 0.07,
     gamma: float = 0.985,
     gae_lam: float = 0.95,
@@ -4722,16 +4735,67 @@ def rl_mirror_league_ppo_gen4(
     for sid in snap_ids[1:]:
         pool_ladder.record_match(sid, snap_ids[0], wins_a=0, draws=1, losses_a=0)
 
-    if freeze_value_head:
+    use_cached_trunk = bool(freeze_trunk and hasattr(policy, "encode_planets_and_edges"))
+    frozen_raw_edge_prefix: Optional[torch.Tensor] = None
+    if use_cached_trunk:
+        raw_edge_params: List[nn.Parameter] = []
+        coord_params: List[nn.Parameter] = []
+        slow_ms_params: List[nn.Parameter] = []
         for pname, p in policy.named_parameters():
-            if pname.startswith("val_") or "value_head" in pname:
+            if pname == "ms_raw_edge_proj.weight" and p.ndim == 2 and p.shape[1] > 12:
+                p.requires_grad_(True)
+                raw_edge_params.append(p)
+                frozen_raw_edge_prefix = p.detach()[:, :12].clone()
+            elif pname.startswith("ms_coord_"):
+                p.requires_grad_(True)
+                coord_params.append(p)
+            elif pname.startswith("ms_"):
+                p.requires_grad_(True)
+                slow_ms_params.append(p)
+            else:
                 p.requires_grad_(False)
-    trainable_params = [p for p in policy.parameters() if p.requires_grad]
-    opt = _build_optimizer(trainable_params, lr=lr, weight_decay=1e-4, use_dml=use_dml)
+        param_groups = []
+        if raw_edge_params:
+            param_groups.append({"params": raw_edge_params, "lr": lr})
+        if coord_params:
+            param_groups.append({"params": coord_params, "lr": lr * 0.40})
+        if slow_ms_params:
+            param_groups.append({"params": slow_ms_params, "lr": lr * 0.15})
+        trainable_params = raw_edge_params + coord_params + slow_ms_params
+        opt = _build_optimizer(param_groups, lr=lr, weight_decay=1e-4, use_dml=use_dml)
+        fixed_val_anchor = None
+    else:
+        if freeze_value_head:
+            for pname, p in policy.named_parameters():
+                if pname.startswith("val_") or "value_head" in pname:
+                    p.requires_grad_(False)
+        nf_mult = max(1.0, float(new_feat_lr_mult))
+        if nf_mult > 1.0:
+            coord_p = [p for n, p in policy.named_parameters() if p.requires_grad and n.startswith("ms_coord_")]
+            other_p = [p for n, p in policy.named_parameters() if p.requires_grad and not n.startswith("ms_coord_")]
+            pg = []
+            if other_p:
+                pg.append({"params": other_p, "lr": lr})
+            if coord_p:
+                pg.append({"params": coord_p, "lr": lr * nf_mult})
+            trainable_params = other_p + coord_p
+            opt = _build_optimizer(pg, lr=lr, weight_decay=1e-4, use_dml=use_dml)
+        else:
+            trainable_params = [p for p in policy.parameters() if p.requires_grad]
+            opt = _build_optimizer(trainable_params, lr=lr, weight_decay=1e-4, use_dml=use_dml)
+    boost_slices: List[Tuple[nn.Parameter, int, int]] = []
+    if (not use_cached_trunk) and float(new_feat_lr_mult) > 1.0:
+        for pname, p in policy.named_parameters():
+            if not p.requires_grad or p.ndim != 2:
+                continue
+            if pname == "node_in.0.weight" and p.shape[1] >= 28:
+                boost_slices.append((p, 22, 28))
+            elif pname in ("edge_in.0.weight", "ms_raw_edge_proj.weight") and p.shape[1] >= 16:
+                boost_slices.append((p, 12, 16))
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, iters), eta_min=lr * 0.25)
 
     redir_loader = None
-    if redir_replay and len(redir_replay.get("planet_feats", [])) >= 16:
+    if (not use_cached_trunk) and redir_replay and len(redir_replay.get("planet_feats", [])) >= 16:
         rds = TensorDataset(
             torch.from_numpy(redir_replay["planet_feats"]),
             torch.from_numpy(redir_replay["timeline_feats"]),
@@ -4923,6 +4987,8 @@ def rl_mirror_league_ppo_gen4(
         boss_tag = f"+LuaBoss({'+'.join(boss_names)})" if boss_names else ""
         if league_ids:
             boss_tag += f"+League({'+'.join(league_names[sid] for sid in sorted(league_ids, key=snap_ids.index))})"
+        if use_cached_trunk:
+            boss_tag += "+FrozenTrunk"
         par_tag = f" x{min(int(workers), int(pairs_per_iter))}w" if use_parallel else ""
         dev_tag = " dml" if use_dml else (f" {train_dev}" if train_dev.type != "cpu" else "")
         print(
@@ -5124,62 +5190,126 @@ def rl_mirror_league_ppo_gen4(
 
             t_upd = time.time()
             torch.set_num_threads(max(1, int(train_threads)))
-            # Wave 11/12 speedup: length-bucketed frozen ema_teacher precompute + forward_multi_send (skips dead legacy pairwise head)
+            # Wave 11/12/30 speedup: length-bucketed frozen ema_teacher precompute (+ cached frozen trunk h,e when freeze_trunk=True)
             ds_lens = ds.tensors[5].sum(dim=1).numpy()
             n_ds = len(ds)
             full_n_ds = int(ds.tensors[0].shape[1])
             e_p_all = torch.full((n_ds, full_n_ds, full_n_ds), 1e-5, dtype=torch.float32)
             e_v_all = torch.zeros((n_ds,), dtype=torch.float32)
             f_wdl_all = torch.full((n_ds, 3), 1.0 / 3.0, dtype=torch.float32)
+            h_all = (
+                torch.zeros((n_ds, full_n_ds, int(policy.config["d_model"])), dtype=torch.float16)
+                if use_cached_trunk
+                else None
+            )
+            e_hid_all = (
+                torch.zeros(
+                    (n_ds, full_n_ds, full_n_ds, int(policy.config["edge_hidden"])), dtype=torch.float16
+                )
+                if use_cached_trunk
+                else None
+            )
             is_gen5_pre = hasattr(policy, "decode_wdl_from_hidden")
+            policy.eval()
             with torch.no_grad():
                 pre_sampler = _LengthBucketBatchSampler(ds_lens, 128, shuffle=False, seed=seed + it)
                 for b_indices in pre_sampler:
                     idx_t = torch.tensor(b_indices, dtype=torch.long)
                     p_pf, p_tf, p_ef, p_le, p_om, p_pm = (ds.tensors[k][idx_t].to(train_dev) for k in range(6))
                     t_pf, t_tf, t_ef, t_le, t_om, t_pm = _trim_batch_n(p_pf, p_tf, p_ef, p_le, p_om, p_pm)
-                    eml_c, _, ev_c = ema_teacher.forward_multi_send(t_pf, t_tf, t_ef, t_pm)
-                    em_c = t_om.unsqueeze(-1) & t_le
-                    ep_c = torch.sigmoid(eml_c.masked_fill(~em_c, -1e9)).clamp(1e-5, 1.0 - 1e-5).cpu()
                     tn = t_pf.shape[1]
-                    e_p_all[idx_t, :tn, :tn] = ep_c
-                    if fixed_val_anchor is not None:
-                        if is_gen5_pre:
-                            _, _, fv_c, fwdl_c = fixed_val_anchor.forward_multi_send(
-                                t_pf, t_tf, t_ef, t_pm, return_wdl=True
-                            )
-                            f_wdl_all[idx_t] = F.softmax(fwdl_c, dim=-1).cpu()
-                        else:
-                            _, _, fv_c = fixed_val_anchor.forward_multi_send(t_pf, t_tf, t_ef, t_pm)
-                        e_v_all[idx_t] = fv_c.cpu()
+                    if use_cached_trunk:
+                        h_c, e_hid_c = policy.encode_planets_and_edges(t_pf, t_tf, t_ef, t_pm)
+                        eml_c, _ = ema_teacher.predict_multi_send(h_c, t_ef, edge_hidden=e_hid_c, pad_mask=t_pm)
+                        em_c = t_om.unsqueeze(-1) & t_le
+                        ep_c = torch.sigmoid(eml_c.masked_fill(~em_c, -1e9)).clamp(1e-5, 1.0 - 1e-5).cpu()
+                        e_p_all[idx_t, :tn, :tn] = ep_c
+                        assert h_all is not None and e_hid_all is not None
+                        h_all[idx_t, :tn] = h_c.to(dtype=torch.float16).cpu()
+                        e_hid_all[idx_t, :tn, :tn] = e_hid_c.to(dtype=torch.float16).cpu()
                     else:
-                        e_v_all[idx_t] = ev_c.cpu()
-            ds_with_ema = TensorDataset(*ds.tensors, e_p_all, e_v_all, f_wdl_all)
-
-            policy.train()
+                        eml_c, _, ev_c = ema_teacher.forward_multi_send(t_pf, t_tf, t_ef, t_pm)
+                        em_c = t_om.unsqueeze(-1) & t_le
+                        ep_c = torch.sigmoid(eml_c.masked_fill(~em_c, -1e9)).clamp(1e-5, 1.0 - 1e-5).cpu()
+                        e_p_all[idx_t, :tn, :tn] = ep_c
+                        if fixed_val_anchor is not None:
+                            if is_gen5_pre:
+                                _, _, fv_c, fwdl_c = fixed_val_anchor.forward_multi_send(
+                                    t_pf, t_tf, t_ef, t_pm, return_wdl=True
+                                )
+                                f_wdl_all[idx_t] = F.softmax(fwdl_c, dim=-1).cpu()
+                            else:
+                                _, _, fv_c = fixed_val_anchor.forward_multi_send(t_pf, t_tf, t_ef, t_pm)
+                            e_v_all[idx_t] = fv_c.cpu()
+                        else:
+                            e_v_all[idx_t] = ev_c.cpu()
+            if use_cached_trunk:
+                assert h_all is not None and e_hid_all is not None
+                ds_with_ema = TensorDataset(*ds.tensors, e_p_all, e_v_all, f_wdl_all, h_all, e_hid_all)
+                # Keep policy in eval mode during frozen-trunk PPO so head_drop adds zero ratio noise.
+                policy.eval()
+            else:
+                ds_with_ema = TensorDataset(*ds.tensors, e_p_all, e_v_all, f_wdl_all)
+                policy.train()
             loader = DataLoader(
                 ds_with_ema,
                 batch_sampler=_LengthBucketBatchSampler(ds_lens, 96, shuffle=True, seed=seed + it * 31),
             )
-            ent_coef = 0.004 * (1.0 - 0.45 * (it / max(1, iters)))
+            cur_ent_coef = float(ent_coef) * (1.0 - 0.45 * (it / max(1, iters)))
             r_iter = iter(redir_loader) if redir_loader is not None else None
+            n_ppo_epochs = max(1, int(ppo_epochs))
 
-            for _ in range(2):
+            for _ in range(n_ppo_epochs):
                 for b_idx, batch in enumerate(loader):
-                    pf, tf, ef, le, om, pm, acts, f_acts, old_lp, adv, ret, aux_o, aux_s, e_p, e_val, f_wdl = (
-                        t.to(train_dev) for t in batch
-                    )
-                    pf, tf, ef, le, om, pm, acts, f_acts, aux_o, aux_s, e_p = _trim_batch_n(
-                        pf, tf, ef, le, om, pm, acts, f_acts, aux_o, aux_s, e_p
-                    )
-                    is_gen5_ppo = hasattr(policy, "decode_wdl_from_hidden")
-                    if is_gen5_ppo:
-                        ms_l, ms_f, val, wdl_logits, aux_pred = policy.forward_multi_send(
-                            pf, tf, ef, pm, return_aux=True, return_wdl=True
+                    if use_cached_trunk:
+                        (
+                            pf,
+                            tf,
+                            ef,
+                            le,
+                            om,
+                            pm,
+                            acts,
+                            f_acts,
+                            old_lp,
+                            adv,
+                            ret,
+                            aux_o,
+                            aux_s,
+                            e_p,
+                            e_val,
+                            f_wdl,
+                            h_b,
+                            e_hid_b,
+                        ) = (t.to(train_dev) for t in batch)
+                        pf, tf, ef, le, om, pm, acts, f_acts, aux_o, aux_s, e_p = _trim_batch_n(
+                            pf, tf, ef, le, om, pm, acts, f_acts, aux_o, aux_s, e_p
                         )
-                    else:
-                        ms_l, ms_f, val, aux_pred = policy.forward_multi_send(pf, tf, ef, pm, return_aux=True)
+                        max_n_b = int(pf.shape[1])
+                        ms_l, ms_f = policy.predict_multi_send(
+                            h_b[:, :max_n_b].float(),
+                            ef,
+                            edge_hidden=e_hid_b[:, :max_n_b, :max_n_b].float(),
+                            pad_mask=pm,
+                        )
+                        val = None
                         wdl_logits = None
+                        aux_pred = None
+                    else:
+                        pf, tf, ef, le, om, pm, acts, f_acts, old_lp, adv, ret, aux_o, aux_s, e_p, e_val, f_wdl = (
+                            t.to(train_dev) for t in batch
+                        )
+                        pf, tf, ef, le, om, pm, acts, f_acts, aux_o, aux_s, e_p = _trim_batch_n(
+                            pf, tf, ef, le, om, pm, acts, f_acts, aux_o, aux_s, e_p
+                        )
+                        is_gen5_ppo = hasattr(policy, "decode_wdl_from_hidden")
+                        if is_gen5_ppo:
+                            ms_l, ms_f, val, wdl_logits, aux_pred = policy.forward_multi_send(
+                                pf, tf, ef, pm, return_aux=True, return_wdl=True
+                            )
+                        else:
+                            ms_l, ms_f, val, aux_pred = policy.forward_multi_send(pf, tf, ef, pm, return_aux=True)
+                            wdl_logits = None
                     edge_m = om.unsqueeze(-1) & le
                     edge_f = edge_m.float()
                     edge_sum = edge_f.sum().clamp_min(1.0)
@@ -5206,56 +5336,71 @@ def rl_mirror_league_ppo_gen4(
                     kl = e_p * torch.log(e_p / cur_p) + (1.0 - e_p) * torch.log((1.0 - e_p) / (1.0 - cur_p))
                     kl_mean = (kl * edge_f).sum() / edge_sum
 
-                    if freeze_value_head:
-                        v_loss = 0.0
-                        v_anc_eff = max(float(v_anchor_coef), 0.25)
-                        v_anc = F.mse_loss(val, e_val)
+                    if use_cached_trunk:
+                        loss = -surr + kl_coef * kl_mean - cur_ent_coef * ent_mean
                     else:
-                        if wdl_logits is not None:
-                            v_clamped = ret.clamp(-1.0, 1.0)
-                            t_draw = 0.65 * (1.0 - v_clamped.abs()).pow(2)
-                            t_win = (1.0 - t_draw + v_clamped) * 0.5
-                            t_loss = (1.0 - t_draw - v_clamped) * 0.5
-                            wdl_t = torch.stack([t_loss, t_draw, t_win], dim=-1).clamp(1e-4, 1.0)
-                            wdl_t = wdl_t / wdl_t.sum(dim=-1, keepdim=True)
-                            v_loss = -(wdl_t * F.log_softmax(wdl_logits, dim=-1)).sum(dim=-1).mean() + 0.25 * F.mse_loss(val, ret)
+                        if freeze_value_head:
+                            v_loss = 0.0
+                            v_anc_eff = max(float(v_anchor_coef), 0.25)
+                            v_anc = F.mse_loss(val, e_val)
                         else:
-                            v_loss = F.mse_loss(val, ret)
-                        v_anc_eff = float(v_anchor_coef)
-                        v_anc = F.mse_loss(val, e_val) if v_anc_eff > 0.0 else 0.0
-                    pm_f = pm.float()
-                    pm_sum = pm_f.sum().clamp_min(1.0)
-                    aux_ce = F.cross_entropy(
-                        aux_pred[..., :3].reshape(-1, 3),
-                        aux_o.reshape(-1),
-                        reduction="none",
-                    ).reshape_as(pm_f)
-                    aux_own_loss = (aux_ce * pm_f).sum() / pm_sum
-                    aux_shp_loss = (F.smooth_l1_loss(aux_pred[..., 3], aux_s, reduction="none") * pm_f).sum() / pm_sum
-                    aux_loss = aux_own_loss + 0.5 * aux_shp_loss
-                    loss = -surr + 0.40 * v_loss + v_anc_eff * v_anc + kl_coef * kl_mean - ent_coef * ent_mean + 0.14 * aux_loss
+                            if wdl_logits is not None:
+                                v_clamped = ret.clamp(-1.0, 1.0)
+                                t_draw = 0.65 * (1.0 - v_clamped.abs()).pow(2)
+                                t_win = (1.0 - t_draw + v_clamped) * 0.5
+                                t_loss = (1.0 - t_draw - v_clamped) * 0.5
+                                wdl_t = torch.stack([t_loss, t_draw, t_win], dim=-1).clamp(1e-4, 1.0)
+                                wdl_t = wdl_t / wdl_t.sum(dim=-1, keepdim=True)
+                                v_loss = -(wdl_t * F.log_softmax(wdl_logits, dim=-1)).sum(dim=-1).mean() + 0.25 * F.mse_loss(val, ret)
+                            else:
+                                v_loss = F.mse_loss(val, ret)
+                            v_anc_eff = float(v_anchor_coef)
+                            v_anc = F.mse_loss(val, e_val) if v_anc_eff > 0.0 else 0.0
+                        pm_f = pm.float()
+                        pm_sum = pm_f.sum().clamp_min(1.0)
+                        aux_ce = F.cross_entropy(
+                            aux_pred[..., :3].reshape(-1, 3),
+                            aux_o.reshape(-1),
+                            reduction="none",
+                        ).reshape_as(pm_f)
+                        aux_own_loss = (aux_ce * pm_f).sum() / pm_sum
+                        aux_shp_loss = (F.smooth_l1_loss(aux_pred[..., 3], aux_s, reduction="none") * pm_f).sum() / pm_sum
+                        aux_loss = aux_own_loss + 0.5 * aux_shp_loss
+                        loss = -surr + 0.40 * v_loss + v_anc_eff * v_anc + kl_coef * kl_mean - cur_ent_coef * ent_mean + 0.14 * aux_loss
 
-                    if r_iter is not None and (b_idx % 4 == 0):
-                        try:
-                            rb = next(r_iter)
-                        except StopIteration:
-                            r_iter = iter(redir_loader)
-                            rb = next(r_iter)
-                        rpf, rtf, ref, rpm, rcur, rfeat, rtar, rmsk = (t.to(train_dev) for t in rb)
-                        rloss, _, _ = _redir_batch_loss(policy, rpf, rtf, ref, rpm, rcur, rfeat, rtar, rmsk)
-                        loss = loss + 0.25 * rloss
+                        if r_iter is not None and (b_idx % 4 == 0):
+                            try:
+                                rb = next(r_iter)
+                            except StopIteration:
+                                r_iter = iter(redir_loader)
+                                rb = next(r_iter)
+                            rpf, rtf, ref, rpm, rcur, rfeat, rtar, rmsk = (t.to(train_dev) for t in rb)
+                            rloss, _, _ = _redir_batch_loss(policy, rpf, rtf, ref, rpm, rcur, rfeat, rtar, rmsk)
+                            loss = loss + 0.25 * rloss
 
                     opt.zero_grad(set_to_none=True)
                     loss.backward()
-                    nn.utils.clip_grad_norm_(policy.parameters(), 0.8, foreach=not use_dml)
+                    if frozen_raw_edge_prefix is not None and policy.ms_raw_edge_proj.weight.grad is not None:
+                        policy.ms_raw_edge_proj.weight.grad[:, :12].zero_()
+                    nn.utils.clip_grad_norm_(trainable_params, 0.8, foreach=not use_dml)
+                    prev_slices = [(p, c0, c1, p.detach()[:, c0:c1].clone()) for (p, c0, c1) in boost_slices] if boost_slices else None
                     opt.step()
+                    if prev_slices is not None:
+                        extra_a = max(0.0, float(new_feat_lr_mult) - 1.0)
+                        with torch.no_grad():
+                            for p, c0, c1, old_s in prev_slices:
+                                p[:, c0:c1].add_(p[:, c0:c1] - old_s, alpha=extra_a)
+                    if frozen_raw_edge_prefix is not None:
+                        with torch.no_grad():
+                            policy.ms_raw_edge_proj.weight[:, :12].copy_(frozen_raw_edge_prefix)
 
             sched.step()
             torch.set_num_threads(1)
 
             with torch.no_grad():
                 for p_ema, p_cur in zip(ema_teacher.parameters(), policy.parameters()):
-                    p_ema.data.mul_(1.0 - ema_tau).add_(p_cur.data, alpha=ema_tau)
+                    if p_cur.requires_grad:
+                        p_ema.data.mul_(1.0 - ema_tau).add_(p_cur.data, alpha=ema_tau)
 
             cpu_sd = _cpu_state_dict(policy)
             cpu_policy.load_state_dict(cpu_sd)
@@ -5611,10 +5756,284 @@ def load_ei_dataset_npz(paths_spec: str | Sequence[str | Path]) -> Dict[str, np.
     return _merge_datasets(loaded)
 
 
+def self_distill_gen5_pure(
+    data: Dict[str, np.ndarray],
+    *,
+    student_init: Path,
+    out_path: Path,
+    epochs: int = 8,
+    batch_size: int = 64,
+    lr: float = 2.0e-4,
+    head_lr_mult: float = 0.15,
+    kl_alpha: float = 0.65,
+    override_weight: float = 2.5,
+    opening_weight: float = 1.6,
+    surgical: bool = True,
+    seed: int = 30100,
+    train_threads: int = 2,
+    device: str = "cpu",
+) -> Path:
+    """Self-anchored surgical Search-override distillation for Gen 5 Pure (``v3``/``v4`` + ``ms_coord``).
+
+    Unlike standard ``gen4_ei`` (which updates all trunk weights with dropout and distills toward the
+    Search teacher's prior), this stage:
+    1. Locks a frozen self-KL anchor directly to ``student_init`` itself so on every tick where Search
+       agrees with the current Pure champion, zero drift occurs.
+    2. When ``surgical=True``, freezes the 6 transformer trunk layers, ``timeline_conv``, WDL value head,
+       aux head, and redir head, training ONLY the newly added ``v3``/``v4`` input slices (via exact
+       gradient masking on ``node_in.0.weight[:, 22:28]`` and ``edge_in.0.weight[:, 12:16]``),
+       ``ms_raw_edge_proj``, ``ms_coord_*`` cross-edge coordination layers, and (at low LR) ``ms_head``.
+    3. Uses unbiased ``pos_weight=1.0`` BCE upweighted on Search-override edges and early opening ticks.
+    """
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    train_dev, use_dml = resolve_train_device(device)
+    torch.set_num_threads(max(1, int(train_threads)))
+
+    ckpt = torch.load(str(student_init), map_location="cpu", weights_only=False)
+    policy = _load_gen4_policy_from_ckpt(student_init).to(train_dev)
+    if hasattr(policy, "head_drop"):
+        policy.head_drop.p = 0.0
+    policy.dropout = 0.0
+    anchor = copy.deepcopy(policy).eval()
+    for p in anchor.parameters():
+        p.requires_grad_(False)
+
+    pf_all = torch.from_numpy(data["planet_feats"])
+    tf_all = torch.from_numpy(data["timeline_feats"])
+    ef_all = torch.from_numpy(data["edge_feats"])
+    le_all = torch.from_numpy(data["legal_edges"])
+    om_all = torch.from_numpy(data["owned_mask"])
+    pm_all = torch.from_numpy(data["pad_mask"])
+    ms_tar_all = torch.from_numpy(data["ms_target"])
+    ms_fr_all = torch.from_numpy(data["ms_frac"])
+
+    # Keep only policy-active states (winning/non-masked trajectories with owned_mask.any())
+    keep_mask = om_all.any(dim=1)
+    idx_keep = torch.nonzero(keep_mask, as_tuple=False).squeeze(-1)
+    if len(idx_keep) < 8:
+        raise ValueError(f"Not enough active policy states for self_distill_gen5_pure ({len(idx_keep)})")
+    pf_all = pf_all[idx_keep]
+    tf_all = tf_all[idx_keep]
+    ef_all = ef_all[idx_keep]
+    le_all = le_all[idx_keep]
+    om_all = om_all[idx_keep]
+    pm_all = pm_all[idx_keep]
+    ms_tar_all = ms_tar_all[idx_keep]
+    ms_fr_all = ms_fr_all[idx_keep]
+
+    n = len(pf_all)
+    # Precompute frozen self-anchor probabilities, fractions, and trunk embeddings (huge speedup when surgical=True!)
+    anc_p_all = torch.full((n, pf_all.shape[1], pf_all.shape[1]), 1e-5, dtype=torch.float32)
+    anc_f_all = torch.zeros((n, pf_all.shape[1], pf_all.shape[1]), dtype=torch.float32)
+    ds_lens = pm_all.sum(dim=1).numpy()
+    with torch.no_grad():
+        pre_sampler = _LengthBucketBatchSampler(ds_lens, 128, shuffle=False, seed=seed)
+        for b_indices in pre_sampler:
+            idx_t = torch.tensor(b_indices, dtype=torch.long)
+            b_pf, b_tf, b_ef, b_le, b_om, b_pm = (
+                pf_all[idx_t].to(train_dev),
+                tf_all[idx_t].to(train_dev),
+                ef_all[idx_t].to(train_dev),
+                le_all[idx_t].to(train_dev),
+                om_all[idx_t].to(train_dev),
+                pm_all[idx_t].to(train_dev),
+            )
+            t_pf, t_tf, t_ef, t_le, t_om, t_pm = _trim_batch_n(b_pf, b_tf, b_ef, b_le, b_om, b_pm)
+            al, af, _ = anchor.forward_multi_send(t_pf, t_tf, t_ef, t_pm)
+            em = t_om.unsqueeze(-1) & t_le
+            ap = torch.sigmoid(al.masked_fill(~em, -1e9)).clamp(1e-5, 1.0 - 1e-5).cpu()
+            tn = t_pf.shape[1]
+            anc_p_all[idx_t, :tn, :tn] = ap
+            anc_f_all[idx_t, :tn, :tn] = af.cpu()
+
+    # Configure surgical vs full parameter groups
+    hooks = []
+    if surgical:
+        for p in policy.parameters():
+            p.requires_grad_(False)
+        fast_params: List[torch.Tensor] = []
+        slow_params: List[torch.Tensor] = []
+        for name, p in policy.named_parameters():
+            if name.startswith("ms_coord_"):
+                p.requires_grad_(True)
+                fast_params.append(p)
+            elif name == "ms_raw_edge_proj.weight":
+                p.requires_grad_(True)
+                fast_params.append(p)
+            elif name == "edge_in.0.weight" and p.shape[1] > 12:
+                p.requires_grad_(True)
+                fast_params.append(p)
+                mask = torch.zeros_like(p)
+                mask[:, 12:] = 1.0
+                hooks.append(p.register_hook(lambda g, m=mask: g * m))
+            elif name == "node_in.0.weight" and p.shape[1] >= 28 + 192:
+                p.requires_grad_(True)
+                fast_params.append(p)
+                mask = torch.zeros_like(p)
+                mask[:, 22:28] = 1.0
+                hooks.append(p.register_hook(lambda g, m=mask: g * m))
+            elif name.startswith(("ms_head.", "ms_src_proj.", "ms_dst_proj.", "ms_edge_proj.", "ms_raw_edge_proj.bias")):
+                p.requires_grad_(True)
+                slow_params.append(p)
+        param_groups = []
+        if fast_params:
+            param_groups.append({"params": fast_params, "lr": lr})
+        if slow_params:
+            param_groups.append({"params": slow_params, "lr": lr * float(head_lr_mult)})
+    else:
+        for name, p in policy.named_parameters():
+            if name.startswith("val_") or "value_head" in name or name.startswith("redir_"):
+                p.requires_grad_(False)
+            else:
+                p.requires_grad_(True)
+        fast_params = [p for n_p, p in policy.named_parameters() if p.requires_grad and n_p.startswith("ms_coord_")]
+        other_params = [p for n_p, p in policy.named_parameters() if p.requires_grad and not n_p.startswith("ms_coord_")]
+        param_groups = [{"params": other_params, "lr": lr * float(head_lr_mult)}]
+        if fast_params:
+            param_groups.append({"params": fast_params, "lr": lr})
+
+    opt = _build_optimizer(param_groups, lr=lr, weight_decay=1e-4, use_dml=use_dml)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.10)
+
+    # 90/10 block train/val split
+    val_sz = max(1, min(n // 10, 256))
+    val_start = n - val_sz
+    tr_idx = np.arange(0, val_start)
+    va_idx = np.arange(val_start, n)
+    ds_tr = TensorDataset(
+        pf_all[tr_idx], tf_all[tr_idx], ef_all[tr_idx], le_all[tr_idx],
+        om_all[tr_idx], pm_all[tr_idx], ms_tar_all[tr_idx], ms_fr_all[tr_idx],
+        anc_p_all[tr_idx], anc_f_all[tr_idx],
+    )
+    ds_va = TensorDataset(
+        pf_all[va_idx], tf_all[va_idx], ef_all[va_idx], le_all[va_idx],
+        om_all[va_idx], pm_all[va_idx], ms_tar_all[va_idx], ms_fr_all[va_idx],
+        anc_p_all[va_idx], anc_f_all[va_idx],
+    )
+    tr_lens = ds_lens[tr_idx]
+    va_lens = ds_lens[va_idx]
+
+    n_trainable = sum(p.numel() for p in policy.parameters() if p.requires_grad)
+    print(
+        f"[Galcon SelfDistill surgical={surgical}] init={student_init.name} states={len(tr_idx)}+{len(va_idx)} "
+        f"trainable={n_trainable/1e3:.1f}K lr={lr:.1e} kl_alpha={kl_alpha:.2f}",
+        flush=True,
+    )
+
+    best_val = float("inf")
+    best_sd = _cpu_state_dict(policy)
+    t0 = time.time()
+    try:
+        for ep in range(1, epochs + 1):
+            policy.train()
+            tr_loader = DataLoader(
+                ds_tr,
+                batch_sampler=_LengthBucketBatchSampler(tr_lens, batch_size, shuffle=True, seed=seed + ep * 17),
+            )
+            for batch in tr_loader:
+                pf, tf, ef, le, om, pm, m_tar, m_fr, ap, af = (t.to(train_dev) for t in batch)
+                pf, tf, ef, le, om, pm, m_tar, m_fr, ap, af = _trim_batch_n(
+                    pf, tf, ef, le, om, pm, m_tar, m_fr, ap, af
+                )
+                ms_l, ms_f, _ = policy.forward_multi_send(pf, tf, ef, pm)
+                em = om.unsqueeze(-1) & le
+                ef_m = em.float()
+                # Upweight Search-override edges and early opening ticks (step_prog = pf[:, 0, 17] <= 0.065)
+                anc_fire = (ap >= 0.45)
+                tar_fire = (m_tar > 0.5)
+                is_ovr = (anc_fire != tar_fire) & em
+                is_open = (pf[:, 0, 17] <= 0.065).view(-1, 1, 1)
+                w_edge = ef_m * torch.where(is_ovr, float(override_weight), 1.0) * torch.where(is_open, float(opening_weight), 1.0)
+                w_sum = w_edge.sum().clamp_min(1.0)
+                e_sum = ef_m.sum().clamp_min(1.0)
+
+                bce_raw = F.binary_cross_entropy_with_logits(ms_l.masked_fill(~em, 0.0), m_tar, reduction="none")
+                bce_loss = (bce_raw * w_edge).sum() / w_sum
+
+                cur_p = torch.sigmoid(ms_l.masked_fill(~em, -1e9)).clamp(1e-5, 1.0 - 1e-5)
+                kl_raw = ap * torch.log(ap / cur_p) + (1.0 - ap) * torch.log((1.0 - ap) / (1.0 - cur_p))
+                kl_loss = (kl_raw * ef_m).sum() / e_sum
+
+                pos_m = (m_tar > 0.5) & em
+                if pos_m.any():
+                    f_loss = 0.65 * F.smooth_l1_loss(ms_f[pos_m], m_fr[pos_m]) + 0.35 * F.smooth_l1_loss(ms_f[pos_m], af[pos_m])
+                else:
+                    f_loss = ms_l.sum() * 0.0
+
+                loss = (1.0 - float(kl_alpha)) * bce_loss + float(kl_alpha) * kl_loss + 0.50 * f_loss
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_([p for p in policy.parameters() if p.requires_grad], 1.0, foreach=not use_dml)
+                opt.step()
+                if surgical:
+                    with torch.no_grad():
+                        if policy.edge_in[0].weight.shape[1] > 12:
+                            policy.edge_in[0].weight[:, :12].copy_(anchor.edge_in[0].weight[:, :12])
+                        if policy.node_in[0].weight.shape[1] >= 28 + 192:
+                            policy.node_in[0].weight[:, :22].copy_(anchor.node_in[0].weight[:, :22])
+                            policy.node_in[0].weight[:, 28:].copy_(anchor.node_in[0].weight[:, 28:])
+            sched.step()
+
+            policy.eval()
+            va_loss = 0.0
+            va_kl = 0.0
+            va_ovr_acc = 0.0
+            va_ovr_cnt = 0.0
+            va_cnt = 0
+            with torch.no_grad():
+                va_loader = DataLoader(
+                    ds_va,
+                    batch_sampler=_LengthBucketBatchSampler(va_lens, 128, shuffle=False, seed=seed),
+                )
+                for batch in va_loader:
+                    pf, tf, ef, le, om, pm, m_tar, m_fr, ap, af = (t.to(train_dev) for t in batch)
+                    pf, tf, ef, le, om, pm, m_tar, m_fr, ap, af = _trim_batch_n(
+                        pf, tf, ef, le, om, pm, m_tar, m_fr, ap, af
+                    )
+                    ms_l, ms_f, _ = policy.forward_multi_send(pf, tf, ef, pm)
+                    em = om.unsqueeze(-1) & le
+                    ef_m = em.float()
+                    e_sum = ef_m.sum().clamp_min(1.0)
+                    cur_p = torch.sigmoid(ms_l.masked_fill(~em, -1e9)).clamp(1e-5, 1.0 - 1e-5)
+                    bce_v = (F.binary_cross_entropy_with_logits(ms_l.masked_fill(~em, 0.0), m_tar, reduction="none") * ef_m).sum() / e_sum
+                    kl_v = ((ap * torch.log(ap / cur_p) + (1.0 - ap) * torch.log((1.0 - ap) / (1.0 - cur_p))) * ef_m).sum() / e_sum
+                    is_ovr = ((ap >= 0.45) != (m_tar > 0.5)) & em
+                    if is_ovr.any():
+                        va_ovr_acc += float(((cur_p >= 0.45)[is_ovr] == (m_tar > 0.5)[is_ovr]).float().sum().item())
+                        va_ovr_cnt += float(is_ovr.float().sum().item())
+                    tot_v = float(((1.0 - float(kl_alpha)) * bce_v + float(kl_alpha) * kl_v).item())
+                    va_loss += tot_v * len(pf)
+                    va_kl += float(kl_v.item()) * len(pf)
+                    va_cnt += len(pf)
+            va_loss /= max(1, va_cnt)
+            va_kl /= max(1, va_cnt)
+            ovr_pct = 100.0 * va_ovr_acc / max(1.0, va_ovr_cnt)
+            if va_loss < best_val:
+                best_val = va_loss
+                best_sd = _cpu_state_dict(policy)
+            if ep == 1 or ep == epochs or ep % 2 == 0:
+                print(
+                    f"  [SelfDistill] ep {ep:2d}/{epochs} ({time.time()-t0:.1f}s) | val_obj={va_loss:.4f} kl={va_kl:.4f} ovr_acc={ovr_pct:.1f}%",
+                    flush=True,
+                )
+    finally:
+        for h in hooks:
+            h.remove()
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_ck = dict(ckpt)
+    out_ck["model_config"] = dict(policy.config)
+    out_ck["model_state_dict"] = best_sd
+    out_ck["timeline_horizon"] = int(getattr(policy, "timeline_horizon", GALCON_TIMELINE_HORIZON))
+    torch.save(out_ck, str(out_path))
+    return out_path
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Train GalconPlanetTransformer (v1, Gen 2, Gen 3, or Gen 4 Multi-Send).")
     parser.add_argument("--mode", choices=["gen2", "v1"], default="gen2")
-    parser.add_argument("--stage", choices=["all", "ei", "ppo", "mirror_ppo", "gen4_ei", "gen4_ppo", "boss_imit", "eval"], default="all")
+    parser.add_argument("--stage", choices=["all", "ei", "ppo", "mirror_ppo", "gen4_ei", "gen4_self_distill", "gen4_ppo", "boss_imit", "eval"], default="all")
     parser.add_argument("--resume", default="")
     parser.add_argument("--resume2", default="")
     parser.add_argument("--student-init", default="")
@@ -5632,13 +6051,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--league-opps", default="", help="Optional comma-separated neural Search opponent checkpoints (gen4_ei: dual-recorded Search league games; gen4_ppo: fixed never-pruned sparring snapshots).")
     parser.add_argument("--league-share", type=float, default=0.25, help="gen4_ppo: fraction of pairs per iteration played vs --league-opps checkpoints.")
     parser.add_argument("--timeline-horizon", type=int, default=GALCON_TIMELINE_HORIZON, help="gen4_ei: arrival-timeline length H recorded for the student (Gen 5 checkpoints use 20; the timeline conv is H-agnostic so H=32 warm-starts).")
-    parser.add_argument("--feature-version", type=int, default=2, choices=[2, 3], help="gen4_ei: planet feature version recorded for the student (2=22d, 3=28d with zero-dilution long-horizon overflow buckets).")
+    parser.add_argument("--feature-version", type=int, default=2, choices=[2, 3, 4], help="gen4_ei: feature version recorded for the student (2=22d/12d, 3=28d/12d overflow, 4=28d/16d full-horizon edge accounting).")
     parser.add_argument("--imit-window", type=int, default=8, help="boss_imit: aggregate the boss's actual sends over this many ticks into each target.")
     parser.add_argument("--snapshot-every", type=int, default=0, help="gen4_ppo: also save <out>_itNN.pt every N iterations (0=off).")
     parser.add_argument("--kl-coef", type=float, default=0.030)
+    parser.add_argument("--ent-coef", type=float, default=0.004, help="gen4_ppo: Bernoulli entropy bonus weight (use 0.0 when fine-tuning converged Pure policies to avoid spam-send bias).")
+    parser.add_argument("--ppo-epochs", type=int, default=2, help="gen4_ppo: PPO update epochs per rollout iteration (1 = exact on-policy, 2x faster full-trunk updates).")
+    parser.add_argument("--new-feat-lr-mult", type=float, default=1.0, help="gen4_ppo: LR multiplier for newly added zero-init v3/v4 input slices and ms_coord layers during unfrozen PPO.")
     parser.add_argument("--v-anchor-coef", type=float, default=0.0)
     parser.add_argument("--freeze-value-head", action="store_true", help="Freeze WDL/scalar value head parameters and skip GAE value loss during PPO to preserve Search value calibration.")
-    parser.add_argument("--freeze-trunk", action="store_true", help="Freeze trunk/policy parameters and recalibrate ONLY WDL/scalar value head during gen4_ei.")
+    parser.add_argument("--freeze-trunk", action="store_true", help="gen4_ei: freeze trunk/policy to recalibrate value head; gen4_ppo: freeze trunk/value and run fast cached-(h,e) multi-send surgical PPO.")
     parser.add_argument("--kd-alpha", type=float, default=0.30)
     parser.add_argument("--opening-pol-weight", type=float, default=1.0, help="Extra policy BCE weight on critical opening ticks (0-12) during gen4_ei.")
     parser.add_argument("--pos-weight", type=float, default=0.0, help="Positive class weight for multi-send BCE in gen4_ei (0=arch default: 2.2 gen5, 4.5 gen4; 1.0=unbiased).")
@@ -5808,14 +6230,19 @@ def main(argv: list[str] | None = None) -> int:
         datasets_to_pool.clear()
         if not g4_data:
             raise ValueError("gen4_ei requires either --search-games > 0 or a non-empty --load-ei-npz buffer.")
-        old_r = _load_redir_npz()
-        merged_r = _merge_datasets([old_r, g4_redir]) if (old_r and g4_redir) else (g4_redir or old_r)
-        if g4_redir:
-            _save_redir_npz(merged_r)
-        del old_r, g4_redir
         if args.epochs <= 0:
             print("[Galcon-Gen4-EI] --epochs <= 0 -> skipping supervised training.", flush=True)
             return 0
+        old_r = _load_redir_npz()
+        can_merge_r = (
+            bool(old_r and g4_redir)
+            and old_r["planet_feats"].shape[1:] == g4_redir["planet_feats"].shape[1:]
+            and old_r["edge_feats"].shape[1:] == g4_redir["edge_feats"].shape[1:]
+        )
+        merged_r = _merge_datasets([old_r, g4_redir]) if can_merge_r else (g4_redir or old_r)
+        if g4_redir and can_merge_r:
+            _save_redir_npz(merged_r)
+        del old_r, g4_redir
         train_gen4_multisend_supervised(
             g4_data,
             merged_r,
@@ -5828,6 +6255,28 @@ def main(argv: list[str] | None = None) -> int:
             pos_weight=args.pos_weight,
             arch=args.arch,
             freeze_trunk=args.freeze_trunk,
+            seed=args.seed,
+            train_threads=args.train_threads,
+            device=args.device,
+        )
+        return 0
+
+    if args.stage == "gen4_self_distill":
+        if not args.student_init and not args.resume:
+            raise ValueError("gen4_self_distill requires --student-init (or --resume)")
+        if not args.load_ei_npz:
+            raise ValueError("gen4_self_distill requires --load-ei-npz")
+        student_p = Path(args.student_init) if args.student_init else Path(args.resume)
+        sd_data = load_ei_dataset_npz(args.load_ei_npz)
+        self_distill_gen5_pure(
+            sd_data,
+            student_init=student_p,
+            out_path=out_path,
+            epochs=args.epochs,
+            lr=args.lr if args.lr > 0 else 2.0e-4,
+            kl_alpha=args.kd_alpha,
+            opening_weight=max(1.0, args.opening_pol_weight),
+            surgical=True,
             seed=args.seed,
             train_threads=args.train_threads,
             device=args.device,
@@ -5865,8 +6314,12 @@ def main(argv: list[str] | None = None) -> int:
             pairs_per_iter=args.mirror_pairs,
             lr=args.lr if args.lr > 0 else 4.5e-5,
             kl_coef=args.kl_coef,
+            ent_coef=args.ent_coef,
             v_anchor_coef=args.v_anchor_coef,
             freeze_value_head=args.freeze_value_head,
+            freeze_trunk=args.freeze_trunk,
+            ppo_epochs=args.ppo_epochs,
+            new_feat_lr_mult=args.new_feat_lr_mult,
             boss_draw_penalty=args.boss_draw_penalty,
             sparky_share=args.sparky_share,
             esparan_share=args.esparan_share,

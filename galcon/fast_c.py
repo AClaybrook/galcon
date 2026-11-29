@@ -61,7 +61,7 @@ void extract_galcon_features_c(
 ) {
     if (n <= 0) return;
     int p_dim = (feature_version >= 3) ? 28 : ((feature_version >= 2) ? 22 : 18);
-    int e_dim = (feature_version >= 2) ? 12 : 10;
+    int e_dim = (feature_version >= 4) ? 16 : ((feature_version >= 2) ? 12 : 10);
     int opp = (player == 1) ? 2 : 1;
 
     // 0. Compute ship_ratio & prod_ratio inside C
@@ -77,18 +77,20 @@ void extract_galcon_features_c(
         }
     }
 
-    // 1. Zero arrival arrays and accumulate incoming fleets (+ v3 long-range overflow buckets beyond H)
+    // 1. Zero arrival arrays and accumulate incoming fleets (+ v3/v4 long-range overflow buckets beyond H)
     for (int i = 0; i < n * H; ++i) {
         my_arrs[i] = 0.0f;
         en_arrs[i] = 0.0f;
     }
     uint8_t has_inc[64];
     double ov_my0[64], ov_en0[64], ov_my1[64], ov_en1[64], ov_my2[64], ov_en2[64];
+    double my_inf_all[64], en_inf_all[64];
     for (int i = 0; i < n; ++i) {
         has_inc[i] = 0;
         ov_my0[i] = 0.0; ov_en0[i] = 0.0;
         ov_my1[i] = 0.0; ov_en1[i] = 0.0;
         ov_my2[i] = 0.0; ov_en2[i] = 0.0;
+        my_inf_all[i] = 0.0; en_inf_all[i] = 0.0;
     }
 
     for (int f = 0; f < n_fleets; ++f) {
@@ -96,6 +98,8 @@ void extract_galcon_features_c(
         else if (fl_owner[f] == opp) en_tot_ships += fl_ships[f];
         int idx_p = fl_tgt_idx[f];
         if (idx_p < 0 || idx_p >= n) continue;
+        if (fl_owner[f] == player) my_inf_all[idx_p] += fl_ships[f];
+        else en_inf_all[idx_p] += fl_ships[f];
         double dx = xs[idx_p] - fl_x[f];
         double dy = ys[idx_p] - fl_y[f];
         double dist = dmax(0.0, sqrt(dx * dx + dy * dy) - rs[idx_p] - 6.0);
@@ -388,6 +392,33 @@ void extract_galcon_features_c(
                 erow[10] = (r2 < 1.0f) ? r2 : 1.0f;
                 erow[11] = (j_is_en && prods[j] >= 70.0 && src_s > need) ? 1.0f : 0.0f;
             }
+            if (feature_version >= 4) {
+                double my_ov_j = ov_my0[j] + ov_my1[j] + ov_my2[j];
+                double en_ov_j = ov_en0[j] + ov_en1[j] + ov_en2[j];
+                double my_all_j = my_inf_all[j];
+                double en_all_j = en_inf_all[j];
+                double need_full = 0.0;
+                if (eta <= (float)H) {
+                    need_full = (owner_eta <= 0.0f) ? (double)need : 0.0;
+                } else if (owner_eta <= 0.0f) {
+                    double rem_def = (double)ships_eta + (double)extra + en_ov_j - my_ov_j;
+                    need_full = (rem_def > -1.5) ? (rem_def + 1.5) : 0.0;
+                } else {
+                    double rem_def = en_ov_j - (double)ships_eta - my_ov_j;
+                    need_full = (rem_def > 0.0) ? (rem_def + 1.5) : 0.0;
+                }
+                double nf_ratio = need_full / (double)denom_src;
+                int already_cov = 0;
+                if (j_is_neu && my_all_j >= ships[j] + 1.5 && en_all_j < 0.5) {
+                    already_cov = 1;
+                } else if (eta > (float)H && owner_eta <= 0.0f && my_ov_j >= (double)ships_eta + (double)extra + en_ov_j + 1.5) {
+                    already_cov = 1;
+                }
+                erow[12] = (float)(log1p(dmax(0.0, my_all_j)) / 5.5);
+                erow[13] = (float)(log1p(dmax(0.0, en_all_j)) / 5.5);
+                erow[14] = (float)((nf_ratio < 1.5) ? nf_ratio : 1.5);
+                erow[15] = (float)already_cov;
+            }
         }
     }
 }
@@ -545,7 +576,7 @@ def extract_features_fast_c(
     step_dist = max(1e-6, sim.fleet_speed * sim.tick_dt)
 
     p_dim = 28 if feature_version >= 3 else (22 if feature_version >= 2 else 18)
-    e_dim = 12 if feature_version >= 2 else 10
+    e_dim = 16 if feature_version >= 4 else (12 if feature_version >= 2 else 10)
     my_arrs = np.empty((n, horizon), dtype=np.float32)
     en_arrs = np.empty((n, horizon), dtype=np.float32)
     po_all = np.empty((n, horizon), dtype=np.float32)
@@ -612,7 +643,7 @@ def extract_features_fast_c_from_cpp(
     step_dist = max(1e-6, float(view.fleet_speed) * float(view.tick_dt))
 
     p_dim = 28 if feature_version >= 3 else (22 if feature_version >= 2 else 18)
-    e_dim = 12 if feature_version >= 2 else 10
+    e_dim = 16 if feature_version >= 4 else (12 if feature_version >= 2 else 10)
     my_arrs = np.empty((n, horizon), dtype=np.float32)
     en_arrs = np.empty((n, horizon), dtype=np.float32)
     po_all = np.empty((n, horizon), dtype=np.float32)
