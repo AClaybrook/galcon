@@ -236,6 +236,8 @@ def _build_bot(
 
         if checkpoint:
             ckpt = checkpoint
+        elif bot_kind == "transformer" and Path("checkpoints/galcon_gen5_w30_pure.pt").is_file():
+            ckpt = "checkpoints/galcon_gen5_w30_pure.pt"
         elif bot_kind == "transformer" and Path("checkpoints/galcon_gen5_w24_pure.pt").is_file():
             ckpt = "checkpoints/galcon_gen5_w24_pure.pt"
         elif bot_kind in ("search", "ensemble", "transformer") and Path("checkpoints/galcon_gen5_w24.pt").is_file():

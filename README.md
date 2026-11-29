@@ -9,7 +9,7 @@ A Galcon bot stack: Evan Sparano's real Galcon 2 C++ multi-ship physics (`galcon
 | Role | Checkpoint | Overall BT Elo (`bot:classic=1200`) |
 |---|---|---:|
 | Search (`--bot search`) | `checkpoints/galcon_gen5_w24.pt` + Guard75-Minimax80 engine (`w25_search`) | 1915.5 |
-| Zero-search Pure (`--bot transformer`) | `galcon_gen5_w29_pure_c6.pt` (`<=10pl`) + `galcon_gen5_w24_pure.pt` (`11–21pl`) + `galcon_gen5_w28_pure_lg.pt` (`>=22pl`) | 1814.6 base (`+43.0 ± 37.6` Elo Compact6 480g, `+52.4 ± 44.0` Elo Large24 240g!) |
+| Zero-search Pure (`--bot transformer`) | `galcon_gen5_w29_pure_c6.pt` (`<=10pl`) + `galcon_gen5_w30_pure.pt` (`11–21pl`) + `galcon_gen5_w28_pure_lg.pt` (`>=22pl`) | 1814.6 base (`+43.0 ± 37.6` Elo Compact6 480g, `+40.3 ± 29.6` Elo Std18 480g, `+52.4 ± 44.0` Elo Large24 240g!) |
 
 The full wave-by-wave log, leaderboards and ablations are in [`galcon/README.md`](galcon/README.md).
 
@@ -26,9 +26,9 @@ pytest -v tests/test_galcon.py
 
 ```bash
 # Paired low-noise promotion gate (candidate vs baseline on identical seeds/seats with 95% CI & disk cache)
-python -m galcon.gate --arena compact6 \
+python -m galcon.gate --arena standard18 \
   --baseline pure:checkpoints/galcon_gen5_w24_pure.pt \
-  --candidate "pure:checkpoints/galcon_gen5_w24_pure.pt?compact_checkpoint_path=checkpoints/galcon_gen5_w29_pure_c6.pt&large_checkpoint_path=checkpoints/galcon_gen5_w28_pure_lg.pt" \
+  --candidate "pure:checkpoints/galcon_gen5_w30_pure.pt?compact_checkpoint_path=checkpoints/galcon_gen5_w29_pure_c6.pt&large_checkpoint_path=checkpoints/galcon_gen5_w28_pure_lg.pt" \
   --seeds 48 --workers 2
 
 # 160-game Boss Suite screen (Sparky/Waffle 18pl 40g each, Esparan 24g, Large 24pl 24g, heuristics 32g)

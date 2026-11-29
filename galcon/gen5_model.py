@@ -24,6 +24,7 @@ Key architectural upgrades over Gen 4 (``1.29M`` static-edge ``GalconPlanetTrans
 from __future__ import annotations
 
 import copy
+import math
 import warnings
 from typing import Optional, Tuple
 
@@ -139,12 +140,14 @@ class GalconGen5Transformer(nn.Module):
         edge_hidden: int = 24,
         num_val_queries: int = 4,
         feature_version: int = 2,
+        enable_ms_coord: bool = False,
         contempt: float = 0.0,
         dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.feature_version = int(feature_version)
         self.enable_multi_send = True
+        self.enable_ms_coord = bool(enable_ms_coord)
         self.contempt = float(contempt)
         self.edge_hidden = int(edge_hidden)
         self.d_model = int(d_model)
@@ -163,6 +166,7 @@ class GalconGen5Transformer(nn.Module):
             "num_val_queries": int(num_val_queries),
             "feature_version": int(feature_version),
             "enable_multi_send": True,
+            "enable_ms_coord": bool(enable_ms_coord),
             "dropout": float(dropout),
         }
 
@@ -208,6 +212,13 @@ class GalconGen5Transformer(nn.Module):
         self.ms_dst_proj = nn.Linear(d_model, ms_hid)
         self.ms_edge_proj = nn.Linear(edge_hidden, ms_hid)
         self.ms_raw_edge_proj = nn.Linear(edge_dim, ms_hid)
+        if self.enable_ms_coord:
+            # Zero-init cross-edge row (outgoing budget) + col (incoming competition) coordination block
+            self.ms_coord_norm = nn.LayerNorm(ms_hid)
+            self.ms_coord_in = nn.Linear(ms_hid, ms_hid)
+            self.ms_coord_out = nn.Linear(2 * ms_hid, ms_hid)
+            nn.init.zeros_(self.ms_coord_out.weight)
+            nn.init.zeros_(self.ms_coord_out.bias)
         self.ms_head = nn.Sequential(
             nn.SiLU(),
             nn.Linear(ms_hid, ms_hid // 2),
@@ -311,8 +322,9 @@ class GalconGen5Transformer(nn.Module):
         edge_feats: torch.Tensor,
         *,
         edge_hidden: Optional[torch.Tensor] = None,
+        pad_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Predict independent pairwise ``(ms_logits, ms_fracs)`` of shape ``(B, N, N)`` each."""
+        """Predict pairwise ``(ms_logits, ms_fracs)`` of shape ``(B, N, N)`` each (with optional cross-edge coordination)."""
         eh = self.edge_in(edge_feats) if edge_hidden is None else edge_hidden
         pair = (
             self.ms_src_proj(h).unsqueeze(2)
@@ -320,6 +332,21 @@ class GalconGen5Transformer(nn.Module):
             + self.ms_edge_proj(eh)
             + self.ms_raw_edge_proj(edge_feats)
         )
+        if self.enable_ms_coord:
+            N = pair.shape[1]
+            if N > 1:
+                c_in = F.silu(self.ms_coord_in(self.ms_coord_norm(pair)))
+                eye_m = torch.eye(N, dtype=torch.bool, device=pair.device).unsqueeze(0)
+                if pad_mask is not None:
+                    valid_e = (pad_mask.unsqueeze(2) & pad_mask.unsqueeze(1) & (~eye_m)).unsqueeze(-1)
+                else:
+                    valid_e = (~eye_m).unsqueeze(-1)
+                c_m = c_in.masked_fill(~valid_e, -1e4)
+                row_has = valid_e.any(dim=2, keepdim=True)
+                col_has = valid_e.any(dim=1, keepdim=True)
+                row_max = torch.where(row_has, c_m.amax(dim=2, keepdim=True), torch.zeros_like(c_in[:, :, :1, :])).expand_as(c_in)
+                col_max = torch.where(col_has, c_m.amax(dim=1, keepdim=True), torch.zeros_like(c_in[:, :1, :, :])).expand_as(c_in)
+                pair = pair + self.ms_coord_out(torch.cat([row_max, col_max], dim=-1))
         out = self.ms_head(self.head_drop(pair))
         return out[..., 0], torch.sigmoid(out[..., 1])
 
@@ -359,7 +386,7 @@ class GalconGen5Transformer(nn.Module):
     ):
         """Native Gen 5 multi-send forward pass using the layer-6 refined edge track and WDL value head."""
         h, e = self.encode_planets_and_edges(planet_feats, timeline_feats, edge_feats, pad_mask)
-        ms_logits, ms_fracs = self.predict_multi_send(h, edge_feats, edge_hidden=e)
+        ms_logits, ms_fracs = self.predict_multi_send(h, edge_feats, edge_hidden=e, pad_mask=pad_mask)
         wdl_logits = self.decode_wdl_from_hidden(h, pad_mask)
         wdl_p = F.softmax(wdl_logits, dim=-1)
         value = (wdl_p[:, 2] - wdl_p[:, 0] - self.contempt * wdl_p[:, 1]).clamp(-1.0, 1.0)
@@ -389,7 +416,7 @@ class GalconGen5Transformer(nn.Module):
     ):
         """Compatibility forward pass deriving single-target logits from native Gen 5 multi-send logits."""
         h, e = self.encode_planets_and_edges(planet_feats, timeline_feats, edge_feats, pad_mask)
-        ms_logits, ms_fracs = self.predict_multi_send(h, edge_feats, edge_hidden=e)
+        ms_logits, ms_fracs = self.predict_multi_send(h, edge_feats, edge_hidden=e, pad_mask=pad_mask)
         value = self.decode_value_from_hidden(h, pad_mask)
         # Synthesize conservative hold logit = 0.0 vs ms_logits so single-target fallback stays coherent
         hold_logit = torch.zeros_like(ms_logits[:, :, :1])
@@ -412,15 +439,18 @@ def build_galcon_gen5_transformer(
     edge_hidden: int = 24,
     num_val_queries: int = 4,
     feature_version: int = 2,
+    enable_ms_coord: bool = False,
     contempt: float = 0.0,
     dropout: float = 0.08,
 ) -> GalconGen5Transformer:
     """Instantiate the Gen 5 (~2.93M) Edge-Gated Galcon Transformer with WDL value head."""
-    p_dim = 28 if int(feature_version) >= 3 else 22
+    fv = int(feature_version)
+    p_dim = 28 if fv >= 3 else 22
+    e_dim = 16 if fv >= 4 else 12
     return GalconGen5Transformer(
         planet_dim=p_dim,
         timeline_dim=8,
-        edge_dim=12,
+        edge_dim=e_dim,
         redir_dim=10,
         d_model=d_model,
         n_heads=n_heads,
@@ -428,7 +458,8 @@ def build_galcon_gen5_transformer(
         dim_ff=dim_ff,
         edge_hidden=edge_hidden,
         num_val_queries=num_val_queries,
-        feature_version=int(feature_version),
+        feature_version=fv,
+        enable_ms_coord=bool(enable_ms_coord),
         contempt=contempt,
         dropout=dropout,
     )
@@ -468,6 +499,72 @@ def upgrade_gen5_v2_to_v3(ckpt_in: str, ckpt_out: str) -> str:
     """Load a Gen 5 v2 checkpoint from disk, widen it zero-initialized to v3, and save to ``ckpt_out``."""
     ck = torch.load(str(ckpt_in), map_location="cpu", weights_only=False)
     sd, cfg = upgrade_gen5_state_dict_v2_to_v3(ck["model_state_dict"], ck["model_config"])
+    out = dict(ck)
+    out["model_state_dict"] = sd
+    out["model_config"] = cfg
+    torch.save(out, str(ckpt_out))
+    return str(ckpt_out)
+
+
+def upgrade_gen5_state_dict_to_v4(
+    state_dict: dict,
+    model_config: dict,
+    *,
+    enable_ms_coord: bool = True,
+    seed: int = 30001,
+) -> Tuple[dict, dict]:
+    """Exact zero-init upgrade of a Gen 5 v2/v3 checkpoint to v4 (``planet_dim=28, edge_dim=16`` + optional ``ms_coord``).
+
+    - Widens ``node_in.0.weight`` from ``22+192`` to ``28+192`` (zero cols at ``22:28``) if upgrading from v2.
+    - Widens ``edge_in.0.weight`` and ``ms_raw_edge_proj.weight`` from ``12`` to ``16`` (zero cols at ``12:16``).
+    - If ``enable_ms_coord=True`` and not already present, initializes ``ms_coord_norm`` + ``ms_coord_in``
+      with deterministic Kaiming init and ``ms_coord_out`` with exact zeros so step-0 outputs remain bit-exact
+      (``0.000e+00`` diff) while providing immediate non-zero gradients to ``ms_coord_out`` on step 1.
+    """
+    sd, cfg = upgrade_gen5_state_dict_v2_to_v3(state_dict, model_config)
+    sd = {k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in sd.items()}
+    old_edim = int(cfg.get("edge_dim", 12))
+    if old_edim == 12:
+        for key in ("edge_in.0.weight", "ms_raw_edge_proj.weight"):
+            w = sd[key]
+            if w.ndim != 2 or w.shape[1] != 12:
+                raise ValueError(f"Unexpected {key} shape {tuple(w.shape)}; expected (*, 12)")
+            nw = torch.zeros((w.shape[0], 16), dtype=w.dtype, device=w.device)
+            nw[:, :12] = w
+            sd[key] = nw
+        cfg["edge_dim"] = 16
+    elif old_edim != 16:
+        raise ValueError(f"Expected edge_dim=12 or 16 for v4 upgrade, got {old_edim}")
+
+    cfg["feature_version"] = 4
+    want_coord = bool(enable_ms_coord or cfg.get("enable_ms_coord", False))
+    cfg["enable_ms_coord"] = want_coord
+    if want_coord and "ms_coord_out.weight" not in sd:
+        d_model = int(cfg.get("d_model", 192))
+        ms_hid = d_model // 2
+        g = torch.Generator(device="cpu").manual_seed(int(seed))
+        ref_t = sd["ms_src_proj.weight"]
+        sd["ms_coord_norm.weight"] = torch.ones((ms_hid,), dtype=ref_t.dtype, device=ref_t.device)
+        sd["ms_coord_norm.bias"] = torch.zeros((ms_hid,), dtype=ref_t.dtype, device=ref_t.device)
+        bound = 1.0 / math.sqrt(float(ms_hid))
+        sd["ms_coord_in.weight"] = (
+            torch.empty((ms_hid, ms_hid), dtype=torch.float32).uniform_(-bound, bound, generator=g).to(dtype=ref_t.dtype, device=ref_t.device)
+        )
+        sd["ms_coord_in.bias"] = torch.zeros((ms_hid,), dtype=ref_t.dtype, device=ref_t.device)
+        sd["ms_coord_out.weight"] = torch.zeros((ms_hid, 2 * ms_hid), dtype=ref_t.dtype, device=ref_t.device)
+        sd["ms_coord_out.bias"] = torch.zeros((ms_hid,), dtype=ref_t.dtype, device=ref_t.device)
+    return sd, cfg
+
+
+def upgrade_gen5_to_v4(ckpt_in: str, ckpt_out: str, *, enable_ms_coord: bool = True, seed: int = 30001) -> str:
+    """Load a Gen 5 v2/v3 checkpoint from disk, upgrade zero-initialized to v4 (+ms_coord), and save to ``ckpt_out``."""
+    ck = torch.load(str(ckpt_in), map_location="cpu", weights_only=False)
+    sd, cfg = upgrade_gen5_state_dict_to_v4(
+        ck["model_state_dict"],
+        ck["model_config"],
+        enable_ms_coord=enable_ms_coord,
+        seed=seed,
+    )
     out = dict(ck)
     out["model_state_dict"] = sd
     out["model_config"] = cfg
@@ -604,6 +701,15 @@ class FastGen5Infer(nn.Module):
             torch.cat([model.ms_edge_proj.weight.detach(), model.ms_raw_edge_proj.weight.detach()], dim=1)
         )
         self.ms_edge_both.bias.copy_(model.ms_edge_proj.bias.detach() + model.ms_raw_edge_proj.bias.detach())
+        self.has_ms_coord: bool = bool(getattr(model, "enable_ms_coord", False))
+        if self.has_ms_coord:
+            self.ms_coord_norm = copy.deepcopy(model.ms_coord_norm)
+            self.ms_coord_in = copy.deepcopy(model.ms_coord_in)
+            self.ms_coord_out = copy.deepcopy(model.ms_coord_out)
+        else:
+            self.ms_coord_norm = nn.LayerNorm(ms_hid)
+            self.ms_coord_in = nn.Linear(ms_hid, ms_hid)
+            self.ms_coord_out = nn.Linear(2 * ms_hid, ms_hid)
         self.ms_head = copy.deepcopy(model.ms_head)
 
         self.register_buffer(
@@ -659,6 +765,15 @@ class FastGen5Infer(nn.Module):
             + sd[..., H_ms:].unsqueeze(1)
             + self.ms_edge_both(torch.cat([e, edge_feats], dim=-1))
         )
+        if self.has_ms_coord:
+            N = pair.shape[1]
+            if N > 1:
+                c_in = F.silu(self.ms_coord_in(self.ms_coord_norm(pair)))
+                eye_m = torch.eye(N, dtype=torch.bool, device=pair.device).unsqueeze(0).unsqueeze(-1)
+                c_m = c_in.masked_fill(eye_m, -1e4)
+                row_max = c_m.amax(dim=2, keepdim=True).expand_as(c_in)
+                col_max = c_m.amax(dim=1, keepdim=True).expand_as(c_in)
+                pair = pair + self.ms_coord_out(torch.cat([row_max, col_max], dim=-1))
         out = self.ms_head(pair)
         return out[..., 0], torch.sigmoid(out[..., 1])
 

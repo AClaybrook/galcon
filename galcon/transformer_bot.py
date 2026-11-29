@@ -55,6 +55,7 @@ GALCON_EDGE_DIM = 10
 GALCON_PLANET_DIM_V2 = 22
 GALCON_PLANET_DIM_V3 = 28  # v2 + 6 long-range arrival overflow buckets beyond timeline_horizon H
 GALCON_EDGE_DIM_V2 = 12
+GALCON_EDGE_DIM_V4 = 16  # v2 + 4 full-horizon in-flight & exact-coverage edge features
 GALCON_REDIR_DIM = 10
 
 
@@ -255,7 +256,7 @@ def extract_galcon_features(
     n = len(planets)
     planet_ids = [p.id for p in planets]
     p_dim = GALCON_PLANET_DIM_V3 if feature_version >= 3 else (GALCON_PLANET_DIM_V2 if feature_version >= 2 else GALCON_PLANET_DIM)
-    e_dim = GALCON_EDGE_DIM_V2 if feature_version >= 2 else GALCON_EDGE_DIM
+    e_dim = GALCON_EDGE_DIM_V4 if feature_version >= 4 else (GALCON_EDGE_DIM_V2 if feature_version >= 2 else GALCON_EDGE_DIM)
 
     if n == 0:
         return EncodedGalconState(
@@ -412,19 +413,25 @@ def extract_galcon_features(
         pf[:, 20] = deficit_log
         pf[:, 21] = rush_threat
 
+    ov_my0 = np.zeros((n,), dtype=np.float64)
+    ov_en0 = np.zeros((n,), dtype=np.float64)
+    ov_my1 = np.zeros((n,), dtype=np.float64)
+    ov_en1 = np.zeros((n,), dtype=np.float64)
+    ov_my2 = np.zeros((n,), dtype=np.float64)
+    ov_en2 = np.zeros((n,), dtype=np.float64)
+    my_inf_all = np.zeros((n,), dtype=np.float64)
+    en_inf_all = np.zeros((n,), dtype=np.float64)
     if feature_version >= 3:
-        ov_my0 = np.zeros((n,), dtype=np.float64)
-        ov_en0 = np.zeros((n,), dtype=np.float64)
-        ov_my1 = np.zeros((n,), dtype=np.float64)
-        ov_en1 = np.zeros((n,), dtype=np.float64)
-        ov_my2 = np.zeros((n,), dtype=np.float64)
-        ov_en2 = np.zeros((n,), dtype=np.float64)
         if sim.fleets:
             id_to_idx = {p.id: i for i, p in enumerate(planets)}
             for fl in sim.fleets.values():
                 idx_p = id_to_idx.get(fl.target, -1)
                 if idx_p < 0:
                     continue
+                if fl.owner == player:
+                    my_inf_all[idx_p] += fl.ships
+                else:
+                    en_inf_all[idx_p] += fl.ships
                 d_fl = max(0.0, math.hypot(xs64[idx_p] - fl.x, ys64[idx_p] - fl.y) - rs64[idx_p] - SHIP_RADIUS)
                 eta_fl = max(1, int(math.ceil((d_fl - ARRIVAL_EPS) / step_dist)))
                 t_i = eta_fl - 1
@@ -499,6 +506,36 @@ def extract_galcon_features(
     if feature_version >= 2:
         ef[:, :, 10] = np.minimum(1.0, need / np.maximum(1.0, src_ships))
         ef[:, :, 11] = ((is_en_b[None, :]) & (prods64[None, :] >= 70.0) & (src_ships > need)).astype(np.float32)
+    if feature_version >= 4:
+        my_ov_j = (ov_my0 + ov_my1 + ov_my2)[None, :]
+        en_ov_j = (ov_en0 + ov_en1 + ov_en2)[None, :]
+        my_all_j = my_inf_all[None, :]
+        en_all_j = en_inf_all[None, :]
+        rem_non_mine = ships_eta.astype(np.float64) + extra.astype(np.float64) + en_ov_j - my_ov_j
+        rem_mine = en_ov_j - ships_eta.astype(np.float64) - my_ov_j
+        need_over = np.where(
+            owner_eta <= 0.0,
+            np.where(rem_non_mine > -1.5, rem_non_mine + 1.5, 0.0),
+            np.where(rem_mine > 0.0, rem_mine + 1.5, 0.0),
+        )
+        need_full = np.where(
+            etas <= float(H),
+            np.where(owner_eta <= 0.0, need.astype(np.float64), 0.0),
+            need_over,
+        )
+        nf_ratio = need_full / np.maximum(1.0, src_ships.astype(np.float64))
+        already_cov = (
+            (is_neu_b[None, :] & (my_all_j >= ships64[None, :] + 1.5) & (en_all_j < 0.5))
+            | (
+                (etas > float(H))
+                & (owner_eta <= 0.0)
+                & (my_ov_j >= ships_eta.astype(np.float64) + extra.astype(np.float64) + en_ov_j + 1.5)
+            )
+        )
+        ef[:, :, 12] = np.broadcast_to((np.log1p(np.maximum(0.0, my_all_j)) / 5.5).astype(np.float32), (n, n))
+        ef[:, :, 13] = np.broadcast_to((np.log1p(np.maximum(0.0, en_all_j)) / 5.5).astype(np.float32), (n, n))
+        ef[:, :, 14] = np.minimum(1.5, nf_ratio).astype(np.float32)
+        ef[:, :, 15] = already_cov.astype(np.float32)
     ef[~legal] = 0.0
 
     return EncodedGalconState(
@@ -751,7 +788,9 @@ def pad_galcon_state(enc: EncodedGalconState) -> Dict[str, np.ndarray]:
         )
     )
     e_dim = enc.edge_feats.shape[-1] if enc.edge_feats.ndim == 3 else (
-        GALCON_EDGE_DIM_V2 if enc.feature_version >= 2 else GALCON_EDGE_DIM
+        GALCON_EDGE_DIM_V4 if enc.feature_version >= 4 else (
+            GALCON_EDGE_DIM_V2 if enc.feature_version >= 2 else GALCON_EDGE_DIM
+        )
     )
     pf = np.zeros((GALCON_MAX_PLANETS, p_dim), dtype=np.float32)
     tf = np.zeros((GALCON_MAX_PLANETS, enc.timeline_feats.shape[1], GALCON_TIMELINE_DIM), dtype=np.float32)
@@ -1055,10 +1094,12 @@ def load_galcon_model_from_checkpoint(
     if model_cls == "GalconGen5Transformer" or any(k.startswith("val_wdl_head.") for k in sd.keys()):
         fv = int(cfg.get("feature_version", 2))
         default_pdim = GALCON_PLANET_DIM_V3 if fv >= 3 else GALCON_PLANET_DIM_V2
+        default_edim = GALCON_EDGE_DIM_V4 if fv >= 4 else GALCON_EDGE_DIM_V2
+        has_coord = bool(cfg.get("enable_ms_coord", False) or any(k.startswith("ms_coord_") for k in sd.keys()))
         model = GalconGen5Transformer(
             planet_dim=int(cfg.get("planet_dim", default_pdim)),
             timeline_dim=int(cfg.get("timeline_dim", GALCON_TIMELINE_DIM)),
-            edge_dim=int(cfg.get("edge_dim", GALCON_EDGE_DIM_V2)),
+            edge_dim=int(cfg.get("edge_dim", default_edim)),
             redir_dim=int(cfg.get("redir_dim", GALCON_REDIR_DIM)),
             d_model=int(cfg.get("d_model", 192)),
             n_heads=int(cfg.get("n_heads", 6)),
@@ -1067,6 +1108,7 @@ def load_galcon_model_from_checkpoint(
             edge_hidden=int(cfg.get("edge_hidden", 24)),
             num_val_queries=int(cfg.get("num_val_queries", 4)),
             feature_version=fv,
+            enable_ms_coord=has_coord,
             dropout=float(cfg.get("dropout", 0.0)),
         ).to(device)
         model.load_state_dict(sd)

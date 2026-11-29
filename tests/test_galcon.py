@@ -4225,3 +4225,158 @@ def test_wave29_v3_overflow_parity_upgrade_and_norm_edge_ppo(tmp_path):
     assert called == {"compact": 1, "large": 0}
     routed.act(sim_l, 1)
     assert called == {"compact": 1, "large": 1}
+
+
+def test_wave30_v4_edge_parity_ms_coord_and_self_distill(tmp_path):
+    """v4 (28d/16d) Python/C99/C++ parity, zero-init v4+ms_coord upgrade (eager+TorchScript), surgical self-distill, & v4 PPO."""
+    from galcon.fast_c import HAS_FAST_C
+    from galcon.fast_sim_cpp import HAS_FAST_SIM_CPP, FastGalconCppSim
+    from galcon.gen5_model import build_fast_gen5_infer, build_galcon_gen5_transformer, upgrade_gen5_to_v4
+    from galcon.sim import Fleet, Planet
+    from galcon.train import _load_gen4_policy_from_ckpt, rl_mirror_league_ppo_gen4, self_distill_gen5_pure
+    from galcon.transformer_bot import (
+        GALCON_EDGE_DIM_V4,
+        GALCON_PLANET_DIM_V3,
+        GalconTransformerAgent,
+        extract_galcon_features,
+        extract_galcon_features_from_cpp,
+        pad_galcon_state,
+    )
+
+    # 1. Wide map exercising BOTH neutral already-covered (<=H) and long-range ETA>H friendly fleet coverage
+    planets = [
+        Planet(id=1, owner=1, ships=100.0, x=20.0, y=100.0, production=100.0, radius=20.0),
+        Planet(id=2, owner=2, ships=50.0, x=540.0, y=100.0, production=100.0, radius=20.0),
+        Planet(id=3, owner=0, ships=20.0, x=150.0, y=180.0, production=60.0, radius=16.0),
+    ]
+    # Fleet 101: my 90 ships -> planet 2 at ETA=25 (>H=20)
+    # Fleet 102: my 25 ships -> neutral 3 at ETA=8 (already covers 20 + 1.5!)
+    fleets = [
+        Fleet(id=101, owner=1, ships=90.0, x=514.0 - 245.0, y=100.0, source=1, target=2),
+        Fleet(id=102, owner=1, ships=25.0, x=150.0 - 95.0, y=180.0, source=1, target=3),
+    ]
+    sim = GalconSim(planets, fleets=fleets, width=560.0, height=340.0, max_ticks=240, use_cpp=False)
+    py_v4 = extract_galcon_features(sim, 1, feature_version=4, _use_fast_c=False)
+    py_v3 = extract_galcon_features(sim, 1, feature_version=3, _use_fast_c=False)
+    assert py_v4.planet_feats.shape == (3, GALCON_PLANET_DIM_V3)
+    assert py_v4.edge_feats.shape == (3, 3, GALCON_EDGE_DIM_V4)
+    assert np.max(np.abs(py_v4.edge_feats[:, :, :12] - py_v3.edge_feats)) == 0.0
+    # Edge 0->2 (planet 1 -> neutral 3): my_inf_all=25, already_cov=1.0
+    assert abs(py_v4.edge_feats[0, 2, 12] - np.log1p(25.0) / 5.5) < 1e-5
+    assert py_v4.edge_feats[0, 2, 15] == 1.0
+    # Edge 0->1 (planet 1 -> enemy 2, ETA>20): my_inf_all=90 is visible in col 12!
+    assert abs(py_v4.edge_feats[0, 1, 12] - np.log1p(90.0) / 5.5) < 1e-5
+    assert py_v4.edge_feats[0, 1, 14] < py_v4.edge_feats[0, 1, 10]  # full-horizon need_ratio reflects 90 in-flight ships
+
+    if HAS_FAST_C:
+        c_v4 = extract_galcon_features(sim, 1, feature_version=4, _use_fast_c=True)
+        assert np.max(np.abs(c_v4.edge_feats - py_v4.edge_feats)) < 1e-5
+        assert np.max(np.abs(c_v4.planet_feats - py_v4.planet_feats)) < 1e-5
+        if HAS_FAST_SIM_CPP:
+            cpp = FastGalconCppSim.from_sim(sim)
+            cpp_v4, _, _ = extract_galcon_features_from_cpp(cpp, 1, feature_version=4)
+            assert cpp_v4 is not None and np.max(np.abs(cpp_v4.edge_feats - py_v4.edge_feats)) < 1e-5
+
+    # 2. Verify exact zero-init v2 -> v4 + ms_coord upgrade parity in eager + FastGen5Infer TorchScript
+    m2 = build_galcon_gen5_transformer(
+        d_model=32, n_heads=4, n_layers=1, dim_ff=64, edge_hidden=8, num_val_queries=2, dropout=0.0
+    ).eval()
+    v2_p = tmp_path / "g5_v2.pt"
+    v4_p = tmp_path / "g5_v4.pt"
+    torch.save(
+        {
+            "model_config": m2.config,
+            "model_state_dict": m2.state_dict(),
+            "has_trained_redir": True,
+            "has_trained_multi_send": True,
+            "use_canonical_d4": True,
+        },
+        v2_p,
+    )
+    upgrade_gen5_to_v4(str(v2_p), str(v4_p), enable_ms_coord=True)
+    ag2 = GalconTransformerAgent(v2_p, use_d4_tta=False)
+    ag4 = GalconTransformerAgent(v4_p, use_d4_tta=False)
+    assert ag4.feature_version == 4 and ag4.model.enable_ms_coord and ag4._fast_infer is not None
+    py_v2 = extract_galcon_features(sim, 1, feature_version=2, _use_fast_c=False)
+    with torch.no_grad():
+        pf2 = torch.from_numpy(py_v2.planet_feats[None])
+        pf4 = torch.from_numpy(py_v4.planet_feats[None])
+        tf = torch.from_numpy(py_v4.timeline_feats[None])
+        ef2 = torch.from_numpy(py_v2.edge_feats[None])
+        ef4 = torch.from_numpy(py_v4.edge_feats[None])
+        pm = torch.ones((1, 3), dtype=torch.bool)
+        l2, f2, v2 = ag2.model.forward_multi_send(pf2, tf, ef2, pm)
+        l4, f4, v4 = ag4.model.forward_multi_send(pf4, tf, ef4, pm)
+        assert float((l2 - l4).abs().max()) < 1e-6
+        assert float((f2 - f4).abs().max()) < 1e-6
+        assert float((v2 - v4).abs().max()) < 1e-6
+        fast4 = build_fast_gen5_infer(ag4.model)
+        assert fast4 is not None
+        fl4, ff4, fv4 = fast4.eval_ms(pf4, tf, ef4, 0.0, True)
+        assert float((fl4 - l4).abs().max()) < 1e-5
+        assert float((ff4 - f4).abs().max()) < 1e-5
+
+    # 3. Verify surgical self-distillation updates ms_coord + new v4 slices while keeping trunk & old slices 100% frozen
+    pad = pad_galcon_state(py_v4)
+    M = 12
+    ms_tar = np.zeros((M, 32, 32), dtype=np.float32)
+    ms_tar[:, 0, 1] = 1.0
+    ms_fr = np.zeros((M, 32, 32), dtype=np.float32)
+    ms_fr[:, 0, 1] = 0.35
+    synth = {
+        "planet_feats": np.repeat(pad["planet_feats"][None], M, axis=0),
+        "timeline_feats": np.repeat(pad["timeline_feats"][None], M, axis=0),
+        "edge_feats": np.repeat(pad["edge_feats"][None], M, axis=0),
+        "legal_edges": np.repeat(pad["legal_edges"][None], M, axis=0),
+        "owned_mask": np.repeat(pad["owned_mask"][None], M, axis=0),
+        "pad_mask": np.repeat(pad["pad_mask"][None], M, axis=0),
+        "ms_target": ms_tar,
+        "ms_frac": ms_fr,
+    }
+    sd_out = tmp_path / "g5_v4_distilled.pt"
+    self_distill_gen5_pure(synth, student_init=v4_p, out_path=sd_out, epochs=3, batch_size=6, lr=5e-3, surgical=True)
+    ck0 = torch.load(v4_p, map_location="cpu", weights_only=False)["model_state_dict"]
+    ck1 = torch.load(sd_out, map_location="cpu", weights_only=False)["model_state_dict"]
+    assert float((ck1["layers.0.qkv.weight"] - ck0["layers.0.qkv.weight"]).abs().max()) == 0.0
+    assert float((ck1["val_wdl_head.0.weight"] - ck0["val_wdl_head.0.weight"]).abs().max()) == 0.0
+    assert float((ck1["edge_in.0.weight"][:, :12] - ck0["edge_in.0.weight"][:, :12]).abs().max()) == 0.0
+    assert float((ck1["node_in.0.weight"][:, :22] - ck0["node_in.0.weight"][:, :22]).abs().max()) == 0.0
+    assert float(ck1["ms_coord_out.weight"].abs().max()) > 0.0
+    assert float(ck1["ms_raw_edge_proj.weight"][:, 12:16].abs().max()) > 0.0
+    # Verify non-zero ms_coord still matches TorchScript FastGen5Infer identically!
+    ag_sd = GalconTransformerAgent(sd_out, use_d4_tta=False)
+    assert ag_sd._fast_infer is not None
+    with torch.no_grad():
+        ls_e, fs_e, vs_e = ag_sd.model.forward_multi_send(pf4, tf, ef4, pm)
+        ls_f, fs_f, vs_f = ag_sd._fast_infer.eval_ms(pf4, tf, ef4, 0.0, True)
+        assert float((ls_e - ls_f).abs().max()) < 1e-5
+        assert float((fs_e - fs_f).abs().max()) < 1e-5
+
+    # 4. Verify v4+ms_coord runs gen4_ppo (both standard and fast cached freeze_trunk=True) and persists metadata cleanly
+    ppo_out = tmp_path / "g5_v4_ppo.pt"
+    rl_mirror_league_ppo_gen4(
+        v4_p,
+        ppo_out,
+        iters=1,
+        pairs_per_iter=1,
+        lr=5e-3,
+        ent_coef=0.0,
+        freeze_trunk=True,
+        act_every=2,
+        rollout_temp=0.60,
+        eval_every=2,
+        seed=30002,
+        workers=1,
+        compact_map_prob=1.0,
+        large_map_prob=0.0,
+    )
+    ppo_final = ppo_out.with_name(ppo_out.stem + "_final.pt")
+    m_ppo = _load_gen4_policy_from_ckpt(ppo_final)
+    assert m_ppo.feature_version == 4 and m_ppo.config["edge_dim"] == GALCON_EDGE_DIM_V4 and m_ppo.enable_ms_coord
+    ck_ppo = torch.load(ppo_final, map_location="cpu", weights_only=False)["model_state_dict"]
+    assert float((ck_ppo["layers.0.qkv.weight"] - ck0["layers.0.qkv.weight"]).abs().max()) == 0.0
+    assert float((ck_ppo["val_wdl_head.0.weight"] - ck0["val_wdl_head.0.weight"]).abs().max()) == 0.0
+    assert float((ck_ppo["ms_raw_edge_proj.weight"][:, :12] - ck0["ms_raw_edge_proj.weight"][:, :12]).abs().max()) == 0.0
+    assert float(ck_ppo["ms_coord_out.weight"].abs().max()) > 0.0
+    assert float(ck_ppo["ms_raw_edge_proj.weight"][:, 12:16].abs().max()) > 0.0
+
