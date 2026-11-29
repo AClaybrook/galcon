@@ -1323,6 +1323,9 @@ def _redir_batch_loss(
         ef = ef[:, :max_n, :max_n]
         pm = pm[:, :max_n]
         rfeats = rfeats[:, :, :max_n]
+    exp_pdim = int(getattr(model, "config", {}).get("planet_dim", pf.shape[-1]))
+    if pf.shape[-1] < exp_pdim:
+        pf = F.pad(pf, (0, exp_pdim - pf.shape[-1]))
     h = model.encode_planets(pf, tf, ef, pm)
     rlogits = model.predict_redir_logits(h, cur_idx, rfeats, pm)
     if not rmask.any():
@@ -2641,6 +2644,7 @@ def _gen4_ei_worker(
     compact_map_prob: float = 0.0,
     league_opp_strs: Tuple[str, ...] = (),
     student_horizon: int = GALCON_TIMELINE_HORIZON,
+    student_feature_version: int = 2,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
     torch.set_num_threads(1)
     return collect_gen4_multisend_ei_dataset(
@@ -2660,6 +2664,7 @@ def _gen4_ei_worker(
         act_every=act_every,
         workers=1,
         student_horizon=student_horizon,
+        student_feature_version=student_feature_version,
     )
 
 
@@ -2691,6 +2696,7 @@ def collect_gen4_multisend_ei_dataset(
     act_every: int = 2,
     workers: int = 1,
     student_horizon: int = GALCON_TIMELINE_HORIZON,
+    student_feature_version: int = 2,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
     """Collect winning/drawing multi-send trajectories from our Opponent-Adaptive Reactive Search.
 
@@ -2702,6 +2708,7 @@ def collect_gen4_multisend_ei_dataset(
     masking passive draw trajectories from policy updates.
     Set ``act_every=1`` to play full-speed 1-tick tournament cadence (recording alternating even/odd ticks).
     ``student_horizon`` sets the recorded timeline length (the teacher Search still plays with its own horizon).
+    ``student_feature_version`` sets the recorded feature version (2=22d, 3=28d with long-horizon overflow buckets).
     """
     act_every = max(1, int(act_every))
     league_strs = tuple(str(Path(p).resolve()) for p in (league_opp_ckpts or ()) if Path(p).is_file())
@@ -2735,6 +2742,7 @@ def collect_gen4_multisend_ei_dataset(
                     compact_map_prob,
                     league_strs,
                     int(student_horizon),
+                    int(student_feature_version),
                 )
                 for idx, cnt in enumerate(shards)
             ]
@@ -2956,7 +2964,9 @@ def collect_gen4_multisend_ei_dataset(
                     rec_tick = (act_every >= 2) or (sim.tick <= 12) or (sim.tick % 2 == (g % 2))
                     for pid in search_pids:
                         ag = search_ag if (is_selfplay or pid == our_pid or league_opp is None) else league_opp
-                        enc = extract_galcon_features(sim, pid, feature_version=2, timeline_horizon=student_horizon)
+                        enc = extract_galcon_features(
+                            sim, pid, feature_version=int(student_feature_version), timeline_horizon=student_horizon
+                        )
                         so, ss = _snapshot_planet_state(sim, enc.planet_ids, pid)
                         snaps_by_p[pid].append((sim.tick, so, ss))
                         best_plan, _, _, best_sc = ag.act_with_search_info(sim, pid)
@@ -3328,14 +3338,16 @@ def train_gen4_multisend_supervised(
         label = "Gen5-EdgeGated-WDL-EI"
         if is_gen5_ckpt and ckpt is not None:
             cfg = ckpt["model_config"]
+            fv_g5 = int(cfg.get("feature_version", 2))
             model: nn.Module = GalconGen5Transformer(
+                planet_dim=int(cfg.get("planet_dim", 28 if fv_g5 >= 3 else 22)),
                 d_model=int(cfg.get("d_model", 192)),
                 n_heads=int(cfg.get("n_heads", 6)),
                 n_layers=int(cfg.get("n_layers", 6)),
                 dim_ff=int(cfg.get("dim_ff", 384)),
                 edge_hidden=int(cfg.get("edge_hidden", 24)),
                 num_val_queries=int(cfg.get("num_val_queries", 4)),
-                feature_version=int(cfg.get("feature_version", 2)),
+                feature_version=fv_g5,
                 dropout=float(cfg.get("dropout", 0.08)),
             )
             model.load_state_dict(ckpt["model_state_dict"], strict=False)
@@ -3490,7 +3502,8 @@ def _fast_gen4_neural_act(
 ) -> List[Order]:
     """Fast 1x Canonical D4 multi-send + native /REDIR actor for Gen 4 league snapshots."""
     t_hor = int(getattr(model, "timeline_horizon", GALCON_TIMELINE_HORIZON))
-    enc = extract_galcon_features(sim, player, feature_version=2, timeline_horizon=t_hor)
+    fv = int(getattr(model, "feature_version", 2))
+    enc = extract_galcon_features(sim, player, feature_version=fv, timeline_horizon=t_hor)
     n = len(enc.planet_ids)
     if n == 0 or not np.any(enc.owned_mask):
         return []
@@ -3573,17 +3586,19 @@ def _load_gen4_policy_from_ckpt(ckpt_path: Path, *, allow_non_ms: bool = False):
     ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     cfg = ckpt["model_config"]
     t_hor = int(cfg.get("timeline_horizon", ckpt.get("timeline_horizon", GALCON_TIMELINE_HORIZON)))
+    fv = int(cfg.get("feature_version", 2))
     if cfg.get("model_class") == "GalconGen5Transformer" or any(
         k.startswith("val_wdl_head.") for k in ckpt["model_state_dict"]
     ):
         model = GalconGen5Transformer(
+            planet_dim=int(cfg.get("planet_dim", 28 if fv >= 3 else 22)),
             d_model=int(cfg.get("d_model", 192)),
             n_heads=int(cfg.get("n_heads", 6)),
             n_layers=int(cfg.get("n_layers", 6)),
             dim_ff=int(cfg.get("dim_ff", 384)),
             edge_hidden=int(cfg.get("edge_hidden", 24)),
             num_val_queries=int(cfg.get("num_val_queries", 4)),
-            feature_version=int(cfg.get("feature_version", 2)),
+            feature_version=fv,
         )
         model.load_state_dict(ckpt["model_state_dict"])
         model.timeline_horizon = t_hor
@@ -3598,7 +3613,7 @@ def _load_gen4_policy_from_ckpt(ckpt_path: Path, *, allow_non_ms: bool = False):
         n_heads=int(cfg["n_heads"]),
         n_layers=int(cfg["n_layers"]),
         dim_ff=int(cfg["dim_ff"]),
-        feature_version=int(cfg.get("feature_version", 2)),
+        feature_version=fv,
         enable_multi_send=enable_ms,
     )
     model.load_state_dict(ckpt["model_state_dict"])
@@ -3626,11 +3641,13 @@ def _run_gen4_ppo_episode(
     max_sends_per_planet: int,
     act_every: int = 2,
     rollout_temp: float = 1.0,
+    norm_edge_lp: bool = False,
 ):
     """Run one Gen 4/5 multi-send PPO rollout episode and compute GAE advantages/returns."""
     act_every = max(1, int(act_every))
     inv_temp = 1.0 / max(0.15, float(rollout_temp))
     t_hor = int(getattr(policy, "timeline_horizon", GALCON_TIMELINE_HORIZON))
+    fv = int(getattr(policy, "feature_version", 2))
     opp_pid = 2 if ours_pid == 1 else 1
     sim = GalconSim.create(
         seed=map_seed, num_planets=n_pl, width=w, height=h, max_ticks=_galcon_max_ticks_for_planets(n_pl), symmetric=sym
@@ -3640,7 +3657,7 @@ def _run_gen4_ppo_episode(
     prev_pot = evaluate_galcon_state(sim, ours_pid)
     while not sim.done:
         if sim.tick % act_every == 0:
-            enc = extract_galcon_features(sim, ours_pid, feature_version=2, timeline_horizon=t_hor)
+            enc = extract_galcon_features(sim, ours_pid, feature_version=fv, timeline_horizon=t_hor)
             n = len(enc.planet_ids)
             so, ss = _snapshot_planet_state(sim, enc.planet_ids, ours_pid)
             snaps.append((sim.tick, so, ss))
@@ -3671,13 +3688,15 @@ def _run_gen4_ppo_episode(
                             a_np[i] = 0.0
                             a_np[i, keep] = 1.0
                 a_edge = torch.from_numpy(a_np)
-                lp_bern = (b_dist.log_prob(a_edge) * edge_m.float()).sum()
+                edge_f = edge_m.float()
+                lp_bern = (b_dist.log_prob(a_edge) * edge_f).sum()
 
                 f_mu = ms_f[0].clamp(0.06, 0.98)
                 f_dist = torch.distributions.Normal(f_mu, frac_std)
                 f_samp = f_dist.sample().clamp(0.06, 1.0)
                 lp_frac = (f_dist.log_prob(f_samp) * a_edge).sum()
-                total_lp = float((lp_bern + 0.20 * lp_frac).item())
+                lp_scale = math.sqrt(64.0 / max(1.0, float(edge_f.sum().item()))) if norm_edge_lp else 1.0
+                total_lp = float(((lp_bern + 0.20 * lp_frac) * lp_scale).item())
                 v_pred = float(val[0].item())
 
                 o_ours: List[Order] = []
@@ -3809,6 +3828,7 @@ def _run_gen4_ppo_episodes_batched(
     max_sends_per_planet: int,
     act_every: int = 2,
     rollout_temp: float = 1.0,
+    norm_edge_lp: bool = False,
 ):
     """Run multiple Gen 4/5 PPO rollout episodes in lockstep with batched policy inference.
 
@@ -3818,6 +3838,7 @@ def _run_gen4_ppo_episodes_batched(
     act_every = max(1, int(act_every))
     inv_temp = 1.0 / max(0.15, float(rollout_temp))
     t_hor = int(getattr(policy, "timeline_horizon", GALCON_TIMELINE_HORIZON))
+    fv = int(getattr(policy, "feature_version", 2))
     m = len(ep_specs)
     if m == 0:
         return []
@@ -3829,7 +3850,7 @@ def _run_gen4_ppo_episodes_batched(
                 is_boss=s0[8], gamma=gamma, gae_lam=gae_lam, frac_std=frac_std,
                 draw_penalty=draw_penalty, boss_draw_penalty=boss_draw_penalty,
                 max_sends_per_planet=max_sends_per_planet, act_every=act_every,
-                rollout_temp=rollout_temp,
+                rollout_temp=rollout_temp, norm_edge_lp=norm_edge_lp,
             )
         ]
 
@@ -3873,7 +3894,7 @@ def _run_gen4_ppo_episodes_batched(
         for idx in even_act:
             sim = sims[idx]
             ours_pid = ours_pids[idx]
-            enc = extract_galcon_features(sim, ours_pid, feature_version=2, timeline_horizon=t_hor)
+            enc = extract_galcon_features(sim, ours_pid, feature_version=fv, timeline_horizon=t_hor)
             n = len(enc.planet_ids)
             so, ss = _snapshot_planet_state(sim, enc.planet_ids, ours_pid)
             snaps_list[idx].append((sim.tick, so, ss))
@@ -3917,13 +3938,15 @@ def _run_gen4_ppo_episodes_batched(
                             a_np[i] = 0.0
                             a_np[i, keep] = 1.0
                 a_edge = torch.from_numpy(a_np)
-                lp_bern = (b_dist.log_prob(a_edge) * edge_m.float()).sum()
+                edge_f = edge_m.float()
+                lp_bern = (b_dist.log_prob(a_edge) * edge_f).sum()
 
                 f_mu = ms_f_list[bi].clamp(0.06, 0.98)
                 f_dist = torch.distributions.Normal(f_mu, frac_std)
                 f_samp = f_dist.sample().clamp(0.06, 1.0)
                 lp_frac = (f_dist.log_prob(f_samp) * a_edge).sum()
-                total_lp = float((lp_bern + 0.20 * lp_frac).item())
+                lp_scale = math.sqrt(64.0 / max(1.0, float(edge_f.sum().item()))) if norm_edge_lp else 1.0
+                total_lp = float(((lp_bern + 0.20 * lp_frac) * lp_scale).item())
                 v_pred = float(val_list[bi])
 
                 o_ours: List[Order] = []
@@ -4017,23 +4040,44 @@ def _run_gen4_ppo_episodes_batched(
 
 def _gen4_ppo_rollout_worker(args_tuple):
     """Worker entrypoint for parallel paired-mirror Gen 4 PPO rollout collection (batched lockstep + cached bridges)."""
-    (
-        policy_ckpt_str,
-        snap_ckpt_strs,
-        pair_jobs,
-        lua_opp_str,
-        lua_opp2_str,
-        lua_opp3_str,
-        gamma,
-        gae_lam,
-        frac_std,
-        draw_penalty,
-        boss_draw_penalty,
-        max_sends_per_planet,
-        worker_seed,
-        act_every,
-        rollout_temp,
-    ) = args_tuple
+    if len(args_tuple) >= 16:
+        (
+            policy_ckpt_str,
+            snap_ckpt_strs,
+            pair_jobs,
+            lua_opp_str,
+            lua_opp2_str,
+            lua_opp3_str,
+            gamma,
+            gae_lam,
+            frac_std,
+            draw_penalty,
+            boss_draw_penalty,
+            max_sends_per_planet,
+            worker_seed,
+            act_every,
+            rollout_temp,
+            norm_edge_lp,
+        ) = args_tuple
+    else:
+        (
+            policy_ckpt_str,
+            snap_ckpt_strs,
+            pair_jobs,
+            lua_opp_str,
+            lua_opp2_str,
+            lua_opp3_str,
+            gamma,
+            gae_lam,
+            frac_std,
+            draw_penalty,
+            boss_draw_penalty,
+            max_sends_per_planet,
+            worker_seed,
+            act_every,
+            rollout_temp,
+        ) = args_tuple
+        norm_edge_lp = False
     torch.set_num_threads(1)
     torch.manual_seed(worker_seed)
     np.random.seed(worker_seed % (2**31 - 1))
@@ -4134,6 +4178,7 @@ def _gen4_ppo_rollout_worker(args_tuple):
             max_sends_per_planet=max_sends_per_planet,
             act_every=act_every,
             rollout_temp=rollout_temp,
+            norm_edge_lp=norm_edge_lp,
         )
         for (p_idx, side_idx), ep_out in zip(wave_refs, outs):
             pair_results[p_idx][side_idx] = ep_out
@@ -4446,6 +4491,7 @@ def _run_gen4_val_wave_batched(
     opp_objs = [j[9] for j in wave_jobs]
     opp_is_nn = [j[10] for j in wave_jobs]
     t_hor = int(getattr(model_eval, "timeline_horizon", GALCON_TIMELINE_HORIZON))
+    fv = int(getattr(model_eval, "feature_version", 2))
 
     while True:
         active = [idx for idx in range(m) if not sims[idx].done]
@@ -4462,7 +4508,7 @@ def _run_gen4_val_wave_batched(
         pfs = []
         ns = []
         for idx in even_act:
-            enc = extract_galcon_features(sims[idx], a_pids[idx], feature_version=2, timeline_horizon=t_hor)
+            enc = extract_galcon_features(sims[idx], a_pids[idx], feature_version=fv, timeline_horizon=t_hor)
             encs.append(enc)
             pfs.append(canonicalize_galcon_d4(enc.planet_feats))
             ns.append(len(enc.planet_ids))
@@ -4586,6 +4632,7 @@ def rl_mirror_league_ppo_gen4(
     max_sends_per_planet: int = 6,
     act_every: int = 2,
     rollout_temp: float = 1.0,
+    norm_edge_lp: bool = False,
     eval_every: int = 4,
     seed: int = 34000,
     train_threads: int = 2,
@@ -4942,6 +4989,7 @@ def rl_mirror_league_ppo_gen4(
                         seed + it * 10000 + w_i,
                         act_every,
                         rollout_temp,
+                        norm_edge_lp,
                     )
                     for w_i, sh in enumerate(shards)
                     if sh
@@ -5018,14 +5066,14 @@ def rl_mirror_league_ppo_gen4(
                         is_boss=is_boss, gamma=gamma, gae_lam=gae_lam, frac_std=frac_std,
                         draw_penalty=draw_penalty, boss_draw_penalty=boss_draw_penalty,
                         max_sends_per_planet=max_sends_per_planet, act_every=act_every,
-                        rollout_temp=rollout_temp,
+                        rollout_temp=rollout_temp, norm_edge_lp=norm_edge_lp,
                     )
                     ep_b = _run_gen4_ppo_episode(
                         cpu_policy, map_seed, n_pl, w, h, sym, 2, opp_snap, opp_bot,
                         is_boss=is_boss, gamma=gamma, gae_lam=gae_lam, frac_std=frac_std,
                         draw_penalty=draw_penalty, boss_draw_penalty=boss_draw_penalty,
                         max_sends_per_planet=max_sends_per_planet, act_every=act_every,
-                        rollout_temp=rollout_temp,
+                        rollout_temp=rollout_temp, norm_edge_lp=norm_edge_lp,
                     )
                     total_eps += 2
                     won_a, won_b = ep_a[5], ep_b[5]
@@ -5145,6 +5193,9 @@ def rl_mirror_league_ppo_gen4(
                     f_dist = torch.distributions.Normal(f_mu, frac_std)
                     new_lp_frac = (f_dist.log_prob(f_acts) * acts * edge_f).sum(dim=(-1, -2))
                     new_lp = new_lp_bern + 0.20 * new_lp_frac
+                    if norm_edge_lp:
+                        n_edges_b = edge_f.sum(dim=(-1, -2)).clamp_min(1.0)
+                        new_lp = new_lp * torch.sqrt(64.0 / n_edges_b)
 
                     ratio = torch.exp((new_lp - old_lp).clamp(-8.0, 8.0))
                     surr = torch.min(ratio * adv, torch.clamp(ratio, 0.85, 1.15) * adv).mean()
@@ -5581,6 +5632,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--league-opps", default="", help="Optional comma-separated neural Search opponent checkpoints (gen4_ei: dual-recorded Search league games; gen4_ppo: fixed never-pruned sparring snapshots).")
     parser.add_argument("--league-share", type=float, default=0.25, help="gen4_ppo: fraction of pairs per iteration played vs --league-opps checkpoints.")
     parser.add_argument("--timeline-horizon", type=int, default=GALCON_TIMELINE_HORIZON, help="gen4_ei: arrival-timeline length H recorded for the student (Gen 5 checkpoints use 20; the timeline conv is H-agnostic so H=32 warm-starts).")
+    parser.add_argument("--feature-version", type=int, default=2, choices=[2, 3], help="gen4_ei: planet feature version recorded for the student (2=22d, 3=28d with zero-dilution long-horizon overflow buckets).")
     parser.add_argument("--imit-window", type=int, default=8, help="boss_imit: aggregate the boss's actual sends over this many ticks into each target.")
     parser.add_argument("--snapshot-every", type=int, default=0, help="gen4_ppo: also save <out>_itNN.pt every N iterations (0=off).")
     parser.add_argument("--kl-coef", type=float, default=0.030)
@@ -5591,6 +5643,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--opening-pol-weight", type=float, default=1.0, help="Extra policy BCE weight on critical opening ticks (0-12) during gen4_ei.")
     parser.add_argument("--pos-weight", type=float, default=0.0, help="Positive class weight for multi-send BCE in gen4_ei (0=arch default: 2.2 gen5, 4.5 gen4; 1.0=unbiased).")
     parser.add_argument("--ppo-temp", type=float, default=1.0, help="Exact on-policy Bernoulli logit temperature during gen4_ppo rollouts and updates (e.g. 0.55 suppresses tail send noise).")
+    parser.add_argument("--norm-edge-lp", action="store_true", help="Scale per-step PPO log-probs by sqrt(64/n_edges) so Compact 6pl, Std 18pl, and Large 24pl contribute balanced gradients.")
     parser.add_argument("--arch", choices=["gen4", "gen5"], default="gen4", help="Model architecture for gen4_ei supervised/KD training (gen4=1.29M, gen5=2.93M Edge-Gated WDL).")
     parser.add_argument("--filter-draws", action="store_true", help="Mask boss stalemate draws from EI policy loss while keeping value/aux supervision.")
     parser.add_argument("--act-every", type=int, default=2, help="Action cadence during EI game collection (1=full-speed tournament cadence, 2=classic 2-tick).")
@@ -5741,6 +5794,7 @@ def main(argv: list[str] | None = None) -> int:
                 act_every=args.act_every,
                 workers=args.workers,
                 student_horizon=args.timeline_horizon,
+                student_feature_version=args.feature_version,
             )
             if args.save_ei_npz and fresh_data:
                 save_ei_dataset_npz(args.save_ei_npz, fresh_data)
@@ -5821,6 +5875,7 @@ def main(argv: list[str] | None = None) -> int:
             compact_map_prob=args.compact_map_prob,
             act_every=args.act_every,
             rollout_temp=args.ppo_temp,
+            norm_edge_lp=args.norm_edge_lp,
             eval_every=max(1, args.eval_every),
             seed=args.seed,
             train_threads=args.train_threads,

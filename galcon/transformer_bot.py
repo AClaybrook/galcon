@@ -51,8 +51,9 @@ GALCON_PLANET_DIM = 18
 GALCON_TIMELINE_DIM = 8
 GALCON_EDGE_DIM = 10
 
-# Gen 2 enriched D4-invariant feature dimensions
+# Gen 2/5.5 enriched D4-invariant feature dimensions
 GALCON_PLANET_DIM_V2 = 22
+GALCON_PLANET_DIM_V3 = 28  # v2 + 6 long-range arrival overflow buckets beyond timeline_horizon H
 GALCON_EDGE_DIM_V2 = 12
 GALCON_REDIR_DIM = 10
 
@@ -253,7 +254,7 @@ def extract_galcon_features(
     planets = sorted(sim.planets.values(), key=lambda p: p.id)[:GALCON_MAX_PLANETS]
     n = len(planets)
     planet_ids = [p.id for p in planets]
-    p_dim = GALCON_PLANET_DIM_V2 if feature_version >= 2 else GALCON_PLANET_DIM
+    p_dim = GALCON_PLANET_DIM_V3 if feature_version >= 3 else (GALCON_PLANET_DIM_V2 if feature_version >= 2 else GALCON_PLANET_DIM)
     e_dim = GALCON_EDGE_DIM_V2 if feature_version >= 2 else GALCON_EDGE_DIM
 
     if n == 0:
@@ -410,6 +411,46 @@ def extract_galcon_features(
         pf[:, 19] = threat_urgency
         pf[:, 20] = deficit_log
         pf[:, 21] = rush_threat
+
+    if feature_version >= 3:
+        ov_my0 = np.zeros((n,), dtype=np.float64)
+        ov_en0 = np.zeros((n,), dtype=np.float64)
+        ov_my1 = np.zeros((n,), dtype=np.float64)
+        ov_en1 = np.zeros((n,), dtype=np.float64)
+        ov_my2 = np.zeros((n,), dtype=np.float64)
+        ov_en2 = np.zeros((n,), dtype=np.float64)
+        if sim.fleets:
+            id_to_idx = {p.id: i for i, p in enumerate(planets)}
+            for fl in sim.fleets.values():
+                idx_p = id_to_idx.get(fl.target, -1)
+                if idx_p < 0:
+                    continue
+                d_fl = max(0.0, math.hypot(xs64[idx_p] - fl.x, ys64[idx_p] - fl.y) - rs64[idx_p] - SHIP_RADIUS)
+                eta_fl = max(1, int(math.ceil((d_fl - ARRIVAL_EPS) / step_dist)))
+                t_i = eta_fl - 1
+                if t_i >= H:
+                    over = t_i - H
+                    if over < 6:
+                        if fl.owner == player:
+                            ov_my0[idx_p] += fl.ships
+                        else:
+                            ov_en0[idx_p] += fl.ships
+                    elif over < 13:
+                        if fl.owner == player:
+                            ov_my1[idx_p] += fl.ships
+                        else:
+                            ov_en1[idx_p] += fl.ships
+                    else:
+                        if fl.owner == player:
+                            ov_my2[idx_p] += fl.ships
+                        else:
+                            ov_en2[idx_p] += fl.ships
+        pf[:, 22] = (np.log1p(ov_my0) / 5.5).astype(np.float32)
+        pf[:, 23] = (np.log1p(ov_en0) / 5.5).astype(np.float32)
+        pf[:, 24] = (np.log1p(ov_my1) / 5.5).astype(np.float32)
+        pf[:, 25] = (np.log1p(ov_en1) / 5.5).astype(np.float32)
+        pf[:, 26] = (np.log1p(ov_my2) / 5.5).astype(np.float32)
+        pf[:, 27] = (np.log1p(ov_en2) / 5.5).astype(np.float32)
 
     # Vectorized timeline features (N, H, 8)
     tf = np.empty((n, H, GALCON_TIMELINE_DIM), dtype=np.float32)
@@ -705,7 +746,9 @@ def pad_galcon_state(enc: EncodedGalconState) -> Dict[str, np.ndarray]:
     """Pad variable-N Galcon features to ``GALCON_MAX_PLANETS`` for batched training."""
     n = len(enc.planet_ids)
     p_dim = enc.planet_feats.shape[-1] if enc.planet_feats.ndim == 2 else (
-        GALCON_PLANET_DIM_V2 if enc.feature_version >= 2 else GALCON_PLANET_DIM
+        GALCON_PLANET_DIM_V3 if enc.feature_version >= 3 else (
+            GALCON_PLANET_DIM_V2 if enc.feature_version >= 2 else GALCON_PLANET_DIM
+        )
     )
     e_dim = enc.edge_feats.shape[-1] if enc.edge_feats.ndim == 3 else (
         GALCON_EDGE_DIM_V2 if enc.feature_version >= 2 else GALCON_EDGE_DIM
@@ -1011,8 +1054,9 @@ def load_galcon_model_from_checkpoint(
 
     if model_cls == "GalconGen5Transformer" or any(k.startswith("val_wdl_head.") for k in sd.keys()):
         fv = int(cfg.get("feature_version", 2))
+        default_pdim = GALCON_PLANET_DIM_V3 if fv >= 3 else GALCON_PLANET_DIM_V2
         model = GalconGen5Transformer(
-            planet_dim=int(cfg.get("planet_dim", GALCON_PLANET_DIM_V2)),
+            planet_dim=int(cfg.get("planet_dim", default_pdim)),
             timeline_dim=int(cfg.get("timeline_dim", GALCON_TIMELINE_DIM)),
             edge_dim=int(cfg.get("edge_dim", GALCON_EDGE_DIM_V2)),
             redir_dim=int(cfg.get("redir_dim", GALCON_REDIR_DIM)),
@@ -1089,6 +1133,8 @@ class GalconTransformerAgent:
         use_fast_infer: bool = True,
         large_checkpoint_path: Optional[str | Path] = None,
         large_min_planets: int = 22,
+        compact_checkpoint_path: Optional[str | Path] = None,
+        compact_max_planets: int = 10,
         num_threads: Optional[int] = None,
         device: str = "cpu",
     ) -> None:
@@ -1140,6 +1186,27 @@ class GalconTransformerAgent:
                 device=device,
             )
             if large_checkpoint_path
+            else None
+        )
+        self.compact_max_planets = int(compact_max_planets)
+        self._compact_agent: Optional["GalconTransformerAgent"] = (
+            GalconTransformerAgent(
+                compact_checkpoint_path,
+                launch_threshold=launch_threshold,
+                redir_threshold=redir_threshold,
+                multi_send_threshold=multi_send_threshold,
+                max_sends_per_planet=max_sends_per_planet,
+                use_d4_tta=use_d4_tta,
+                use_d4_canonical=use_d4_canonical,
+                enable_redirect_overlay=enable_redirect_overlay,
+                use_native_redir=use_native_redir,
+                use_multi_send=use_multi_send,
+                contempt=contempt,
+                use_fast_infer=use_fast_infer,
+                num_threads=num_threads,
+                device=device,
+            )
+            if compact_checkpoint_path
             else None
         )
 
@@ -1492,6 +1559,8 @@ class GalconTransformerAgent:
     def act(self, sim: GalconSim, player: int) -> List[Order]:
         if self._large_agent is not None and len(sim.planets) >= self.large_min_planets:
             return self._large_agent.act(sim, player)
+        if self._compact_agent is not None and len(sim.planets) <= self.compact_max_planets:
+            return self._compact_agent.act(sim, player)
         enc = extract_galcon_features(sim, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon)
         if not enc.planet_ids or not np.any(enc.owned_mask):
             return []
@@ -1564,6 +1633,8 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
         opp_model_threshold: float = 0.50,
         large_checkpoint_path: Optional[str | Path] = None,
         large_min_planets: int = 22,
+        compact_checkpoint_path: Optional[str | Path] = None,
+        compact_max_planets: int = 10,
         contempt: Optional[float] = None,
         use_cpp_search: Optional[bool] = None,
         use_fast_infer: bool = True,
@@ -1650,6 +1721,40 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                 device=device,
             )
             if large_checkpoint_path
+            else None
+        )
+        self.compact_max_planets = int(compact_max_planets)
+        self._compact_agent: Optional["GalconSearchTransformerAgent"] = (
+            GalconSearchTransformerAgent(
+                compact_checkpoint_path,
+                launch_threshold=launch_threshold,
+                redir_threshold=redir_threshold,
+                multi_send_threshold=multi_send_threshold,
+                use_d4_tta=use_d4_tta,
+                use_d4_canonical=use_d4_canonical,
+                rollout_horizon=rollout_horizon,
+                num_plies=num_plies,
+                time_budget_sec=time_budget_sec,
+                neural_value_weight=neural_value_weight,
+                reactive_mid_ply=reactive_mid_ply,
+                opponent_adaptive=opponent_adaptive,
+                adversarial_search=adversarial_search,
+                enable_rescue_snipe=enable_rescue_snipe,
+                enable_opp_direct_rush=enable_opp_direct_rush,
+                enable_def_stream=enable_def_stream,
+                enable_opening_def_guard=enable_opening_def_guard,
+                prior_bonus=prior_bonus,
+                opp_stream_every=opp_stream_every,
+                opp_stream_pct=opp_stream_pct,
+                opp_model_path=opp_model_path,
+                opp_model_threshold=opp_model_threshold,
+                contempt=contempt,
+                use_cpp_search=use_cpp_search,
+                use_fast_infer=use_fast_infer,
+                num_threads=num_threads,
+                device=device,
+            )
+            if compact_checkpoint_path
             else None
         )
         self.use_cpp_search = bool(HAS_FAST_SIM_CPP) if use_cpp_search is None else bool(use_cpp_search and HAS_FAST_SIM_CPP)
@@ -2513,6 +2618,11 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
             res = self._large_agent.act_with_search_info(sim, player)
             self._last_root_ms_probs = getattr(self._large_agent, "_last_root_ms_probs", None)
             self._last_root_val = getattr(self._large_agent, "_last_root_val", float(res[3]))
+            return res
+        if self._compact_agent is not None and len(sim.planets) <= self.compact_max_planets:
+            res = self._compact_agent.act_with_search_info(sim, player)
+            self._last_root_ms_probs = getattr(self._compact_agent, "_last_root_ms_probs", None)
+            self._last_root_val = getattr(self._compact_agent, "_last_root_val", float(res[3]))
             return res
         t0 = time.perf_counter()
         if self.opponent_adaptive:
