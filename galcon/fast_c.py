@@ -60,7 +60,7 @@ void extract_galcon_features_c(
     float* safe_surplus
 ) {
     if (n <= 0) return;
-    int p_dim = (feature_version >= 2) ? 22 : 18;
+    int p_dim = (feature_version >= 3) ? 28 : ((feature_version >= 2) ? 22 : 18);
     int e_dim = (feature_version >= 2) ? 12 : 10;
     int opp = (player == 1) ? 2 : 1;
 
@@ -77,13 +77,19 @@ void extract_galcon_features_c(
         }
     }
 
-    // 1. Zero arrival arrays and accumulate incoming fleets
+    // 1. Zero arrival arrays and accumulate incoming fleets (+ v3 long-range overflow buckets beyond H)
     for (int i = 0; i < n * H; ++i) {
         my_arrs[i] = 0.0f;
         en_arrs[i] = 0.0f;
     }
     uint8_t has_inc[64];
-    for (int i = 0; i < n; ++i) has_inc[i] = 0;
+    double ov_my0[64], ov_en0[64], ov_my1[64], ov_en1[64], ov_my2[64], ov_en2[64];
+    for (int i = 0; i < n; ++i) {
+        has_inc[i] = 0;
+        ov_my0[i] = 0.0; ov_en0[i] = 0.0;
+        ov_my1[i] = 0.0; ov_en1[i] = 0.0;
+        ov_my2[i] = 0.0; ov_en2[i] = 0.0;
+    }
 
     for (int f = 0; f < n_fleets; ++f) {
         if (fl_owner[f] == player) my_tot_ships += fl_ships[f];
@@ -102,6 +108,18 @@ void extract_galcon_features_c(
                 my_arrs[idx_p * H + t_i] += (float)fl_ships[f];
             } else {
                 en_arrs[idx_p * H + t_i] += (float)fl_ships[f];
+            }
+        } else if (feature_version >= 3 && t_i >= H) {
+            int over = t_i - H;
+            if (over < 6) {
+                if (fl_owner[f] == player) ov_my0[idx_p] += fl_ships[f];
+                else ov_en0[idx_p] += fl_ships[f];
+            } else if (over < 13) {
+                if (fl_owner[f] == player) ov_my1[idx_p] += fl_ships[f];
+                else ov_en1[idx_p] += fl_ships[f];
+            } else {
+                if (fl_owner[f] == player) ov_my2[idx_p] += fl_ships[f];
+                else ov_en2[idx_p] += fl_ships[f];
             }
         }
     }
@@ -291,6 +309,14 @@ void extract_galcon_features_c(
                 rt_out = (float)rt;
             }
             row[21] = rt_out;
+        }
+        if (feature_version >= 3) {
+            row[22] = (float)(log1p(ov_my0[i]) / 5.5);
+            row[23] = (float)(log1p(ov_en0[i]) / 5.5);
+            row[24] = (float)(log1p(ov_my1[i]) / 5.5);
+            row[25] = (float)(log1p(ov_en1[i]) / 5.5);
+            row[26] = (float)(log1p(ov_my2[i]) / 5.5);
+            row[27] = (float)(log1p(ov_en2[i]) / 5.5);
         }
 
         // 5. Timeline features (N, H, 8)
@@ -518,7 +544,7 @@ def extract_features_fast_c(
     step_prog = min(1.0, float(sim.tick) / max(1.0, float(sim.max_ticks)))
     step_dist = max(1e-6, sim.fleet_speed * sim.tick_dt)
 
-    p_dim = 22 if feature_version >= 2 else 18
+    p_dim = 28 if feature_version >= 3 else (22 if feature_version >= 2 else 18)
     e_dim = 12 if feature_version >= 2 else 10
     my_arrs = np.empty((n, horizon), dtype=np.float32)
     en_arrs = np.empty((n, horizon), dtype=np.float32)
@@ -585,7 +611,7 @@ def extract_features_fast_c_from_cpp(
     step_prog = min(1.0, float(view.tick) / max(1.0, float(view.max_ticks)))
     step_dist = max(1e-6, float(view.fleet_speed) * float(view.tick_dt))
 
-    p_dim = 22 if feature_version >= 2 else 18
+    p_dim = 28 if feature_version >= 3 else (22 if feature_version >= 2 else 18)
     e_dim = 12 if feature_version >= 2 else 10
     my_arrs = np.empty((n, horizon), dtype=np.float32)
     en_arrs = np.empty((n, horizon), dtype=np.float32)

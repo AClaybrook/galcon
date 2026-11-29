@@ -411,12 +411,14 @@ def build_galcon_gen5_transformer(
     dim_ff: int = 384,
     edge_hidden: int = 24,
     num_val_queries: int = 4,
+    feature_version: int = 2,
     contempt: float = 0.0,
     dropout: float = 0.08,
 ) -> GalconGen5Transformer:
     """Instantiate the Gen 5 (~2.93M) Edge-Gated Galcon Transformer with WDL value head."""
+    p_dim = 28 if int(feature_version) >= 3 else 22
     return GalconGen5Transformer(
-        planet_dim=22,
+        planet_dim=p_dim,
         timeline_dim=8,
         edge_dim=12,
         redir_dim=10,
@@ -426,10 +428,51 @@ def build_galcon_gen5_transformer(
         dim_ff=dim_ff,
         edge_hidden=edge_hidden,
         num_val_queries=num_val_queries,
-        feature_version=2,
+        feature_version=int(feature_version),
         contempt=contempt,
         dropout=dropout,
     )
+
+
+def upgrade_gen5_state_dict_v2_to_v3(
+    state_dict: dict,
+    model_config: dict,
+) -> Tuple[dict, dict]:
+    """Zero-dilution upgrade of a Gen 5 v2 (``planet_dim=22``) checkpoint to v3 (``planet_dim=28``).
+
+    Inserts 6 zero-initialized columns into ``node_in.0.weight`` between ``planet_feats[:22]`` and
+    the ``192``-d timeline pool so the upgraded model produces bit-exact identical outputs to the
+    source v2 checkpoint at step 0 while cleanly learning the 6 long-range arrival overflow buckets
+    (``eta in [21..26], [27..33], [34+]``) during RL without diluting ``timeline_conv`` (``H=20``).
+    """
+    cfg = dict(model_config)
+    old_pdim = int(cfg.get("planet_dim", 22))
+    if old_pdim == 28 and int(cfg.get("feature_version", 2)) >= 3:
+        return dict(state_dict), cfg
+    if old_pdim != 22:
+        raise ValueError(f"Expected v2 planet_dim=22 for v2->v3 upgrade, got {old_pdim}")
+    sd = {k: v.clone() if isinstance(v, torch.Tensor) else v for k, v in state_dict.items()}
+    w = sd["node_in.0.weight"]
+    if w.ndim != 2 or w.shape[1] != 22 + 192:
+        raise ValueError(f"Unexpected node_in.0.weight shape {tuple(w.shape)}; expected (*, 214)")
+    new_w = torch.zeros((w.shape[0], 28 + 192), dtype=w.dtype, device=w.device)
+    new_w[:, :22] = w[:, :22]
+    new_w[:, 28:] = w[:, 22:]
+    sd["node_in.0.weight"] = new_w
+    cfg["planet_dim"] = 28
+    cfg["feature_version"] = 3
+    return sd, cfg
+
+
+def upgrade_gen5_v2_to_v3(ckpt_in: str, ckpt_out: str) -> str:
+    """Load a Gen 5 v2 checkpoint from disk, widen it zero-initialized to v3, and save to ``ckpt_out``."""
+    ck = torch.load(str(ckpt_in), map_location="cpu", weights_only=False)
+    sd, cfg = upgrade_gen5_state_dict_v2_to_v3(ck["model_state_dict"], ck["model_config"])
+    out = dict(ck)
+    out["model_state_dict"] = sd
+    out["model_config"] = cfg
+    torch.save(out, str(ckpt_out))
+    return str(ckpt_out)
 
 
 class _FastGen5Block(nn.Module):

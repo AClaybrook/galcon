@@ -4095,3 +4095,133 @@ def test_wave28_pure_large_map_routing(tmp_path):
     ag.act(big, 1)
     assert calls == [24]
 
+
+def test_wave29_v3_overflow_parity_upgrade_and_norm_edge_ppo(tmp_path):
+    """v3 (planet_dim=28) Python/C99/C++ parity, exact v2->v3 zero-init upgrade, and --norm-edge-lp PPO."""
+    from galcon.fast_c import HAS_FAST_C
+    from galcon.fast_sim_cpp import HAS_FAST_SIM_CPP, FastGalconCppSim
+    from galcon.gen5_model import build_fast_gen5_infer, build_galcon_gen5_transformer, upgrade_gen5_v2_to_v3
+    from galcon.sim import Fleet, Planet, generate_galcon_map
+    from galcon.train import _load_gen4_policy_from_ckpt, rl_mirror_league_ppo_gen4
+    from galcon.transformer_bot import (
+        GALCON_PLANET_DIM_V3,
+        GalconTransformerAgent,
+        extract_galcon_features,
+        extract_galcon_features_from_cpp,
+    )
+
+    # 1. Construct a wide map with fleets landing in all 3 long-range overflow buckets (eta=23, 30, 38)
+    planets = [
+        Planet(id=1, owner=1, ships=100.0, x=20.0, y=100.0, production=100.0, radius=20.0),
+        Planet(id=2, owner=2, ships=100.0, x=540.0, y=100.0, production=100.0, radius=20.0),
+        Planet(id=3, owner=0, ships=30.0, x=280.0, y=260.0, production=60.0, radius=16.0),
+    ]
+    # step_dist = 10.0; target=2 (x=540, r=20, ship_r=6 -> surface at x=514)
+    fleets = [
+        Fleet(id=101, owner=1, ships=25.0, x=514.0 - 225.0, y=100.0, source=1, target=2),  # eta=23 -> over=2 (b0 my)
+        Fleet(id=102, owner=2, ships=40.0, x=514.0 - 295.0, y=100.0, source=1, target=2),  # eta=30 -> over=9 (b1 en)
+        Fleet(id=103, owner=1, ships=60.0, x=514.0 - 375.0, y=100.0, source=1, target=2),  # eta=38 -> over=17 (b2 my)
+    ]
+    sim = GalconSim(planets, fleets=fleets, width=560.0, height=340.0, max_ticks=240, use_cpp=False)
+    py_enc = extract_galcon_features(sim, 1, feature_version=3, _use_fast_c=False)
+    assert py_enc.planet_feats.shape == (3, GALCON_PLANET_DIM_V3)
+    # Verify exact bucket placement on planet idx 1 (id=2)
+    assert abs(py_enc.planet_feats[1, 22] - np.log1p(25.0) / 5.5) < 1e-5
+    assert py_enc.planet_feats[1, 23] == 0.0
+    assert py_enc.planet_feats[1, 24] == 0.0
+    assert abs(py_enc.planet_feats[1, 25] - np.log1p(40.0) / 5.5) < 1e-5
+    assert abs(py_enc.planet_feats[1, 26] - np.log1p(60.0) / 5.5) < 1e-5
+    assert py_enc.planet_feats[1, 27] == 0.0
+    # Verify first 22 cols match v2 identically
+    py_v2 = extract_galcon_features(sim, 1, feature_version=2, _use_fast_c=False)
+    assert np.max(np.abs(py_enc.planet_feats[:, :22] - py_v2.planet_feats)) == 0.0
+
+    if HAS_FAST_C:
+        c_enc = extract_galcon_features(sim, 1, feature_version=3, _use_fast_c=True)
+        assert np.max(np.abs(c_enc.planet_feats - py_enc.planet_feats)) < 1e-5
+        assert np.max(np.abs(c_enc.timeline_feats - py_enc.timeline_feats)) < 1e-5
+        if HAS_FAST_SIM_CPP:
+            cpp = FastGalconCppSim.from_sim(sim)
+            cpp_enc, _, _ = extract_galcon_features_from_cpp(cpp, 1, feature_version=3)
+            assert cpp_enc is not None and np.max(np.abs(cpp_enc.planet_feats - py_enc.planet_feats)) < 1e-5
+
+    # 2. Verify zero-dilution v2 -> v3 upgrade produces bit-exact outputs (eager + FastGen5Infer)
+    m2 = build_galcon_gen5_transformer(
+        d_model=32, n_heads=4, n_layers=1, dim_ff=64, edge_hidden=8, num_val_queries=2, dropout=0.0
+    ).eval()
+    v2_p = tmp_path / "gen5_v2.pt"
+    v3_p = tmp_path / "gen5_v3.pt"
+    torch.save(
+        {
+            "model_config": m2.config,
+            "model_state_dict": m2.state_dict(),
+            "has_trained_redir": True,
+            "has_trained_multi_send": True,
+            "use_canonical_d4": True,
+        },
+        v2_p,
+    )
+    upgrade_gen5_v2_to_v3(str(v2_p), str(v3_p))
+    ag2 = GalconTransformerAgent(v2_p, use_d4_tta=False)
+    ag3 = GalconTransformerAgent(v3_p, use_d4_tta=False)
+    assert ag3.feature_version == 3 and ag3._fast_infer is not None
+    with torch.no_grad():
+        pf2 = torch.from_numpy(py_v2.planet_feats[None])
+        pf3 = torch.from_numpy(py_enc.planet_feats[None])
+        tf = torch.from_numpy(py_enc.timeline_feats[None])
+        ef = torch.from_numpy(py_enc.edge_feats[None])
+        pm = torch.ones((1, 3), dtype=torch.bool)
+        l2, f2, v2 = ag2.model.forward_multi_send(pf2, tf, ef, pm)
+        l3, f3, v3 = ag3.model.forward_multi_send(pf3, tf, ef, pm)
+        assert float((l2 - l3).abs().max()) < 1e-6
+        assert float((f2 - f3).abs().max()) < 1e-6
+        assert float((v2 - v3).abs().max()) < 1e-6
+        fast3 = build_fast_gen5_infer(ag3.model)
+        assert fast3 is not None
+        fl3, ff3, fv3 = fast3.eval_ms(pf3, tf, ef, 0.0, True)
+        assert float((fl3 - l3).abs().max()) < 1e-5
+
+    # 3. Verify gen4_ppo with v3 checkpoint + norm_edge_lp=True runs and saves v3 metadata cleanly
+    out_p = tmp_path / "gen5_v3_ppo.pt"
+    rl_mirror_league_ppo_gen4(
+        v3_p,
+        out_p,
+        iters=1,
+        pairs_per_iter=1,
+        lr=1e-4,
+        act_every=2,
+        rollout_temp=0.55,
+        norm_edge_lp=True,
+        eval_every=2,
+        seed=29001,
+        workers=1,
+        compact_map_prob=1.0,
+        large_map_prob=0.0,
+    )
+    m_out = _load_gen4_policy_from_ckpt(out_p.with_name(out_p.stem + "_final.pt"))
+    assert m_out.feature_version == 3 and m_out.config["planet_dim"] == GALCON_PLANET_DIM_V3
+
+    # 4. Verify 3-tier size routing (compact <=10pl, base 11-21pl, large >=22pl) in GalconTransformerAgent
+    routed = GalconTransformerAgent(
+        v2_p,
+        use_d4_tta=False,
+        compact_checkpoint_path=v3_p,
+        compact_max_planets=10,
+        large_checkpoint_path=out_p.with_name(out_p.stem + "_final.pt"),
+        large_min_planets=22,
+    )
+    assert routed._compact_agent is not None and routed._compact_agent.feature_version == 3
+    assert routed._large_agent is not None and routed._large_agent.feature_version == 3
+    called = {"compact": 0, "large": 0}
+    orig_c, orig_l = routed._compact_agent.act, routed._large_agent.act
+    routed._compact_agent.act = lambda s, p: (called.__setitem__("compact", called["compact"] + 1) or orig_c(s, p))
+    routed._large_agent.act = lambda s, p: (called.__setitem__("large", called["large"] + 1) or orig_l(s, p))
+    sim_c = GalconSim(generate_galcon_map(num_planets=6, width=200.0, height=200.0, seed=1), width=200.0, height=200.0)
+    sim_s = GalconSim(generate_galcon_map(num_planets=16, width=400.0, height=240.0, seed=2), width=400.0, height=240.0)
+    sim_l = GalconSim(generate_galcon_map(num_planets=24, width=560.0, height=340.0, seed=3), width=560.0, height=340.0)
+    routed.act(sim_c, 1)
+    assert called == {"compact": 1, "large": 0}
+    routed.act(sim_s, 1)
+    assert called == {"compact": 1, "large": 0}
+    routed.act(sim_l, 1)
+    assert called == {"compact": 1, "large": 1}
