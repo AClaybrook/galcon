@@ -293,7 +293,17 @@ def _build_bot(
             return EnsembleGalconSearchAgent(ckpts, use_d4_canonical=True, use_d4_tta=False).act
         if bot_kind == "search":
             return GalconSearchTransformerAgent(ckpt, use_d4_canonical=True, use_d4_tta=False).act
-        return GalconTransformerAgent(ckpt, use_d4_canonical=True, use_d4_tta=False).act
+        large_pure_ckpt = (
+            "checkpoints/galcon_gen5_w28_pure_lg.pt"
+            if (not checkpoint and Path("checkpoints/galcon_gen5_w28_pure_lg.pt").is_file())
+            else None
+        )
+        return GalconTransformerAgent(
+            ckpt,
+            use_d4_canonical=True,
+            use_d4_tta=False,
+            large_checkpoint_path=large_pure_ckpt,
+        ).act
     raise ValueError(f"Unknown --bot kind: {bot_kind}")
 
 

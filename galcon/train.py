@@ -3489,7 +3489,8 @@ def _fast_gen4_neural_act(
     max_sends: int = 6,
 ) -> List[Order]:
     """Fast 1x Canonical D4 multi-send + native /REDIR actor for Gen 4 league snapshots."""
-    enc = extract_galcon_features(sim, player, feature_version=2)
+    t_hor = int(getattr(model, "timeline_horizon", GALCON_TIMELINE_HORIZON))
+    enc = extract_galcon_features(sim, player, feature_version=2, timeline_horizon=t_hor)
     n = len(enc.planet_ids)
     if n == 0 or not np.any(enc.owned_mask):
         return []
@@ -3571,6 +3572,7 @@ def _load_gen4_policy_from_ckpt(ckpt_path: Path, *, allow_non_ms: bool = False):
 
     ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     cfg = ckpt["model_config"]
+    t_hor = int(cfg.get("timeline_horizon", ckpt.get("timeline_horizon", GALCON_TIMELINE_HORIZON)))
     if cfg.get("model_class") == "GalconGen5Transformer" or any(
         k.startswith("val_wdl_head.") for k in ckpt["model_state_dict"]
     ):
@@ -3584,6 +3586,7 @@ def _load_gen4_policy_from_ckpt(ckpt_path: Path, *, allow_non_ms: bool = False):
             feature_version=int(cfg.get("feature_version", 2)),
         )
         model.load_state_dict(ckpt["model_state_dict"])
+        model.timeline_horizon = t_hor
         return model
     enable_ms = (
         bool(cfg.get("enable_multi_send", False) or any(k.startswith("ms_head.") for k in ckpt["model_state_dict"]))
@@ -3599,6 +3602,7 @@ def _load_gen4_policy_from_ckpt(ckpt_path: Path, *, allow_non_ms: bool = False):
         enable_multi_send=enable_ms,
     )
     model.load_state_dict(ckpt["model_state_dict"])
+    model.timeline_horizon = t_hor
     return model
 
 
@@ -3626,6 +3630,7 @@ def _run_gen4_ppo_episode(
     """Run one Gen 4/5 multi-send PPO rollout episode and compute GAE advantages/returns."""
     act_every = max(1, int(act_every))
     inv_temp = 1.0 / max(0.15, float(rollout_temp))
+    t_hor = int(getattr(policy, "timeline_horizon", GALCON_TIMELINE_HORIZON))
     opp_pid = 2 if ours_pid == 1 else 1
     sim = GalconSim.create(
         seed=map_seed, num_planets=n_pl, width=w, height=h, max_ticks=_galcon_max_ticks_for_planets(n_pl), symmetric=sym
@@ -3635,7 +3640,7 @@ def _run_gen4_ppo_episode(
     prev_pot = evaluate_galcon_state(sim, ours_pid)
     while not sim.done:
         if sim.tick % act_every == 0:
-            enc = extract_galcon_features(sim, ours_pid, feature_version=2)
+            enc = extract_galcon_features(sim, ours_pid, feature_version=2, timeline_horizon=t_hor)
             n = len(enc.planet_ids)
             so, ss = _snapshot_planet_state(sim, enc.planet_ids, ours_pid)
             snaps.append((sim.tick, so, ss))
@@ -3812,6 +3817,7 @@ def _run_gen4_ppo_episodes_batched(
     """
     act_every = max(1, int(act_every))
     inv_temp = 1.0 / max(0.15, float(rollout_temp))
+    t_hor = int(getattr(policy, "timeline_horizon", GALCON_TIMELINE_HORIZON))
     m = len(ep_specs)
     if m == 0:
         return []
@@ -3867,7 +3873,7 @@ def _run_gen4_ppo_episodes_batched(
         for idx in even_act:
             sim = sims[idx]
             ours_pid = ours_pids[idx]
-            enc = extract_galcon_features(sim, ours_pid, feature_version=2)
+            enc = extract_galcon_features(sim, ours_pid, feature_version=2, timeline_horizon=t_hor)
             n = len(enc.planet_ids)
             so, ss = _snapshot_planet_state(sim, enc.planet_ids, ours_pid)
             snaps_list[idx].append((sim.tick, so, ss))
@@ -4439,6 +4445,7 @@ def _run_gen4_val_wave_batched(
     b_pids = [2 if a == 1 else 1 for a in a_pids]
     opp_objs = [j[9] for j in wave_jobs]
     opp_is_nn = [j[10] for j in wave_jobs]
+    t_hor = int(getattr(model_eval, "timeline_horizon", GALCON_TIMELINE_HORIZON))
 
     while True:
         active = [idx for idx in range(m) if not sims[idx].done]
@@ -4455,7 +4462,7 @@ def _run_gen4_val_wave_batched(
         pfs = []
         ns = []
         for idx in even_act:
-            enc = extract_galcon_features(sims[idx], a_pids[idx], feature_version=2)
+            enc = extract_galcon_features(sims[idx], a_pids[idx], feature_version=2, timeline_horizon=t_hor)
             encs.append(enc)
             pfs.append(canonicalize_galcon_d4(enc.planet_feats))
             ns.append(len(enc.planet_ids))
@@ -4758,7 +4765,14 @@ def rl_mirror_league_ppo_gen4(
         b_cnt: Dict[str, int] = {"heur": 0, "anc": 0, "boss": 0, "boss2": 0, "boss3": 0}
         if use_parallel and pool_exec is not None and tmp_dir_ctx is not None and snap_ckpt_paths:
             val_pol_p = Path(tmp_dir_ctx.name) / "val_policy_cur.pt"
-            torch.save({"model_config": model_eval.config, "model_state_dict": model_eval.state_dict()}, val_pol_p)
+            torch.save(
+                {
+                    "model_config": model_eval.config,
+                    "model_state_dict": model_eval.state_dict(),
+                    "timeline_horizon": int(getattr(model_eval, "timeline_horizon", GALCON_TIMELINE_HORIZON)),
+                },
+                val_pol_p,
+            )
             n_w = min(int(workers), len(val_jobs_template))
             shards = [val_jobs_template[w_i::n_w] for w_i in range(n_w)]
             v_args = [
@@ -4828,6 +4842,8 @@ def rl_mirror_league_ppo_gen4(
             )
         return f"val_{vg}g={100*vm['raw']:.1f}% [anc={100*vm['anc']:.1f}% heur={100*vm['heur']:.1f}%]"
 
+    pol_horizon = int(getattr(cpu_policy, "timeline_horizon", GALCON_TIMELINE_HORIZON))
+
     try:
         torch.set_num_threads(1)
         if use_parallel:
@@ -4836,7 +4852,14 @@ def rl_mirror_league_ppo_gen4(
             for s_m in snapshot_pool:
                 sp_p = tmp_root / f"snap_{snap_seq}.pt"
                 snap_seq += 1
-                torch.save({"model_config": s_m.config, "model_state_dict": s_m.state_dict()}, sp_p)
+                torch.save(
+                    {
+                        "model_config": s_m.config,
+                        "model_state_dict": s_m.state_dict(),
+                        "timeline_horizon": int(getattr(s_m, "timeline_horizon", GALCON_TIMELINE_HORIZON)),
+                    },
+                    sp_p,
+                )
                 snap_ckpt_paths.append(str(sp_p))
             n_w = min(int(workers), max(int(pairs_per_iter), 2))
             pool_exec = ProcessPoolExecutor(max_workers=n_w, mp_context=mp.get_context("spawn"))
@@ -4856,7 +4879,7 @@ def rl_mirror_league_ppo_gen4(
         par_tag = f" x{min(int(workers), int(pairs_per_iter))}w" if use_parallel else ""
         dev_tag = " dml" if use_dml else (f" {train_dev}" if train_dev.type != "cpu" else "")
         print(
-            f"[Galcon Gen4 Multi-Send Mirror PPO{boss_tag}{par_tag}{dev_tag}] Start {_fmt_val(start_val)} (pool={len(snapshot_pool)})",
+            f"[Galcon Gen4 Multi-Send Mirror PPO{boss_tag}{par_tag}{dev_tag}] Start {_fmt_val(start_val)} (pool={len(snapshot_pool)}, H={pol_horizon})",
             flush=True,
         )
         t0 = time.time()
@@ -4892,7 +4915,14 @@ def rl_mirror_league_ppo_gen4(
             t_roll = time.time()
             if use_parallel and pool_exec is not None and tmp_dir_ctx is not None:
                 pol_p = Path(tmp_dir_ctx.name) / "policy_cur.pt"
-                torch.save({"model_config": cpu_policy.config, "model_state_dict": cpu_policy.state_dict()}, pol_p)
+                torch.save(
+                    {
+                        "model_config": cpu_policy.config,
+                        "model_state_dict": cpu_policy.state_dict(),
+                        "timeline_horizon": pol_horizon,
+                    },
+                    pol_p,
+                )
                 n_w = min(int(workers), len(pair_jobs))
                 shards = [pair_jobs[w_i::n_w] for w_i in range(n_w)]
                 worker_args = [
@@ -5210,7 +5240,14 @@ def rl_mirror_league_ppo_gen4(
                 if use_parallel and tmp_dir_ctx is not None:
                     sp_p = Path(tmp_dir_ctx.name) / f"snap_{snap_seq}.pt"
                     snap_seq += 1
-                    torch.save({"model_config": snap_copy.config, "model_state_dict": snap_copy.state_dict()}, sp_p)
+                    torch.save(
+                        {
+                            "model_config": snap_copy.config,
+                            "model_state_dict": snap_copy.state_dict(),
+                            "timeline_horizon": pol_horizon,
+                        },
+                        sp_p,
+                    )
                     snap_ckpt_paths.append(str(sp_p))
                 _prune_ppo_snapshot_pool(
                     pool_ladder,
@@ -5242,6 +5279,7 @@ def rl_mirror_league_ppo_gen4(
                         {
                             "model_config": cpu_policy.config,
                             "model_state_dict": best_state,
+                            "timeline_horizon": pol_horizon,
                             "has_trained_redir": True,
                             "has_trained_multi_send": True,
                             "use_canonical_d4": True,
@@ -5258,6 +5296,7 @@ def rl_mirror_league_ppo_gen4(
                     {
                         "model_config": cpu_policy.config,
                         "model_state_dict": copy.deepcopy(cpu_sd),
+                        "timeline_horizon": pol_horizon,
                         "has_trained_redir": True,
                         "has_trained_multi_send": True,
                         "use_canonical_d4": True,
@@ -5271,6 +5310,7 @@ def rl_mirror_league_ppo_gen4(
             {
                 "model_config": cpu_policy.config,
                 "model_state_dict": _cpu_state_dict(policy),
+                "timeline_horizon": pol_horizon,
                 "has_trained_redir": True,
                 "has_trained_multi_send": True,
                 "use_canonical_d4": True,
@@ -5282,6 +5322,7 @@ def rl_mirror_league_ppo_gen4(
             {
                 "model_config": cpu_policy.config,
                 "model_state_dict": best_state,
+                "timeline_horizon": pol_horizon,
                 "has_trained_redir": True,
                 "has_trained_multi_send": True,
                 "use_canonical_d4": True,

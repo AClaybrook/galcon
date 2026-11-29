@@ -9,7 +9,7 @@ A Galcon bot stack: Evan Sparano's real Galcon 2 C++ multi-ship physics (`galcon
 | Role | Checkpoint | Overall BT Elo (`bot:classic=1200`) |
 |---|---|---:|
 | Search (`--bot search`) | `checkpoints/galcon_gen5_w24.pt` + Guard75-Minimax80 engine (`w25_search`) | 1915.5 |
-| Zero-search Pure (`--bot transformer`) | `checkpoints/galcon_gen5_w24_pure.pt` (`w24_pure`) | 1814.6 |
+| Zero-search Pure (`--bot transformer`) | `checkpoints/galcon_gen5_w24_pure.pt` (`<22pl`) + `checkpoints/galcon_gen5_w28_pure_lg.pt` (`>=22pl`) | 1814.6 (`+52.4 ± 44.0` Elo Large24 paired gate!) |
 
 The full wave-by-wave log, leaderboards and ablations are in [`galcon/README.md`](galcon/README.md).
 
@@ -25,6 +25,12 @@ pytest -v tests/test_galcon.py
 ## Common commands
 
 ```bash
+# Paired low-noise promotion gate (candidate vs baseline on identical seeds/seats with 95% CI & disk cache)
+python -m galcon.gate --arena large24 \
+  --baseline pure:checkpoints/galcon_gen5_w24_pure.pt \
+  --candidate "pure:checkpoints/galcon_gen5_w24_pure.pt?large_checkpoint_path=checkpoints/galcon_gen5_w28_pure_lg.pt" \
+  --seeds 24 --workers 2
+
 # 160-game Boss Suite screen (Sparky/Waffle 18pl 40g each, Esparan 24g, Large 24pl 24g, heuristics 32g)
 python scripts/galcon_boss_suite.py w24_S=search:checkpoints/galcon_gen5_w24.pt w24_P=pure:checkpoints/galcon_gen5_w24_pure.pt --workers 4
 
@@ -42,4 +48,4 @@ python -m galcon.tournament --combine "Compact 6pl=docs/galcon_ladder_compact6.j
 
 ## Checkpoint policy
 
-Only the 12 checkpoints on the BT ladder rosters are committed (`tournament.py --resume` needs every roster checkpoint on disk). PPO snapshots, EI replay buffers (`*.npz`) and logs go in `outputs/` (gitignored); they regenerate in minutes. Publish anything large that's worth keeping as a GitHub Release asset, and whitelist a new checkpoint in `.gitignore` only when it's promoted onto the ladders.
+Only promoted / ladder-roster checkpoints are committed (`tournament.py --resume` needs every roster checkpoint on disk). PPO snapshots, EI replay buffers (`*.npz`) and logs go in `outputs/` (gitignored); they regenerate in minutes. Publish anything large that's worth keeping as a GitHub Release asset, and whitelist a new checkpoint in `.gitignore` only when it's promoted.

@@ -1087,6 +1087,8 @@ class GalconTransformerAgent:
         use_multi_send: bool = True,
         contempt: Optional[float] = None,
         use_fast_infer: bool = True,
+        large_checkpoint_path: Optional[str | Path] = None,
+        large_min_planets: int = 22,
         num_threads: Optional[int] = None,
         device: str = "cpu",
     ) -> None:
@@ -1117,6 +1119,27 @@ class GalconTransformerAgent:
         self._fast_infer = (
             build_fast_gen5_infer(self.model)
             if (self.use_fast_infer and self.device.type == "cpu" and isinstance(self.model, GalconGen5Transformer))
+            else None
+        )
+        self.large_min_planets = int(large_min_planets)
+        self._large_agent: Optional["GalconTransformerAgent"] = (
+            GalconTransformerAgent(
+                large_checkpoint_path,
+                launch_threshold=launch_threshold,
+                redir_threshold=redir_threshold,
+                multi_send_threshold=multi_send_threshold,
+                max_sends_per_planet=max_sends_per_planet,
+                use_d4_tta=use_d4_tta,
+                use_d4_canonical=use_d4_canonical,
+                enable_redirect_overlay=enable_redirect_overlay,
+                use_native_redir=use_native_redir,
+                use_multi_send=use_multi_send,
+                contempt=contempt,
+                use_fast_infer=use_fast_infer,
+                num_threads=num_threads,
+                device=device,
+            )
+            if large_checkpoint_path
             else None
         )
 
@@ -1467,6 +1490,8 @@ class GalconTransformerAgent:
 
     @torch.inference_mode()
     def act(self, sim: GalconSim, player: int) -> List[Order]:
+        if self._large_agent is not None and len(sim.planets) >= self.large_min_planets:
+            return self._large_agent.act(sim, player)
         enc = extract_galcon_features(sim, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon)
         if not enc.planet_ids or not np.any(enc.owned_mask):
             return []
