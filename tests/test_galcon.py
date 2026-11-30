@@ -4603,4 +4603,86 @@ def test_wave32_val_recal_collect_score_and_train(tmp_path):
             assert torch.equal(sd_v4_base[k], sd_v4_new[k]), f"v4-slice modified frozen param {k}"
 
 
+def test_wave33_large_search_knobs_and_ens_kwargs(tmp_path):
+    """Verify Wave 33 Large-map Search knobs (bit-exact on <22pl), C++/Python heuristic horizon=44 parity, and ens: kwargs."""
+    import torch
+    from galcon.fast_sim_cpp import FastGalconCppSim, HAS_FAST_SIM_CPP
+    from galcon.sim import GalconSim, evaluate_galcon_state
+    from galcon.tournament import build_bot, validate_spec
+    from galcon.transformer_bot import (
+        GalconSearchTransformerAgent,
+        build_galcon_gen5_transformer,
+    )
+
+    # 1. evaluate_galcon_state(horizon=44) matches C++ FastGalconCppSim.evaluate_heuristic(player, 44)
+    sim_lg = GalconSim.create(seed=3301, num_planets=24, width=560.0, height=340.0, symmetric=False)
+    sim_lg.step({1: [SendOrder(1, 2, 40)], 2: [SendOrder(2, 1, 35)]})
+    h_py_24 = evaluate_galcon_state(sim_lg, 1, horizon=24)
+    h_py_44 = evaluate_galcon_state(sim_lg, 1, horizon=44)
+    assert np.isfinite(h_py_24) and np.isfinite(h_py_44)
+    if HAS_FAST_SIM_CPP:
+        cpp = FastGalconCppSim.from_sim(sim_lg)
+        try:
+            assert np.isclose(h_py_24, cpp.evaluate_heuristic(1, 24), atol=1e-5)
+            assert np.isclose(h_py_44, cpp.evaluate_heuristic(1, 44), atol=1e-5)
+        finally:
+            cpp.close()
+
+    # 2. Large-map knobs leave <22pl (18pl) bit-identical and run cleanly on 24pl in both C++ and Python paths
+    torch.manual_seed(3302)
+    m = build_galcon_gen5_transformer(
+        d_model=32, n_heads=4, n_layers=1, dim_ff=64, edge_hidden=8, num_val_queries=2, dropout=0.0
+    ).eval()
+    ck_p = tmp_path / "tiny_gen5.pt"
+    torch.save(
+        {
+            "model_config": m.config,
+            "model_state_dict": m.state_dict(),
+            "has_trained_redir": True,
+            "has_trained_multi_send": True,
+            "use_canonical_d4": True,
+        },
+        ck_p,
+    )
+    sim_s18 = GalconSim.create(seed=3303, num_planets=18, width=400.0, height=240.0, symmetric=True)
+    ag_base = GalconSearchTransformerAgent(ck_p, use_d4_canonical=True, use_d4_tta=False, num_threads=1)
+    ag_w33 = GalconSearchTransformerAgent(
+        ck_p,
+        use_d4_canonical=True,
+        use_d4_tta=False,
+        large_guard_v3=True,
+        large_h_horizon=44,
+        large_adv_search=True,
+        num_threads=1,
+    )
+    p0, _, sc0, v0 = ag_base.act_with_search_info(sim_s18, 1)
+    p1, _, sc1, v1 = ag_w33.act_with_search_info(sim_s18, 1)
+    assert [repr(o) for o in p0] == [repr(o) for o in p1]
+    assert np.allclose(sc0, sc1, atol=1e-6) and np.isclose(v0, v1, atol=1e-6)
+
+    for use_cpp in (True, False):
+        ag_lg = GalconSearchTransformerAgent(
+            ck_p,
+            use_d4_canonical=True,
+            use_d4_tta=False,
+            large_guard_v3=True,
+            large_h_horizon=44,
+            large_adv_search=True,
+            use_cpp_search=use_cpp,
+            num_threads=1,
+        )
+        plan, cands, scores, best_sc = ag_lg.act_with_search_info(sim_lg, 1)
+        assert len(cands) >= 1 and len(scores) == len(cands)
+        assert np.isfinite(best_sc) and all(np.isfinite(s) for s in scores)
+        assert isinstance(plan, list)
+
+    # 3. ens: bot specs support ?key=val kwargs
+    ens_spec = f"ens:{ck_p}+{ck_p}?enable_rescue_snipe=false&large_guard_v3=true&large_h_horizon=44"
+    validate_spec(ens_spec)
+    ens_bot = build_bot(ens_spec)
+    assert ens_bot.enable_rescue_snipe is False
+    assert ens_bot.large_guard_v3 is True and ens_bot.large_h_horizon == 44
+
+
+
 

@@ -156,7 +156,8 @@ def validate_spec(spec: str) -> None:
     elif kind in {"search", "pure"}:
         _resolve_repo_path(_split_spec_kwargs(rest)[0])
     elif kind == "ens":
-        parts = [s.strip() for s in rest.split("+") if s.strip()]
+        raw_ens, _ = _split_spec_kwargs(rest)
+        parts = [s.strip() for s in raw_ens.split("+") if s.strip()]
         if not parts:
             raise ValueError(f"Ensemble spec {spec!r} requires at least one checkpoint")
         for ck in parts:
@@ -209,8 +210,9 @@ def build_bot(spec: str):
         raw, kw = _split_spec_kwargs(rest)
         bot = GalconTransformerAgent(_resolve_repo_path(raw), use_d4_canonical=True, use_d4_tta=False, **kw)
     elif kind == "ens":
-        ckpts = [_resolve_repo_path(p.strip()) for p in rest.split("+") if p.strip()]
-        bot = EnsembleGalconSearchAgent(ckpts, use_d4_canonical=True, use_d4_tta=False)
+        raw_ens, kw = _split_spec_kwargs(rest)
+        ckpts = [_resolve_repo_path(p.strip()) for p in raw_ens.split("+") if p.strip()]
+        bot = EnsembleGalconSearchAgent(ckpts, use_d4_canonical=True, use_d4_tta=False, **kw)
     elif kind == "py":
         mod_path, fn_name = rest.split(":", 1)
         mod = importlib.import_module(mod_path)

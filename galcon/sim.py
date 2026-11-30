@@ -1671,7 +1671,7 @@ def project_all_planet_futures(
     return my_arrs, en_arrs, proj_owner, proj_ships
 
 
-def evaluate_galcon_state(sim: GalconSim, player: int) -> float:
+def evaluate_galcon_state(sim: GalconSim, player: int, *, horizon: int = 24) -> float:
     """Fast tactical value estimate in ``[-1, +1]`` for lookahead & RL shaping."""
     if sim.done:
         w = sim.winner()
@@ -1685,7 +1685,7 @@ def evaluate_galcon_state(sim: GalconSim, player: int) -> float:
     prod_adv = (my_prod - en_prod) / max(40.0, my_prod + en_prod)
     # Also value future projected ownership after current fleets land
     planets = list(sim.planets.values())
-    _, _, po_all, _ = project_all_planet_futures(sim, planets, player, horizon=24)
+    _, _, po_all, _ = project_all_planet_futures(sim, planets, player, horizon=int(horizon))
     prods = np.array([p.production for p in planets], dtype=np.float64)
     po_end = po_all[:, -1]
     fut_my_prod = float(prods[po_end > 0].sum())
