@@ -4489,3 +4489,118 @@ def test_wave31_decoupled_specialist_search_and_gate_dedup(tmp_path):
     assert len(json.loads(cache_p.read_text())) == 2
 
 
+def test_wave32_val_recal_collect_score_and_train(tmp_path):
+    """Verify Wave 32 v4 value collection, teacher WDL scoring, frozen-trunk 0% policy drift, and v4 input-slice locking."""
+    import torch
+    from galcon.gen5_model import upgrade_gen5_to_v4
+    from galcon.transformer_bot import build_galcon_gen5_transformer
+    from galcon.val_recal import collect_val_dataset, recalibrate_value_head, score_teacher_values
+
+    # 1. Collect tiny 4-game real-C++ v4 value dataset using fast heuristics
+    ds_p = tmp_path / "mini_c6.npz"
+    merged = collect_val_dataset(
+        arena="compact6",
+        games=4,
+        seed_base=98000,
+        stride=4,
+        workers=1,
+        out_path=ds_p,
+        matchups=[("heuristic:tactical", "heuristic:classic")],
+    )
+    assert ds_p.is_file()
+    assert merged["planet_feats"].dtype == np.float16 and merged["planet_feats"].shape[2] == 28
+    assert merged["edge_feats"].dtype == np.float16 and merged["edge_feats"].shape[3] == 16
+    assert set(np.unique(merged["val_targets"]).tolist()).issubset({-1.0, 0.0, 1.0})
+    assert len(np.unique(merged["game_id"])) == 4
+
+    # 2. Build tiny Gen5 v2 + bit-exact v4 checkpoints
+    torch.manual_seed(3201)
+    m_v2 = build_galcon_gen5_transformer(
+        d_model=32, n_heads=4, n_layers=1, dim_ff=64, edge_hidden=8, num_val_queries=2, dropout=0.0
+    ).eval()
+    v2_p = tmp_path / "tiny_v2.pt"
+    v4_p = tmp_path / "tiny_v4.pt"
+    torch.save(
+        {
+            "model_config": m_v2.config,
+            "model_state_dict": m_v2.state_dict(),
+            "has_trained_redir": True,
+            "has_trained_multi_send": True,
+            "use_canonical_d4": True,
+        },
+        v2_p,
+    )
+    upgrade_gen5_to_v4(str(v2_p), str(v4_p), enable_ms_coord=False)
+
+    # 3. Teacher scoring + disk trunk cache
+    h_cache_p = tmp_path / "h_v2.npy"
+    t_npz_p = tmp_path / "teacher.npz"
+    t_out = score_teacher_values(
+        ckpt_paths=[v2_p, v4_p],
+        data_paths=[ds_p],
+        out_path=t_npz_p,
+        ckpt_weights=[0.6, 0.4],
+        h_cache_first=h_cache_p,
+        num_threads=1,
+    )
+    assert h_cache_p.is_file() and t_npz_p.is_file()
+    assert t_out["teacher_wdl"].shape == (len(merged["val_targets"]), 3)
+    assert np.allclose(t_out["teacher_wdl"].astype(np.float32).sum(axis=-1), 1.0, atol=2e-2)
+
+    # 4. Frozen-trunk cached recalibration: 0.0% policy drift, val_* updated
+    out_frozen = tmp_path / "recal_frozen.pt"
+    recalibrate_value_head(
+        ckpt_path=v2_p,
+        data_paths=[ds_p],
+        out_path=out_frozen,
+        teacher_npz=t_npz_p,
+        teacher_blend=0.5,
+        draw_weight=0.5,
+        h_cache=h_cache_p,
+        epochs=2,
+        batch_size=32,
+        lr=1e-3,
+        head_dropout=0.1,
+        val_anchor_l2=0.01,
+        val_frac=0.25,
+        unfreeze_v4_inputs=False,
+        seed=3201,
+        num_threads=1,
+    )
+    sd_base = torch.load(str(v2_p), map_location="cpu", weights_only=False)["model_state_dict"]
+    sd_frz = torch.load(str(out_frozen), map_location="cpu", weights_only=False)["model_state_dict"]
+    for k in sd_base:
+        if not k.startswith("val_"):
+            assert torch.equal(sd_base[k], sd_frz[k]), f"Frozen-trunk modified non-val param {k}"
+
+    # 5. Surgical v4 input-slice recalibration: base v2 slices stay 100% bit-exact untouched despite weight decay
+    out_v4 = tmp_path / "recal_v4_slice.pt"
+    recalibrate_value_head(
+        ckpt_path=v4_p,
+        data_paths=[ds_p],
+        out_path=out_v4,
+        teacher_npz=t_npz_p,
+        teacher_blend=0.5,
+        epochs=2,
+        batch_size=32,
+        lr=5e-3,
+        weight_decay=5e-2,
+        head_dropout=0.1,
+        val_anchor_l2=0.01,
+        val_frac=0.25,
+        unfreeze_v4_inputs=True,
+        policy_kl_coef=2.0,
+        seed=3201,
+        num_threads=1,
+    )
+    sd_v4_base = torch.load(str(v4_p), map_location="cpu", weights_only=False)["model_state_dict"]
+    sd_v4_new = torch.load(str(out_v4), map_location="cpu", weights_only=False)["model_state_dict"]
+    assert torch.equal(sd_v4_base["node_in.0.weight"][:, :22], sd_v4_new["node_in.0.weight"][:, :22])
+    assert torch.equal(sd_v4_base["node_in.0.weight"][:, 28:], sd_v4_new["node_in.0.weight"][:, 28:])
+    assert torch.equal(sd_v4_base["edge_in.0.weight"][:, :12], sd_v4_new["edge_in.0.weight"][:, :12])
+    for k in sd_v4_base:
+        if not k.startswith("val_") and k not in ("node_in.0.weight", "edge_in.0.weight"):
+            assert torch.equal(sd_v4_base[k], sd_v4_new[k]), f"v4-slice modified frozen param {k}"
+
+
+
