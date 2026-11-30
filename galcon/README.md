@@ -1,6 +1,28 @@
-# Galcon AI Wave 32 — WDL Value-Head Recalibration, Distillation, `v4` Horizon Study, & Confirmed Gen 5 CPU Ceiling (Defaults Unchanged: `w31_search` `1990.2` Compact / `1984.4` Std18 & `w30_pure` `1843.3` Pure)
+# Galcon AI Wave 33 — Large 24pl Search Loss Autopsy, Opt-In Large-Map Guard/Minimax Plumbing, & 96-Game Paired Ceiling Confirmation (Defaults Unchanged: `w31_search` & `w30_pure`)
 
 A competitive, self-contained Galcon AI stack featuring our **Gen 5 Edge-Gated Residual-Edge WDL Transformer** ([`galcon/gen5_model.py`](gen5_model.py), `2.93M` params + fused TorchScript [`FastGen5Infer`](gen5_model.py)), **`esparano`'s real Galcon 2 C++ multi-ship physics simulator** ([`galcon/sim_core.cpp`](sim_core.cpp)), Phil Hassey's official **`gbots`** protocol, and zero-copy head-to-head benchmarking against Evan Sparano's (`esparano/GalconModVault`) unmodified Lua tournament bots (`Sparky v1.6`, `Waffle3z-GA / bots_waffle3z_optimized`, & `EsparanBot v0.2`) via [`galcon/lua_bridge.py`](lua_bridge.py).
+
+## Wave 33 — Large 24pl Search Loss Autopsy, Opt-In Large-Map Search Knobs, & 96-Game Out-of-Sample Study (NOT Promoted; Plumbing Landed, Gen 5 CPU Capstone)
+- **Large 24pl Loss Autopsy (`w24.pt` vs. Sparky v1.6 on `560×340` 24pl maps):**
+  - Tick-by-tick inspection of losing games (`seeds 83000/83002/83003/83004`) exposed three `n >= 22` mechanisms: (1) `eff_budget = 0.55s` expired on tick 0 (`604–666ms`) and tick 2 (`565ms`), randomly truncating `opening_def_guard`; (2) `opening_def_guard` required `o.percent >= 35` and capped `def_horizon = 36`, letting `24–27%` repeated `eta=35` strikes bypass the guard and evaluating `eta=40` strikes 4 ticks before impact; (3) `v2` (`H=20`) blindness produced 3–4 consecutive ticks of duplicate `eta=35..43` sends (`51–60` ships in flight) while `evaluate_galcon_state` stopped projecting incoming waves at `horizon=24`.
+- **New Opt-In Plumbing (all off by default, `<22pl` bit-identical, unit-tested in [`tests/test_galcon.py`](../tests/test_galcon.py)):**
+  - [`evaluate_galcon_state`](sim.py) & [`extract_galcon_features_from_cpp`](transformer_bot.py): configurable `horizon` / `heuristic_horizon` (default `24`, up to `64` in C++ with `<1e-5` parity).
+  - [`GalconSearchTransformerAgent`](transformer_bot.py): opt-in `large_guard_v3` (`n >= 22` `1.25s` budget, `tick <= 14`, `pct >= 18`, `def_horizon <= 54`, `no_en_far` + `no_far_dup` candidate proposals), `large_h_horizon`, and `large_adv_search` (enables adversarial soft-minimax on `n >= 22`).
+  - [`tournament.py`](tournament.py): `ens:` bot specs now accept `?key=val` kwargs cleanly.
+- **Large 24pl Paired Gate Results (all vs. `search:checkpoints/galcon_gen5_w24.pt`):**
+
+| Candidate (`large24`) | Paired Games | Sparky | Waffle | Esparan | `w28_pure_lg` | Lua Boss Avg | ALL | Delta (95% CI) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`w24.pt` (`w31_search` baseline, 1×)** | **96** | 25.0% | 66.7% | 58.3% | **79.2%** | 50.0% | **57.3%** | baseline |
+| `ens:w24.pt + w19.pt` (2× speed) | **96** | **37.5%** (`+12.5`) | **70.8%** (`+4.2`) | 58.3% (`0.0`) | 62.5% (`-16.7`) | **55.6%** (`+5.6`) | **57.3%** | `+0.0 ± 10.9 pts` |
+| `w24.pt + large_guard_v3 + large_adv_search` (1×) | **96** | 33.3% (`+8.3`) | 66.7% (`0.0`) | 54.2% (`-4.2`) | 66.7% (`-12.5`) | 51.4% (`+1.4`) | 55.2% | `-2.1 ± 9.2 pts` |
+| `search:w19.pt` (`#1` L24 BT ladder `1864.7`, 1×) | **96** | 33.3% (`+8.3`) | 58.3% (`-8.3`) | **62.5%** (`+4.2`) | 66.7% (`-12.5`) | 51.4% (`+1.4`) | 55.2% | `-2.1 ± 12.0 pts` |
+| `w24.pt + large_guard_v3 + h44` (screen) | 48 | 41.7% (`+16.7`) | 66.7% (`-8.3`) | 50.0% (`-8.3`) | 83.3% (`-8.3`) | 52.8% (`0.0`) | 60.4% | `-2.1 ± 9.2 pts` |
+| `w24.pt + large_adv_search` (screen) | 48 | 25.0% (`0.0`) | 91.7% (`+16.7`) | 66.7% (`+8.3`) | 75.0% (`-16.7`) | 61.1% (`+8.3`) | 64.6% | `+2.1 ± 12.4 pts` |
+| `w24.pt + large_guard_v3 + large_adv_search (+h44)` (screen) | 48 | 41.7% (`+16.7`) | 83.3% (`+8.3`) | 50.0% (`-8.3`) | 91.7% (`0.0`) | 58.3% (`+5.5`) | 66.7% | `+4.2 ± 11.6 pts` (shrank to `-2.1` on 96g) |
+| `w24.pt + w19.pt` Large root/leaf blend (`0.45/0.45`) + `lg_v3 + adv` | 48 | 25.0% (`0.0`) | 66.7% (`-8.3`) | 41.7% (`-16.7`) | 70.8% (`-20.8`) | 44.4% (`-8.4`) | 51.0% | `-11.5 ± 14.7 pts` |
+
+- **Takeaway (Gen 5 CPU Capstone):** Every Large 24pl intervention (`ens:w24+w19`, `large_guard_v3 + large_adv_search`, and `w19.pt`) followed the exact same zero-sum trade-off across 96 paired games — gaining `+8.3` to `+12.5 pts` vs. Large Sparky while losing `-12.5` to `-16.7 pts` vs. `w28_pure_lg` (`+0.0` to `-2.1 pts` overall). Without GPU-scale end-to-end `H=32 + v4` trunk training (so leaf evaluation natively sees `ETA > 20` fleets) and short-step PUCT/MCTS, `w31_search` and `w30_pure` stand as the verified Gen 5 CPU champions.
 
 ## Wave 32 — WDL Value-Head Recalibration, Teacher Distillation, & `v4` (`ETA > 20`) Value Study (NOT Promoted; Tooling Landed, Gen 5 CPU Plateau Confirmed)
 - **New Tooling ([`galcon/val_recal.py`](val_recal.py), unit-tested in [`tests/test_galcon.py`](../tests/test_galcon.py)):**

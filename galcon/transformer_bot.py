@@ -195,6 +195,7 @@ def extract_galcon_features_from_cpp(
     need_heuristic: bool = False,
     planets_pair: Optional[Tuple[List[int], List[Planet]]] = None,
     timeline_horizon: int = GALCON_TIMELINE_HORIZON,
+    heuristic_horizon: int = 24,
 ) -> Tuple[Optional[EncodedGalconState], float, bool]:
     """Zero-copy feature extraction + optional C++ heuristic eval directly from ``FastGalconCppSim``.
 
@@ -202,15 +203,16 @@ def extract_galcon_features_from_cpp(
     ``HAS_FAST_C`` is available and ``n_planets <= GALCON_MAX_PLANETS``.
     Returns ``(enc_or_none_if_done_leaf, h_val, done)``.
     """
+    h_hor = int(heuristic_horizon)
     if HAS_FAST_C and cpp_sim.num_planets <= GALCON_MAX_PLANETS:
         if need_heuristic and cpp_sim.done:
-            return None, cpp_sim.evaluate_heuristic(player, 24), True
+            return None, cpp_sim.evaluate_heuristic(player, h_hor), True
         res = extract_features_fast_c_from_cpp(
             cpp_sim, player, int(timeline_horizon), feature_version, PRODUCTION_DIVISOR
         )
         if res is not None:
             my_arrs, en_arrs, po_all, ps_all, pf, tf, ef, legal, owned_mask, safe_surplus, done = res
-            h_val = cpp_sim.evaluate_heuristic(player, 24) if need_heuristic else 0.0
+            h_val = cpp_sim.evaluate_heuristic(player, h_hor) if need_heuristic else 0.0
             if planets_pair is not None:
                 planet_ids, planets = planets_pair
             else:
@@ -231,7 +233,7 @@ def extract_galcon_features_from_cpp(
             return enc, h_val, done
 
     r_sum = cpp_sim.to_summary_sim()
-    h_val = evaluate_galcon_state(r_sum, player) if need_heuristic else 0.0
+    h_val = evaluate_galcon_state(r_sum, player, horizon=h_hor) if need_heuristic else 0.0
     if need_heuristic and r_sum.done:
         return None, h_val, True
     enc = extract_galcon_features(r_sum, player, feature_version=feature_version, timeline_horizon=timeline_horizon)
@@ -1668,6 +1670,9 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
         enable_opp_direct_rush: bool = False,
         enable_def_stream: bool = True,
         enable_opening_def_guard: bool = True,
+        large_guard_v3: bool = False,
+        large_h_horizon: int = 24,
+        large_adv_search: bool = False,
         prior_bonus: float = 0.040,
         opp_stream_every: int = 0,
         opp_stream_pct: int = 100,
@@ -1715,6 +1720,9 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
         self.enable_opp_direct_rush = bool(enable_opp_direct_rush)
         self.enable_def_stream = bool(enable_def_stream)
         self.enable_opening_def_guard = bool(enable_opening_def_guard)
+        self.large_guard_v3 = bool(large_guard_v3)
+        self.large_h_horizon = max(8, min(64, int(large_h_horizon)))
+        self.large_adv_search = bool(large_adv_search)
         self.prior_bonus = float(prior_bonus)
         # Rollout opponent streaming: between reactive plies, re-issue the opponent's predicted sends every
         # ``opp_stream_every`` ticks (pct capped at ``opp_stream_pct``) so 1-tick streaming bosses aren't modeled
@@ -1786,6 +1794,9 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                 enable_opp_direct_rush=enable_opp_direct_rush,
                 enable_def_stream=enable_def_stream,
                 enable_opening_def_guard=enable_opening_def_guard,
+                large_guard_v3=large_guard_v3,
+                large_h_horizon=large_h_horizon,
+                large_adv_search=large_adv_search,
                 prior_bonus=prior_bonus,
                 opp_stream_every=opp_stream_every,
                 opp_stream_pct=opp_stream_pct,
@@ -1825,6 +1836,9 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                 enable_opp_direct_rush=enable_opp_direct_rush,
                 enable_def_stream=enable_def_stream,
                 enable_opening_def_guard=enable_opening_def_guard,
+                large_guard_v3=large_guard_v3,
+                large_h_horizon=large_h_horizon,
+                large_adv_search=large_adv_search,
                 prior_bonus=prior_bonus,
                 opp_stream_every=opp_stream_every,
                 opp_stream_pct=opp_stream_pct,
@@ -2680,6 +2694,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
         opp_fixed_orders: Sequence[Order],
         horizon: int,
         pol_ag: Optional["GalconSearchTransformerAgent"] = None,
+        heuristic_horizon: int = 24,
     ) -> Tuple[List[float], Optional[FastGalconCppSim]]:
         """Evaluate all opening candidates against a fixed opponent defense/hold policy."""
         h_vals: List[float] = []
@@ -2711,6 +2726,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                     timeline_horizon=self.timeline_horizon,
                     need_heuristic=True,
                     planets_pair=p_pair,
+                    heuristic_horizon=heuristic_horizon,
                 )
                 h_vals.append(h_i)
                 done_flags.append(d_i)
@@ -2735,7 +2751,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                     if r_sim.done:
                         break
                     r_sim.step({})
-                h_vals.append(evaluate_galcon_state(r_sim, player))
+                h_vals.append(evaluate_galcon_state(r_sim, player, horizon=heuristic_horizon))
                 done_flags.append(r_sim.done)
                 if not r_sim.done:
                     pos.append(loc_i)
@@ -2780,7 +2796,9 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
         n = len(enc.planet_ids)
         if n == 0 or not np.any(enc.owned_mask):
             return [], [], [], 0.0
-        eff_budget = max(self.time_budget_sec, 0.55) if n >= 22 else self.time_budget_sec
+        lg_v3 = bool(self.large_guard_v3 and n >= 22)
+        h_horizon = self.large_h_horizon if n >= 22 else 24
+        eff_budget = max(self.time_budget_sec, 1.25 if lg_v3 else 0.55) if n >= 22 else self.time_budget_sec
         deadline = t0 + eff_budget
 
         redir_enc = (
@@ -2950,10 +2968,12 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
             )
             if fan_open:
                 raw_cands.append(fan_open)
-        if self.enable_opening_def_guard and sim.tick <= 10:
+        guard_max_tick = 14 if lg_v3 else 10
+        guard_min_pct = 18 if lg_v3 else 35
+        if self.enable_opening_def_guard and sim.tick <= guard_max_tick:
             has_early_rush = any(
                 isinstance(o, SendOrder)
-                and o.percent >= 35
+                and o.percent >= guard_min_pct
                 and (sim.planets.get(o.dst_id) is not None and sim.planets[o.dst_id].owner not in (0, player))
                 for o in raw_cands[0]
             )
@@ -2979,8 +2999,44 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                     )
                     if neu_plan:
                         raw_cands.append(neu_plan)
+                if lg_v3:
+                    # Also propose base plan with long-range enemy rushes stripped (keeps exact neutral sends)
+                    no_en_far = [
+                        o
+                        for o in raw_cands[0]
+                        if not (
+                            isinstance(o, SendOrder)
+                            and sim.planets.get(o.dst_id) is not None
+                            and sim.planets[o.dst_id].owner not in (0, player)
+                            and sim.planets.get(o.src_id) is not None
+                            and sim.planet_eta_ticks(sim.planets[o.src_id], sim.planets[o.dst_id]) > 20
+                        )
+                    ]
+                    if len(no_en_far) < len(raw_cands[0]):
+                        raw_cands.append(no_en_far)
 
-        use_adv = self.adversarial_search and (n < 22)
+        if lg_v3 and raw_cands[0] and sim.fleets:
+            # Propose pruning ETA>20 duplicate sends to targets that already have >=12 friendly ships in flight
+            # (v2 H=20 networks cannot see their own ETA>20 fleets, causing 3-4 consecutive overkill ticks)
+            my_inf_by_dst: Dict[int, float] = {}
+            for fl in sim.fleets.values():
+                if fl.owner == player:
+                    my_inf_by_dst[fl.target] = my_inf_by_dst.get(fl.target, 0.0) + fl.ships
+            no_far_dup = [
+                o
+                for o in raw_cands[0]
+                if not (
+                    isinstance(o, SendOrder)
+                    and my_inf_by_dst.get(o.dst_id, 0.0) >= 12.0
+                    and sim.planets.get(o.src_id) is not None
+                    and sim.planets.get(o.dst_id) is not None
+                    and sim.planet_eta_ticks(sim.planets[o.src_id], sim.planets[o.dst_id]) > 20
+                )
+            ]
+            if len(no_far_dup) < len(raw_cands[0]):
+                raw_cands.append(no_far_dup)
+
+        use_adv = self.adversarial_search and (n < 22 or self.large_adv_search)
         if self.adversarial_search:
             ff_plan = self._build_focus_fire_plan(
                 sim, enc, probs, ms_probs=prior_ms, max_sources=4, base_redirs=base_redirs
@@ -3075,7 +3131,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                 if o_msp is not None and o_msf is not None:
                     oms_p, oms_f = o_msp[0], o_msf[0]
             opp_orders = self._predict_opponent_reply(sim, opp_enc, op, of, oms_p, oms_f)
-            if self.enable_opening_def_guard and sim.tick <= 10:
+            if self.enable_opening_def_guard and sim.tick <= guard_max_tick:
                 opp_def_orders = self._build_fanout_plan(
                     sim, opp_enc, op, max_targets_per_planet=1, reserve_ratio=0.75
                 )
@@ -3253,6 +3309,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                         timeline_horizon=self.timeline_horizon,
                         need_heuristic=True,
                         planets_pair=p_pair,
+                        heuristic_horizon=h_horizon,
                     )
                     h_vals.append(l_h)
                     done_flags.append(l_done)
@@ -3353,7 +3410,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
 
                 # Leaf evaluation: ONE batched forward pass across all non-terminal leaves
                 for idx, roll in enumerate(rolls):
-                    h_vals.append(evaluate_galcon_state(roll, player))
+                    h_vals.append(evaluate_galcon_state(roll, player, horizon=h_horizon))
                     done_flags.append(roll.done)
                     if not roll.done:
                         leaf_pos.append(idx)
@@ -3376,7 +3433,8 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                     sc = self.neural_value_weight * nn_map[i] + (1.0 - self.neural_value_weight) * h_vals[i]
                 scores.append(sc)
 
-            # Wave 5/9 adversarial soft-minimax check (on <22pl Std/Compact): stress-test top-4 candidates against aggressive enemy fan-out/focus-fire
+            # Wave 5/9 adversarial soft-minimax check (on <22pl Std/Compact, or >=22pl when large_adv_search=True):
+            # stress-test top-4 candidates against aggressive enemy fan-out/focus-fire
             if (
                 use_adv
                 and opp_adv_orders
@@ -3407,6 +3465,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                             timeline_horizon=self.timeline_horizon,
                             need_heuristic=True,
                             planets_pair=p_pair,
+                            heuristic_horizon=h_horizon,
                         )
                         adv_h.append(a_h)
                         adv_done.append(a_done)
@@ -3431,7 +3490,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                             if r_adv.done:
                                 break
                             r_adv.step({})
-                        adv_h.append(evaluate_galcon_state(r_adv, player))
+                        adv_h.append(evaluate_galcon_state(r_adv, player, horizon=h_horizon))
                         adv_done.append(r_adv.done)
                         if not r_adv.done:
                             adv_pos.append(loc_i)
@@ -3452,20 +3511,20 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                     )
                     scores[cand_i] = 0.65 * scores[cand_i] + 0.35 * min(scores[cand_i], s_adv)
 
-            # Wave 16/19/22/25 opening defensive soft-minimax guard (Guard75-Minimax80):
+            # Wave 16/19/22/25/33 opening defensive soft-minimax guard (Guard75-Minimax80):
             # Breaks self-mirror opening-rush delusion by testing ALL candidates against BOTH a tight-defending
-            # opponent (reserve=0.75, max_targets=1) and pure-hold [] out to min(36, max_eta + 10) ticks so
+            # opponent (reserve=0.75, max_targets=1) and pure-hold [] out to min(36|54, max_eta + 10) ticks so
             # real C++ multi-ship flocks finish gradual landing before evaluation.
             if (
                 self.enable_opening_def_guard
-                and sim.tick <= 10
+                and sim.tick <= guard_max_tick
                 and len(eval_cands) > 1
                 and time.perf_counter() < deadline - 0.015
             ):
                 max_strike_eta = 0
                 for plan in eval_cands:
                     for o in plan:
-                        if isinstance(o, SendOrder) and o.percent >= 35:
+                        if isinstance(o, SendOrder) and o.percent >= guard_min_pct:
                             sp = sim.planets.get(o.src_id)
                             dp = sim.planets.get(o.dst_id)
                             if sp is not None and dp is not None and dp.owner not in (0, player):
@@ -3473,15 +3532,35 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                                 if eta_sd > max_strike_eta:
                                     max_strike_eta = eta_sd
                 if max_strike_eta >= 4:
-                    def_horizon = min(36, max_strike_eta + 10)
+                    def_horizon = min(54 if lg_v3 else 36, max_strike_eta + 10)
                     if use_fast_cpp and root_cpp is not None and work_cpp is None:
                         work_cpp = rolls_cpp.pop() if rolls_cpp else root_cpp.clone()
                     def_sc, work_cpp = self._eval_opening_guard_against_opp(
-                        sim, root_cpp, work_cpp, use_fast_cpp, player, opp, eval_cands, opp_def_orders, def_horizon, pol_ag=pol_ag
+                        sim,
+                        root_cpp,
+                        work_cpp,
+                        use_fast_cpp,
+                        player,
+                        opp,
+                        eval_cands,
+                        opp_def_orders,
+                        def_horizon,
+                        pol_ag=pol_ag,
+                        heuristic_horizon=h_horizon,
                     )
                     if opp_def_orders and time.perf_counter() < deadline - 0.015:
                         hold_sc, work_cpp = self._eval_opening_guard_against_opp(
-                            sim, root_cpp, work_cpp, use_fast_cpp, player, opp, eval_cands, [], def_horizon, pol_ag=pol_ag
+                            sim,
+                            root_cpp,
+                            work_cpp,
+                            use_fast_cpp,
+                            player,
+                            opp,
+                            eval_cands,
+                            [],
+                            def_horizon,
+                            pol_ag=pol_ag,
+                            heuristic_horizon=h_horizon,
                         )
                         def_sc = [min(a, b) for a, b in zip(def_sc, hold_sc)]
                     for cand_i in range(len(eval_cands)):
