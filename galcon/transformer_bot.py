@@ -1673,6 +1673,13 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
         opp_stream_pct: int = 100,
         opp_model_path: Optional[str | Path] = None,
         opp_model_threshold: float = 0.50,
+        policy_checkpoint_path: Optional[str | Path] = None,
+        policy_compact_checkpoint_path: Optional[str | Path] = None,
+        policy_large_checkpoint_path: Optional[str | Path] = None,
+        policy_mode: str = "inject",
+        policy_blend_alpha: float = 0.50,
+        policy_prior_bonus: float = -1.0,
+        policy_value_blend: float = 0.0,
         large_checkpoint_path: Optional[str | Path] = None,
         large_min_planets: int = 22,
         compact_checkpoint_path: Optional[str | Path] = None,
@@ -1729,6 +1736,34 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
             if opp_model_path
             else None
         )
+        # Wave 31 decoupled specialist policy & value partner: pairs strong Pure specialists (e.g. w29_c6 / w30_pure)
+        # with this agent's calibrated WDL value evaluator (`none`, `inject`, `inject1`, `inject2`, `blend`, `replace`)
+        # and optional cross-feature-version leaf value ensembling (`policy_value_blend` in [0, 1]).
+        self.policy_mode = str(policy_mode).strip().lower()
+        self.policy_blend_alpha = float(policy_blend_alpha)
+        self.policy_prior_bonus = float(policy_prior_bonus)
+        self.policy_value_blend = max(0.0, min(1.0, float(policy_value_blend)))
+
+        def _make_pol_agent(ckpt_p: Optional[str | Path]) -> Optional["GalconSearchTransformerAgent"]:
+            if not ckpt_p:
+                return None
+            return GalconSearchTransformerAgent(
+                ckpt_p,
+                use_d4_tta=False,
+                use_d4_canonical=use_d4_canonical,
+                contempt=contempt,
+                use_fast_infer=use_fast_infer,
+                num_threads=num_threads,
+                device=device,
+            )
+
+        self._policy_agent: Optional["GalconSearchTransformerAgent"] = _make_pol_agent(policy_checkpoint_path)
+        self._policy_compact_agent: Optional["GalconSearchTransformerAgent"] = _make_pol_agent(
+            policy_compact_checkpoint_path
+        )
+        self._policy_large_agent: Optional["GalconSearchTransformerAgent"] = _make_pol_agent(
+            policy_large_checkpoint_path
+        )
         # Optional map-size routing: on maps with >= ``large_min_planets`` planets, delegate the whole search to a
         # second agent (e.g. an H=32-timeline Large specialist) built with the same search settings.
         self.large_min_planets = int(large_min_planets)
@@ -1756,6 +1791,11 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                 opp_stream_pct=opp_stream_pct,
                 opp_model_path=opp_model_path,
                 opp_model_threshold=opp_model_threshold,
+                policy_checkpoint_path=(policy_large_checkpoint_path or policy_checkpoint_path),
+                policy_mode=policy_mode,
+                policy_blend_alpha=policy_blend_alpha,
+                policy_prior_bonus=policy_prior_bonus,
+                policy_value_blend=policy_value_blend,
                 contempt=contempt,
                 use_cpp_search=use_cpp_search,
                 use_fast_infer=use_fast_infer,
@@ -1790,6 +1830,11 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                 opp_stream_pct=opp_stream_pct,
                 opp_model_path=opp_model_path,
                 opp_model_threshold=opp_model_threshold,
+                policy_checkpoint_path=(policy_compact_checkpoint_path or policy_checkpoint_path),
+                policy_mode=policy_mode,
+                policy_blend_alpha=policy_blend_alpha,
+                policy_prior_bonus=policy_prior_bonus,
+                policy_value_blend=policy_value_blend,
                 contempt=contempt,
                 use_cpp_search=use_cpp_search,
                 use_fast_infer=use_fast_infer,
@@ -1838,6 +1883,38 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
         assert self._opp_agent is not None
         _, _, _, msp, msf = self._opp_agent._batch_forward_policy_and_val(encs, need_value=False, ms_only=True)
         return msp, msf
+
+    def _active_policy_agent(self, num_planets: int) -> Optional["GalconSearchTransformerAgent"]:
+        """Return the size-routed decoupled specialist policy/value partner for ``num_planets``, if configured."""
+        if self._policy_large_agent is not None and num_planets >= self.large_min_planets:
+            return self._policy_large_agent
+        if self._policy_compact_agent is not None and num_planets <= self.compact_max_planets:
+            return self._policy_compact_agent
+        return self._policy_agent
+
+    def _policy_model_ms(
+        self, pol_ag: "GalconSearchTransformerAgent", encs: Sequence[EncodedGalconState]
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Multi-send probs/fracs from a decoupled specialist policy agent."""
+        _, _, _, msp, msf = pol_ag._batch_forward_policy_and_val(encs, need_value=False, ms_only=True)
+        return msp, msf
+
+    def _eval_leaves_blended(
+        self,
+        leaf_encs: Sequence[EncodedGalconState],
+        pol_ag: Optional["GalconSearchTransformerAgent"] = None,
+        pol_leaf_encs: Optional[Sequence[EncodedGalconState]] = None,
+    ) -> np.ndarray:
+        """Evaluate leaves with optional cross-feature-version value blending against ``pol_ag``."""
+        if not leaf_encs:
+            return np.zeros((0,), dtype=np.float32)
+        vb = self.policy_value_blend if (pol_ag is not None and self.policy_value_blend > 0.0) else 0.0
+        if vb <= 0.0:
+            return self._batch_evaluate_leaves(leaf_encs)
+        p_encs = pol_leaf_encs if pol_leaf_encs is not None else leaf_encs
+        if vb >= 1.0:
+            return pol_ag._batch_evaluate_leaves(p_encs)
+        return (1.0 - vb) * self._batch_evaluate_leaves(leaf_encs) + vb * pol_ag._batch_evaluate_leaves(p_encs)
 
     def _advance_cpp_rollout(self, r_cpp: "FastGalconCppSim", n_ticks: int, opp: int, opp_orders: Sequence[Order]) -> None:
         """Advance ``n_ticks`` rollout ticks, optionally re-streaming the opponent's predicted sends."""
@@ -2602,12 +2679,20 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
         eval_cands: List[List[Order]],
         opp_fixed_orders: Sequence[Order],
         horizon: int,
+        pol_ag: Optional["GalconSearchTransformerAgent"] = None,
     ) -> Tuple[List[float], Optional[FastGalconCppSim]]:
         """Evaluate all opening candidates against a fixed opponent defense/hold policy."""
         h_vals: List[float] = []
         done_flags: List[bool] = []
         encs: List[EncodedGalconState] = []
+        pol_encs: List[EncodedGalconState] = []
         pos: List[int] = []
+        want_pol_v = bool(pol_ag is not None and self.policy_value_blend > 0.0)
+        pol_diff_feat = bool(
+            want_pol_v
+            and pol_ag is not None
+            and (pol_ag.feature_version != self.feature_version or pol_ag.timeline_horizon != self.timeline_horizon)
+        )
         opp_ord_list = list(opp_fixed_orders)
         if use_fast_cpp and root_cpp is not None:
             if work_cpp is None:
@@ -2618,14 +2703,30 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                 work_cpp.step({player: plan, opp: opp_ord_list})
                 if rem > 0:
                     work_cpp.step_n_ticks(rem)
+                p_pair = work_cpp.read_planets_light() if pol_diff_feat else None
                 enc_i, h_i, d_i = extract_galcon_features_from_cpp(
-                    work_cpp, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon, need_heuristic=True
+                    work_cpp,
+                    player,
+                    feature_version=self.feature_version,
+                    timeline_horizon=self.timeline_horizon,
+                    need_heuristic=True,
+                    planets_pair=p_pair,
                 )
                 h_vals.append(h_i)
                 done_flags.append(d_i)
                 if not d_i and enc_i is not None:
                     pos.append(loc_i)
                     encs.append(enc_i)
+                    if pol_diff_feat and pol_ag is not None:
+                        p_enc_i, _, _ = extract_galcon_features_from_cpp(
+                            work_cpp,
+                            player,
+                            feature_version=pol_ag.feature_version,
+                            timeline_horizon=pol_ag.timeline_horizon,
+                            planets_pair=p_pair,
+                        )
+                        assert p_enc_i is not None
+                        pol_encs.append(p_enc_i)
         else:
             for loc_i, plan in enumerate(eval_cands):
                 r_sim = sim.clone()
@@ -2639,7 +2740,13 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                 if not r_sim.done:
                     pos.append(loc_i)
                     encs.append(extract_galcon_features(r_sim, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon))
-        nn_vals = self._batch_evaluate_leaves(encs)
+                    if pol_diff_feat and pol_ag is not None:
+                        pol_encs.append(
+                            extract_galcon_features(
+                                r_sim, player, feature_version=pol_ag.feature_version, timeline_horizon=pol_ag.timeline_horizon
+                            )
+                        )
+        nn_vals = self._eval_leaves_blended(encs, pol_ag, pol_encs if pol_diff_feat else None)
         nn_map = {p_i: float(nn_vals[idx_l]) for idx_l, p_i in enumerate(pos)}
         out_sc = [
             h_vals[loc_i]
@@ -2694,6 +2801,27 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
         self._last_root_ms_probs = ms_probs
         self._last_root_val = float(root_val)
         using_ms = self.use_multi_send and self.has_trained_multi_send and ms_probs is not None and ms_fracs is not None
+
+        pol_ag = self._active_policy_agent(n) if using_ms else None
+        spec_ms_probs: Optional[np.ndarray] = None
+        spec_ms_fracs: Optional[np.ndarray] = None
+        spec_base_key: Optional[Tuple[str, ...]] = None
+        if pol_ag is not None and pol_ag.has_trained_multi_send and self.policy_mode != "none":
+            if pol_ag.feature_version == self.feature_version and pol_ag.timeline_horizon == self.timeline_horizon:
+                pol_enc = enc
+            else:
+                pol_enc = extract_galcon_features(
+                    sim, player, feature_version=pol_ag.feature_version, timeline_horizon=pol_ag.timeline_horizon
+                )
+            sp_b, sf_b = self._policy_model_ms(pol_ag, [pol_enc])
+            if sp_b is not None and sf_b is not None:
+                spec_ms_probs, spec_ms_fracs = sp_b[0], sf_b[0]
+                if self.policy_mode == "replace":
+                    ms_probs, ms_fracs = spec_ms_probs, spec_ms_fracs
+                elif self.policy_mode == "blend" and ms_probs is not None and ms_fracs is not None:
+                    a = max(0.0, min(1.0, self.policy_blend_alpha))
+                    ms_probs = (1.0 - a) * ms_probs + a * spec_ms_probs
+                    ms_fracs = (1.0 - a) * ms_fracs + a * spec_ms_fracs
 
         raw_cands: List[List[Order]] = []
         if using_ms and ms_probs is not None and ms_fracs is not None:
@@ -2891,17 +3019,45 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
             if def_plan:
                 raw_cands.append(def_plan)
 
+        if self.policy_mode in ("inject", "inject1", "inject2") and spec_ms_probs is not None and spec_ms_fracs is not None:
+            spec_base = self._decode_multi_send_orders(
+                sim,
+                enc,
+                spec_ms_probs,
+                spec_ms_fracs,
+                threshold=self.multi_send_threshold,
+                redir_enc=redir_enc,
+                redir_probs=redir_probs,
+            )
+            spec_base_key = tuple(repr(o) for o in spec_base)
+            raw_cands.append(spec_base)
+            if self.policy_mode in ("inject", "inject2"):
+                raw_cands.append(
+                    self._decode_multi_send_orders(
+                        sim,
+                        enc,
+                        spec_ms_probs,
+                        spec_ms_fracs,
+                        threshold=max(0.24, self.multi_send_threshold - 0.12),
+                        redir_enc=redir_enc,
+                        redir_probs=redir_probs,
+                    )
+                )
+
         # Deduplicate preserving order (candidates[0] is always the base pure policy)
         seen = set()
         candidates: List[List[Order]] = []
+        spec_base_idx = -1
         for plan in raw_cands:
             key = tuple(repr(o) for o in plan)
             if key not in seen:
                 seen.add(key)
+                if spec_base_key is not None and key == spec_base_key and spec_base_idx < 0:
+                    spec_base_idx = len(candidates)
                 candidates.append(plan)
 
         if len(candidates) <= 1 or time.perf_counter() >= deadline - 0.015:
-            return (candidates[0] if candidates else []), candidates, [root_val], root_val
+            return (candidates[0] if candidates else []), candidates[:1], ([root_val] if candidates else []), root_val
 
         # Predict opponent's immediate tick-0 response (reusing fused B=2 root pass when available)
         opp_orders: List[Order] = []
@@ -2955,7 +3111,14 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
             h_vals: List[float] = []
             done_flags: List[bool] = []
             leaf_encs: List[EncodedGalconState] = []
+            pol_leaf_encs: List[EncodedGalconState] = []
             leaf_pos: List[int] = []
+            want_pol_v = bool(pol_ag is not None and self.policy_value_blend > 0.0)
+            pol_diff_feat = bool(
+                want_pol_v
+                and pol_ag is not None
+                and (pol_ag.feature_version != self.feature_version or pol_ag.timeline_horizon != self.timeline_horizon)
+            )
 
             if use_fast_cpp:
                 root_cpp = FastGalconCppSim.from_sim(sim)
@@ -2983,6 +3146,8 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                         break
                     live_sums: List[Optional[GalconSim]] = []
                     mid_encs: List[EncodedGalconState] = []
+                    use_spec_mid = bool(pol_ag is not None and pol_ag.has_trained_multi_send and self.policy_mode == "replace")
+                    spec_mid_encs: List[EncodedGalconState] = []
                     for i in live_indices:
                         r_c = rolls_cpp[i]
                         if using_ms and HAS_FAST_C and r_c.num_planets <= GALCON_MAX_PLANETS:
@@ -2997,14 +3162,51 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                             assert p_enc_i is not None and o_enc_i is not None
                             mid_encs.append(p_enc_i)
                             mid_encs.append(o_enc_i)
+                            if use_spec_mid and pol_ag is not None:
+                                if pol_ag.feature_version == self.feature_version and pol_ag.timeline_horizon == self.timeline_horizon:
+                                    spec_mid_encs.append(p_enc_i)
+                                else:
+                                    sp_enc_i, _, _ = extract_galcon_features_from_cpp(
+                                        r_c, player, feature_version=pol_ag.feature_version, timeline_horizon=pol_ag.timeline_horizon, planets_pair=p_pair
+                                    )
+                                    assert sp_enc_i is not None
+                                    spec_mid_encs.append(sp_enc_i)
                         else:
                             r_sum = r_c.to_summary_sim()
                             live_sums.append(r_sum)
-                            mid_encs.append(extract_galcon_features(r_sum, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon))
+                            p_enc_i = extract_galcon_features(r_sum, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon)
+                            mid_encs.append(p_enc_i)
                             mid_encs.append(extract_galcon_features(r_sum, opp, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon))
-                    m_probs, m_fracs, _, m_msp, m_msf = self._batch_forward_policy_and_val(
-                        mid_encs, need_value=False, ms_only=using_ms
-                    )
+                            if use_spec_mid and pol_ag is not None:
+                                if pol_ag.feature_version == self.feature_version and pol_ag.timeline_horizon == self.timeline_horizon:
+                                    spec_mid_encs.append(p_enc_i)
+                                else:
+                                    spec_mid_encs.append(
+                                        extract_galcon_features(r_sum, player, feature_version=pol_ag.feature_version, timeline_horizon=pol_ag.timeline_horizon)
+                                    )
+                    if use_spec_mid and pol_ag is not None and using_ms:
+                        o_probs, o_fracs, _, o_msp_self, o_msf_self = self._batch_forward_policy_and_val(
+                            mid_encs[1::2], need_value=False, ms_only=True
+                        )
+                        sp_m, sf_m = self._policy_model_ms(pol_ag, spec_mid_encs)
+                        k_m = len(live_indices)
+                        m_probs = np.zeros((2 * k_m, *o_probs.shape[1:]), dtype=o_probs.dtype)
+                        m_fracs = np.zeros((2 * k_m, *o_fracs.shape[1:]), dtype=o_fracs.dtype)
+                        m_probs[1::2] = o_probs
+                        m_fracs[1::2] = o_fracs
+                        if sp_m is not None and sf_m is not None and o_msp_self is not None and o_msf_self is not None:
+                            m_msp = np.empty((2 * k_m, *o_msp_self.shape[1:]), dtype=o_msp_self.dtype)
+                            m_msf = np.empty((2 * k_m, *o_msf_self.shape[1:]), dtype=o_msf_self.dtype)
+                            m_msp[0::2] = sp_m
+                            m_msf[0::2] = sf_m
+                            m_msp[1::2] = o_msp_self
+                            m_msf[1::2] = o_msf_self
+                        else:
+                            m_msp, m_msf = None, None
+                    else:
+                        m_probs, m_fracs, _, m_msp, m_msf = self._batch_forward_policy_and_val(
+                            mid_encs, need_value=False, ms_only=using_ms
+                        )
                     if self._opp_agent is not None and m_msp is not None and m_msf is not None:
                         o_msp, o_msf = self._opp_model_ms(mid_encs[1::2])
                         if o_msp is not None and o_msf is not None:
@@ -3043,14 +3245,30 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
 
                 # Leaf evaluation: ONE batched forward pass across all non-terminal leaves
                 for idx, r_cpp in enumerate(rolls_cpp):
+                    p_pair = r_cpp.read_planets_light() if pol_diff_feat else None
                     l_enc, l_h, l_done = extract_galcon_features_from_cpp(
-                        r_cpp, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon, need_heuristic=True
+                        r_cpp,
+                        player,
+                        feature_version=self.feature_version,
+                        timeline_horizon=self.timeline_horizon,
+                        need_heuristic=True,
+                        planets_pair=p_pair,
                     )
                     h_vals.append(l_h)
                     done_flags.append(l_done)
                     if not l_done and l_enc is not None:
                         leaf_pos.append(idx)
                         leaf_encs.append(l_enc)
+                        if pol_diff_feat and pol_ag is not None:
+                            pl_enc, _, _ = extract_galcon_features_from_cpp(
+                                r_cpp,
+                                player,
+                                feature_version=pol_ag.feature_version,
+                                timeline_horizon=pol_ag.timeline_horizon,
+                                planets_pair=p_pair,
+                            )
+                            assert pl_enc is not None
+                            pol_leaf_encs.append(pl_enc)
             else:
                 # Ply 1: step each candidate to ply_steps[0]
                 for idx, plan in enumerate(candidates):
@@ -3075,12 +3293,29 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                     if not live_indices:
                         break
                     mid_encs = []
+                    use_spec_mid = bool(pol_ag is not None and pol_ag.has_trained_multi_send and self.policy_mode == "replace")
+                    spec_mid_encs = []
                     for i in live_indices:
-                        mid_encs.append(extract_galcon_features(rolls[i], player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon))
+                        p_enc_i = extract_galcon_features(rolls[i], player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon)
+                        mid_encs.append(p_enc_i)
                         mid_encs.append(extract_galcon_features(rolls[i], opp, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon))
+                        if use_spec_mid and pol_ag is not None:
+                            if pol_ag.feature_version == self.feature_version and pol_ag.timeline_horizon == self.timeline_horizon:
+                                spec_mid_encs.append(p_enc_i)
+                            else:
+                                spec_mid_encs.append(
+                                    extract_galcon_features(rolls[i], player, feature_version=pol_ag.feature_version, timeline_horizon=pol_ag.timeline_horizon)
+                                )
                     m_probs, m_fracs, _, m_msp, m_msf = self._batch_forward_policy_and_val(
                         mid_encs, need_value=False, ms_only=using_ms
                     )
+                    if use_spec_mid and pol_ag is not None and m_msp is not None and m_msf is not None:
+                        sp_m, sf_m = self._policy_model_ms(pol_ag, spec_mid_encs)
+                        if sp_m is not None and sf_m is not None:
+                            m_msp = np.array(m_msp, copy=True)
+                            m_msf = np.array(m_msf, copy=True)
+                            m_msp[0::2] = sp_m
+                            m_msf[0::2] = sf_m
                     if self._opp_agent is not None and m_msp is not None and m_msf is not None:
                         o_msp, o_msf = self._opp_model_ms(mid_encs[1::2])
                         if o_msp is not None and o_msf is not None:
@@ -3123,8 +3358,14 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                     if not roll.done:
                         leaf_pos.append(idx)
                         leaf_encs.append(extract_galcon_features(roll, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon))
+                        if pol_diff_feat and pol_ag is not None:
+                            pol_leaf_encs.append(
+                                extract_galcon_features(
+                                    roll, player, feature_version=pol_ag.feature_version, timeline_horizon=pol_ag.timeline_horizon
+                                )
+                            )
 
-            nn_vals = self._batch_evaluate_leaves(leaf_encs)
+            nn_vals = self._eval_leaves_blended(leaf_encs, pol_ag, pol_leaf_encs if pol_diff_feat else None)
             nn_map = {pos: float(nn_vals[i]) for i, pos in enumerate(leaf_pos)}
 
             scores: List[float] = []
@@ -3146,6 +3387,7 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                 adv_h: List[float] = []
                 adv_done: List[bool] = []
                 adv_encs: List[EncodedGalconState] = []
+                adv_pol_encs: List[EncodedGalconState] = []
                 adv_pos: List[int] = []
                 adv_horizon = max(4, ply_steps[0])
                 if use_fast_cpp and root_cpp is not None:
@@ -3157,14 +3399,30 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                         work_cpp.step({player: eval_cands[cand_i], opp: opp_adv_orders})
                         if rem_adv > 0:
                             work_cpp.step_n_ticks(rem_adv)
+                        p_pair = work_cpp.read_planets_light() if pol_diff_feat else None
                         a_enc, a_h, a_done = extract_galcon_features_from_cpp(
-                            work_cpp, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon, need_heuristic=True
+                            work_cpp,
+                            player,
+                            feature_version=self.feature_version,
+                            timeline_horizon=self.timeline_horizon,
+                            need_heuristic=True,
+                            planets_pair=p_pair,
                         )
                         adv_h.append(a_h)
                         adv_done.append(a_done)
                         if not a_done and a_enc is not None:
                             adv_pos.append(loc_i)
                             adv_encs.append(a_enc)
+                            if pol_diff_feat and pol_ag is not None:
+                                ap_enc, _, _ = extract_galcon_features_from_cpp(
+                                    work_cpp,
+                                    player,
+                                    feature_version=pol_ag.feature_version,
+                                    timeline_horizon=pol_ag.timeline_horizon,
+                                    planets_pair=p_pair,
+                                )
+                                assert ap_enc is not None
+                                adv_pol_encs.append(ap_enc)
                 else:
                     for loc_i, cand_i in enumerate(top_k):
                         r_adv = sim.clone()
@@ -3178,7 +3436,13 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                         if not r_adv.done:
                             adv_pos.append(loc_i)
                             adv_encs.append(extract_galcon_features(r_adv, player, feature_version=self.feature_version, timeline_horizon=self.timeline_horizon))
-                adv_nn = self._batch_evaluate_leaves(adv_encs)
+                            if pol_diff_feat and pol_ag is not None:
+                                adv_pol_encs.append(
+                                    extract_galcon_features(
+                                        r_adv, player, feature_version=pol_ag.feature_version, timeline_horizon=pol_ag.timeline_horizon
+                                    )
+                                )
+                adv_nn = self._eval_leaves_blended(adv_encs, pol_ag, adv_pol_encs if pol_diff_feat else None)
                 adv_nn_map = {pos: float(adv_nn[idx_l]) for idx_l, pos in enumerate(adv_pos)}
                 for loc_i, cand_i in enumerate(top_k):
                     s_adv = (
@@ -3213,11 +3477,11 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
                     if use_fast_cpp and root_cpp is not None and work_cpp is None:
                         work_cpp = rolls_cpp.pop() if rolls_cpp else root_cpp.clone()
                     def_sc, work_cpp = self._eval_opening_guard_against_opp(
-                        sim, root_cpp, work_cpp, use_fast_cpp, player, opp, eval_cands, opp_def_orders, def_horizon
+                        sim, root_cpp, work_cpp, use_fast_cpp, player, opp, eval_cands, opp_def_orders, def_horizon, pol_ag=pol_ag
                     )
                     if opp_def_orders and time.perf_counter() < deadline - 0.015:
                         hold_sc, work_cpp = self._eval_opening_guard_against_opp(
-                            sim, root_cpp, work_cpp, use_fast_cpp, player, opp, eval_cands, [], def_horizon
+                            sim, root_cpp, work_cpp, use_fast_cpp, player, opp, eval_cands, [], def_horizon, pol_ag=pol_ag
                         )
                         def_sc = [min(a, b) for a, b in zip(def_sc, hold_sc)]
                     for cand_i in range(len(eval_cands)):
@@ -3227,7 +3491,8 @@ class GalconSearchTransformerAgent(GalconTransformerAgent):
             best_idx = 0
             best_score = -1e9
             for i in range(len(eval_cands)):
-                eff_sc = scores[i] + (self.prior_bonus if i == 0 else 0.0)
+                bonus = self.prior_bonus if i == 0 else (self.policy_prior_bonus if (i == spec_base_idx and self.policy_prior_bonus >= 0.0) else 0.0)
+                eff_sc = scores[i] + bonus
                 if eff_sc > best_score:
                     best_score = eff_sc
                     best_idx = i

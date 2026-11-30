@@ -4380,3 +4380,112 @@ def test_wave30_v4_edge_parity_ms_coord_and_self_distill(tmp_path):
     assert float(ck_ppo["ms_coord_out.weight"].abs().max()) > 0.0
     assert float(ck_ppo["ms_raw_edge_proj.weight"][:, 12:16].abs().max()) > 0.0
 
+
+def test_wave31_decoupled_specialist_search_and_gate_dedup(tmp_path):
+    """Verify Wave 31 decoupled cross-version specialist search, value blending, tier routing, and gate dedup."""
+    import json
+    import torch
+    from galcon.gate import run_gate
+    from galcon.gbots_client import _build_bot
+    from galcon.gen5_model import upgrade_gen5_to_v4
+    from galcon.sim import GalconSim
+    from galcon.transformer_bot import (
+        GalconSearchTransformerAgent,
+        build_galcon_gen5_transformer,
+    )
+
+    torch.manual_seed(3101)
+    m_v2 = build_galcon_gen5_transformer(
+        d_model=32, n_heads=4, n_layers=1, dim_ff=64, edge_hidden=8, num_val_queries=2, dropout=0.0
+    ).eval()
+    v2_p = tmp_path / "base_v2.pt"
+    v4_p = tmp_path / "spec_v4.pt"
+    torch.save(
+        {
+            "model_config": m_v2.config,
+            "model_state_dict": m_v2.state_dict(),
+            "has_trained_redir": True,
+            "has_trained_multi_send": True,
+            "use_canonical_d4": True,
+        },
+        v2_p,
+    )
+    upgrade_gen5_to_v4(str(v2_p), str(v4_p), enable_ms_coord=True)
+
+    sim_c6 = GalconSim.create(seed=3101, num_planets=6, width=400.0, height=240.0, symmetric=True)
+    sim_s18 = GalconSim.create(seed=3102, num_planets=18, width=400.0, height=240.0, symmetric=True)
+
+    # 1. Compact-only decoupled routing activates on <=10pl and stays bit-identical to plain base on 18pl
+    base_ag = GalconSearchTransformerAgent(v2_p, use_d4_canonical=True, use_d4_tta=False, num_threads=1)
+    routed_ag = GalconSearchTransformerAgent(
+        v2_p,
+        use_d4_canonical=True,
+        use_d4_tta=False,
+        policy_compact_checkpoint_path=v4_p,
+        policy_mode="replace",
+        num_threads=1,
+    )
+    assert routed_ag._active_policy_agent(6) is routed_ag._policy_compact_agent
+    assert routed_ag._active_policy_agent(18) is None
+    assert routed_ag._active_policy_agent(24) is None
+
+    p_base, _, sc_base, v_base = base_ag.act_with_search_info(sim_s18, 1)
+    p_rout, _, sc_rout, v_rout = routed_ag.act_with_search_info(sim_s18, 1)
+    assert [repr(o) for o in p_base] == [repr(o) for o in p_rout]
+    assert np.allclose(sc_base, sc_rout, atol=1e-6) and np.isclose(v_base, v_rout, atol=1e-6)
+
+    # 2. All cross-version policy modes + value blending run cleanly in both C++ and Python rollout paths
+    for use_cpp in (True, False):
+        for mode, vb in (
+            ("none", 0.0),
+            ("none", 0.5),
+            ("inject1", 0.0),
+            ("inject2", 0.0),
+            ("blend", 0.5),
+            ("replace", 0.0),
+            ("replace", 1.0),
+        ):
+            ag = GalconSearchTransformerAgent(
+                v2_p,
+                use_d4_canonical=True,
+                use_d4_tta=False,
+                policy_checkpoint_path=v4_p,
+                policy_mode=mode,
+                policy_blend_alpha=0.5,
+                policy_value_blend=vb,
+                use_cpp_search=use_cpp,
+                num_threads=1,
+            )
+            plan, cands, scores, best_sc = ag.act_with_search_info(sim_c6, 1)
+            assert len(cands) >= 1 and len(scores) == len(cands)
+            assert np.isfinite(best_sc)
+            assert all(np.isfinite(s) for s in scores)
+            assert isinstance(plan, list)
+
+    # 3. Default gbots_client --bot search wires Compact <=10pl w29_pure_c6 policy replace when checkpoints exist
+    if Path("checkpoints/galcon_gen5_w24.pt").is_file() and Path("checkpoints/galcon_gen5_w29_pure_c6.pt").is_file():
+        act_fn = _build_bot("search", None)
+        ag_def = getattr(act_fn, "__self__", None)
+        assert isinstance(ag_def, GalconSearchTransformerAgent)
+        assert ag_def.policy_mode == "replace"
+        assert ag_def._active_policy_agent(6) is ag_def._policy_compact_agent
+        assert ag_def._active_policy_agent(18) is None
+        assert ag_def._active_policy_agent(24) is None
+
+    # 4. galcon.gate deduplicates tasks cleanly when baseline == candidate
+    cache_p = tmp_path / "gate_dedup.json"
+    st = run_gate(
+        arena="compact6",
+        baseline="heuristic:classic",
+        candidate="heuristic:classic",
+        panel=["heuristic:random"],
+        seeds=1,
+        seed_base=99000,
+        workers=1,
+        cache_path=cache_p,
+    )
+    assert st["ALL"]["n"] == 2
+    assert st["ALL"]["delta"] == 0.0 and st["ALL"]["disagree"] == 0.0
+    assert len(json.loads(cache_p.read_text())) == 2
+
+

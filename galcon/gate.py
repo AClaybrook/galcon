@@ -98,7 +98,13 @@ def run_gate(
 ) -> Dict[str, Dict[str, float]]:
     cache: Dict[str, str] = json.loads(cache_path.read_text()) if cache_path.is_file() else {}
     tasks = build_tasks([baseline, candidate], panel, arena, seeds, seed_base)
-    todo = [t for t in tasks if game_key(t["spec_a"], t["spec_b"], arena, t["map_seed"], t["seat_a"]) not in cache]
+    seen_k = set()
+    todo = []
+    for t in tasks:
+        gk = game_key(t["spec_a"], t["spec_b"], arena, t["map_seed"], t["seat_a"])
+        if gk not in cache and gk not in seen_k:
+            seen_k.add(gk)
+            todo.append(t)
     todo.sort(key=lambda t: ("search:" not in t["spec_b"]))  # slow Search-vs-Search games first
     print(f"[gate {arena}] {len(tasks)} games, {len(tasks) - len(todo)} cached, playing {len(todo)}", flush=True)
     t0 = time.time()
@@ -107,7 +113,7 @@ def run_gate(
         with ProcessPoolExecutor(max_workers=max(1, workers), mp_context=mp.get_context("spawn")) as ex:
             for i, (key, res) in enumerate(ex.map(_play, todo, chunksize=1), 1):
                 cache[key] = res
-                if i % 20 == 0 or i == len(todo):
+                if i % 10 == 0 or i == len(todo):
                     tmp = cache_path.with_suffix(".tmp")
                     tmp.write_text(json.dumps(cache))
                     tmp.replace(cache_path)

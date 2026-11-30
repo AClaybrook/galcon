@@ -1,6 +1,39 @@
-# Galcon AI Wave 30 — `v4` Full-Horizon Edge Accounting + Cross-Edge Coordination (`ms_coord`) & Standard 18pl High-Batch Pure Specialist (`+40.3 ± 29.6 Elo`, 5/5 Sweep on 480 Paired Games!)
+# Galcon AI Wave 31 — 3-Tier Pure BT Ladder (`w30_pure` = `1843.3` Elo, `#1` Pure!), Decoupled Specialist-Powered Search (`w31_search` = `#1` Compact 6pl `1990.2` Elo, `+44.2 ± 38.5 Elo` 480g!), & Cross-Map Plateau Study
 
 A competitive, self-contained Galcon AI stack featuring our **Gen 5 Edge-Gated Residual-Edge WDL Transformer** ([`galcon/gen5_model.py`](gen5_model.py), `2.93M` params + fused TorchScript [`FastGen5Infer`](gen5_model.py)), **`esparano`'s real Galcon 2 C++ multi-ship physics simulator** ([`galcon/sim_core.cpp`](sim_core.cpp)), Phil Hassey's official **`gbots`** protocol, and zero-copy head-to-head benchmarking against Evan Sparano's (`esparano/GalconModVault`) unmodified Lua tournament bots (`Sparky v1.6`, `Waffle3z-GA / bots_waffle3z_optimized`, & `EsparanBot v0.2`) via [`galcon/lua_bridge.py`](lua_bridge.py).
+
+## Wave 31 — Official 3-Size BT Ladder Benchmark of `w30_pure`, Decoupled Specialist-Powered Search (`w31_search`), & Full 3-Arena Search Ablation Study
+- **Official 3,976-Game Cross-Map Bradley-Terry Benchmark of Our 3-Tier Zero-Search Pure Stack (`w30_pure`, `#1` Pure Overall!):**
+  - Routed `w30_pure` (`<=10pl` `galcon_gen5_w29_pure_c6.pt`, `11–21pl` `galcon_gen5_w30_pure.pt`, `>=22pl` `galcon_gen5_w28_pure_lg.pt`, `5.5–9.2 ms/tick`, **ZERO search**) climbed to **`1843.3 ± 45.2` Overall Cross-Map BT Elo (`#6` out of 21 3-arena bots — virtually tied with `#5 w18_search` `1843.8` at `~5×` lower latency!)**:
+    - **`+31.2 Elo`** over `w24_pure` (`1812.1`), **`+48.8 Elo`** over `w21_pure` (`1794.5`), **`+83.6 Elo`** over `bot:sparky` (`1759.7`), and **`+147.2 Elo`** over `bot:waffle` (`1696.1`)!
+    - **Compact 6pl (`5.51 ms/tick`, 144g):** **`1967.3 ± 73.9`** (`#3` overall out of 22, **`+142.8 Elo`** over `w24_pure` `1824.5`, beating `w22_search` `9–4–3`, `w20_search` `10–1–5`, and `w18_search` `9–0–7`, only `5.9 Elo` behind `w25_search` `1973.2`!).
+    - **Standard 18pl (`8.63 ms/tick`, 128g):** **`1901.5 ± 75.9`** (`#5` overall — first zero-search Pure over `1900` on Standard 18pl!, **`+29.1 Elo`** over `w24_pure` `1872.4`, crushing `w18_search` `13–0–3` and tying `w19_search` `7–2–7`).
+    - **Large 24pl (`9.24 ms/tick`, 84g):** `1661.0 ± 84.4` (tied `w24_pure` `5–2–5`, `bot:waffle` `6–0–6`, `w21_pure` `6–0–6`, beat `w20_pure` `8–0–4`, trailed `w18_pure` `4–0–8` / `w22_search` `2–0–10`).
+- **Decoupled Cross-Version Specialist-Powered Search Plumbing ([`galcon/transformer_bot.py`](transformer_bot.py), [`galcon/gate.py`](gate.py), [`galcon/gbots_client.py`](gbots_client.py)):**
+  - Extended [`GalconSearchTransformerAgent`](transformer_bot.py) with `policy_checkpoint_path`, independent per-tier `policy_compact_checkpoint_path` / `policy_large_checkpoint_path`, `policy_mode` (`none` / `inject1` / `inject2` / `blend` / `replace`), `policy_blend_alpha`, `policy_prior_bonus`, and cross-feature-version leaf value ensembling `policy_value_blend` — seamlessly pairing `v2` WDL value evaluators with `v3` or `v4 + ms_coord` specialist policies (and skipping redundant player forwards in `replace` reactive mid-plies for `~1.5×` speedup).
+  - Deduplicated tasks by `game_key` and tightened atomic cache flushes to every 10 games in [`galcon/gate.py`](gate.py).
+- **PROMOTED! Compact 6pl Specialist-Powered Search (`w31_search`, default `--bot search` in [`galcon/gbots_client.py`](gbots_client.py)):**
+  - Pairs `checkpoints/galcon_gen5_w24.pt`'s calibrated 66k-state WDL value evaluator with `checkpoints/galcon_gen5_w29_pure_c6.pt`'s `+143 Elo` Compact policy (`policy_compact_checkpoint_path=...&policy_mode=replace`) on `<=10pl` maps while remaining **100% bit-identical to `w24.pt` (zero overhead)** on Standard `11–21pl` and Large `>=22pl` maps.
+  - **480-Game Paired Compact 6pl Gate (`galcon.gate --arena compact6 --seeds 48`, 96g/opp vs `w25_search`):** **Statistically significant `+4.9 ± 4.3 pts (+44.2 ± 38.5 Elo)` (`76.5%` vs `71.6%`)** — `Sparky 85.4% (-0.5)`, `Waffle 79.2% (+4.2)`, `EsparanBot 83.3% (+4.2)`, `w29_pure_c6 54.7% (+1.6)`, `w24_pure 79.7% (+15.1 ± 10.8)`.
+  - **Official 22-Bot Compact 6pl BT Ladder (`docs/galcon_ladder_compact6.json`):** Took **`#1` overall at `1990.2 ± 74.9` BT Elo (`128g`, `17.96 ms/tick`)** — beating `w25_search` `5–9–2`, `w22_search` `11–0–5`, `w20_search` `6–7–3`, `w18_search` `13–0–3`, and `w14_search` `14–0–2`!
+- **Complete 3-Arena Paired Search Ablations & Honest CPU Plateau Assessment (all vs `w25_search` = `search:galcon_gen5_w24.pt`):**
+
+| Arena | Candidate | Paired Games | Cand | Base (`w24.pt`) | Delta (95% CI) | Elo Delta | Speed | Decision |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **Compact 6pl** | **`w24.pt` value + `w29_pure_c6` policy (`replace`)** | **480** | **76.5%** | 71.6% | **`+4.9 ± 4.3 pts`** | **`+44.2 ± 38.5`** | 1.4× | **PROMOTED (`<=10pl`)** |
+| Compact 6pl | Direct `search:w29_pure_c6.pt` (`v3` value + policy) | 480 | 74.9% | 71.6% | `+3.3 ± 4.5 pts` | `+29.5 ± 40.2` | 1.0× | Strong vs neural (`+16.7` `w24_pure`), trails Lua (`-5.7` Sparky) |
+| Compact 6pl | `w24.pt` + `w29_pure_c6` (`replace`, `val_blend=0.5`) | 240 | 76.7% | 74.2% | `+2.5 ± 5.7 pts` | `+23.4 ± 53.9` | 1.5× | Averages down both unblended endpoints (`78.8%` on same 240g) |
+| Compact 6pl | `w24.pt` + `w29_pure_c6` (`inject` / `blend`) | 120 | 77.5% / 74.2% | 75.4% | `+2.1` / `-1.2 pts` | `+20.1` / `-12.3` | 1.4× | Superseded by `replace` |
+| Standard 18pl | `w30_pure` + `w24.pt` (`blend` + `val_blend=0.5`) | 96 | 65.6% | 62.5% | `+3.1 ± 12.1 pts` | `+23.6 ± 91.5` | 1.8× | Crushes Sparky (`+10.4`) & Waffle (`+14.6`), trails Esparan (`-8.3`); inside CI |
+| Standard 18pl | Direct `search:w30_pure.pt` (`v4 + ms_coord`) | 96 | 65.1% | 62.5% | `+2.6 ± 10.6 pts` | `+19.6 ± 79.7` | 1.0× | Leads 3/4 opps (`+6.2` Waffle, `+8.3` Esparan, `+6.2` `w30_pure`), `-10.4` Sparky; inside CI |
+| Standard 18pl | `w24.pt` + `w30_pure` (`replace` / `inject` / `inject1`) | 64 | 61.7% / 64.8% / 65.6% | 66.4% | `-4.7` / `-1.6` / `-0.8 pts` | `-35` to `-6` | 1.4× | Value-policy shift hurts EsparanBot (`-18.8` to `-25.0 pts`) |
+| Large 24pl | `ens:w24.pt+w19.pt` | 48 | 64.6% | 62.5% | `+2.1 ± 14.9 pts` | `+15.6 ± 111.5` | 1.9× | Strong vs Lua bosses (`+13.9 pts`), drops vs `w28_pure_lg` (`-33.3`); inside CI |
+| Large 24pl | Direct `search:w19.pt` | 48 | 56.2% | 62.5% | `-6.2 ± 15.9 pts` | `-45.0 ± 114.6` | 1.0× | Edges Sparky/Esparan, drops Waffle & `w28_pure_lg` |
+| Large 24pl | Direct `search:w28_pure_lg.pt` / `w24+w28_lg (replace)` | 48 | 47.9% / 45.8% | 62.5% | `-14.6` / `-16.7 ± 15.8 pts` | `-102` / `-117` | 1.0×/1.4× | Confirms `w28_pure_lg` stays Pure-only; `w24.pt` stays Large Search default |
+
+- **Scientific Takeaway (Twin-Variance Verification & CPU Plateau):**
+  - **When Decoupled Search Pays Off:** Pairing `V(w24.pt)` with a specialist policy `π_spec` delivered a statistically significant `+44.2 Elo` Search gain ONLY on Compact 6pl where `π_spec` (`w29_pure_c6`) was `+143 Elo` stronger than `w24_pure`. On Standard 18pl (`+29 Elo` Pure gain) and Large 24pl (`-78 Elo` on the 21-bot ladder), decoupled value-policy distribution shift cancelled or reversed policy gains, while direct self-consistent `search:w30_pure.pt` (`+2.6 ± 10.6 pts`) and `ens:w24+w19` (`+2.1 ± 14.9 pts`) remained within noise of `w24.pt`.
+  - **Swiss Twin-Variance Cross-Check:** A test catch-up run of `w31_search` on Standard 18pl (where it is 100% bit-identical to `w25_search`) tied `w25_search` `7–2–7` head-to-head and beat Sparky `12–1–3` yet finished at `1915.1` vs `w25_search`'s `1978.6` (`-63.5 Elo` pure 128g Swiss variance, matching Wave 27's `-51 Elo` twin finding). Accordingly, `w31_search` is persisted only on `docs/galcon_ladder_compact6.json` (the arena where it actually differs), keeping Standard 18pl & Large 24pl ladders duplicate-free.
 
 ## Wave 30 — `feature_version=4` (`edge_dim=16`), Cross-Edge Coordination (`ms_coord`), Exact 1-Epoch High-Batch PPO & Standard 18pl Pure Champion (`+40.3 Elo`)
 - **Architecture & Training Pipeline Upgrades:**
@@ -172,111 +205,119 @@ A competitive, self-contained Galcon AI stack featuring our **Gen 5 Edge-Gated R
 - **Continued Frozen-Value-Head `1-Tick` C++ PPO ([`checkpoints/galcon_gen5_w19.pt`](../checkpoints/galcon_gen5_w19.pt)):**
   - Continued 7 gentle iterations (`lr=2.2e-5`, `--freeze-value-head --v-anchor-coef 0.50`, `42%` Sparky / `38%` Waffle3z) directly on top of our sharpest `vloss=0.370` C++ WDL value head + `3,495` 100% real C++ redirs, pushing `val_56g` to `67.9%` (`comp = 63.1%`, `87.5%` / `7–1` vs `Gen5_W18`) → **`67.46%` Elo-Weighted / `1851.3` True MLE Elo Search** (`71.2%` Waffle3z, `66.2%` Sparky, `50.0% / 50.0%` Large 24pl) & **`55.71%` / `1765.3 Elo` Pure**.
 
-## Unified Real-C++ Cross-Bot Bradley-Terry Elo Leaderboards (3,508 Games · 20 Bots · Overall + Per-Map-Size)
+## Unified Real-C++ Cross-Bot Bradley-Terry Elo Leaderboards (3,976 Games · 21/22 Bots · Overall + Per-Map-Size)
 
-To put **all** model generations (`Gen 3` → `Wave 25`, Pure & Search), built-in heuristics (`Random`, `Classic`, `Macro`, `Rusher`, `Tactical`), unmodified Lua tournament bosses (`Sparky v1.6`, `Waffle3z-GA`, `EsparanBot v0.2`), and future external bots (`esparano/LightZero` checkpoints via `py:mod:factory`) on **one shared leaderboard system**, [`galcon/elo_rating.py`](elo_rating.py) + [`galcon/tournament.py`](tournament.py) use **Evan Sparano's exact Bradley-Terry MLE solver** (`esparano/LightZero` `lzero/worker/elo_rating.py` — vectorized damped Newton-Raphson, played-edge prior `prior_draws=0.1`, `l2_reg=1e-4`, and analytical Laplace `±Std`) on **Evan's real Galcon 2 C++ simulator** ([`galcon/sim_core.cpp`](sim_core.cpp)).
+To put **all** model generations (`Gen 3` → `Wave 31`, Pure & Search), built-in heuristics (`Random`, `Classic`, `Macro`, `Rusher`, `Tactical`), unmodified Lua tournament bosses (`Sparky v1.6`, `Waffle3z-GA`, `EsparanBot v0.2`), and future external bots (`esparano/LightZero` checkpoints via `py:mod:factory`) on **one shared leaderboard system**, [`galcon/elo_rating.py`](elo_rating.py) + [`galcon/tournament.py`](tournament.py) use **Evan Sparano's exact Bradley-Terry MLE solver** (`esparano/LightZero` `lzero/worker/elo_rating.py` — vectorized damped Newton-Raphson, played-edge prior `prior_draws=0.1`, `l2_reg=1e-4`, and analytical Laplace `±Std`) on **Evan's real Galcon 2 C++ simulator** ([`galcon/sim_core.cpp`](sim_core.cpp)).
 
 Each map size has its own dedicated JSON ladder (`Compact 6pl`, `Standard 18pl`, `Large 24pl`), aggregated equal-weight into an **Overall Cross-Map Leaderboard**:
 
-### Overall Cross-Map Leaderboard (`Compact 6pl` + `Standard 18pl` + `Large 24pl` · 3,508 Total Games)
+### Overall Cross-Map Leaderboard (`Compact 6pl` + `Standard 18pl` + `Large 24pl` · 3,976 Total Games)
 
 | Rank | Bot | Overall Elo (`bot:classic=1200`) | ±Std | Compact 6pl | Standard 18pl | Large 24pl | Overall vs `bot:random` (0) | Sizes | Total Games | Score% |
 |---:|---|---:|---:|---:|---:|---:|---:|:---:|---:|---:|
-| 1 | `w25_search` | **1915.5** | ±45.3 | `1982.2` | `1969.6` | `1794.5` | `1324.1` | 3/3 | 352 | 60.7% |
-| 2 | `w19_search` | **1899.9** | ±44.7 | `1899.8` | `1922.4` | `1877.6` | `1308.6` | 3/3 | 412 | 60.8% |
-| 3 | `w20_search` | **1888.6** | ±44.6 | `1931.2` | `1936.2` | `1798.3` | `1297.2` | 3/3 | 400 | 61.1% |
-| 4 | `w22_search` | **1887.1** | ±45.0 | `1979.0` | `1921.8` | `1760.5` | `1295.7` | 3/3 | 384 | 60.3% |
-| 5 | `w18_search` | **1855.1** | ±44.3 | `1921.7` | `1860.1` | `1783.4` | `1263.7` | 3/3 | 412 | 55.0% |
-| 6 | `w24_pure` | **1814.6** | ±45.0 | `1824.8` | `1866.1` | `1752.9` | `1223.2` | 3/3 | 340 | 49.6% |
-| 7 | `w14_search` | **1791.4** | ±44.1 | `1741.7` | `1839.8` | `1792.7` | `1200.0` | 3/3 | 400 | 45.1% |
-| 8 | `w21_pure` | **1787.7** | ±44.4 | `1920.6` | `1817.5` | `1625.0` | `1196.3` | 3/3 | 388 | 52.2% |
-| 9 | `w20_pure` | **1776.4** | ±43.9 | `1870.4` | `1811.6` | `1647.4` | `1185.1` | 3/3 | 396 | 47.9% |
-| 10 | `bot:sparky` | **1759.2** | ±42.6 | `1679.0` | `1776.9` | `1821.6` | `1167.8` | 3/3 | 416 | 51.2% |
-| 11 | `w18_pure` | **1720.3** | ±43.3 | `1731.1` | `1763.6` | `1666.2` | `1128.9` | 3/3 | 384 | 42.7% |
-| 12 | `bot:waffle` | **1697.3** | ±41.4 | `1637.4` | `1771.5` | `1683.0` | `1105.9` | 3/3 | 368 | 54.6% |
-| 13 | `gen3_pure` | **1514.1** | ±36.3 | `1446.5` | `1540.7` | `1555.0` | `922.7` | 3/3 | 340 | 56.5% |
-| 14 | `gen4_pure` | **1492.9** | ±36.7 | `1426.1` | `1531.4` | `1521.1` | `901.6` | 3/3 | 340 | 48.1% |
-| 15 | `bot:esparan` | **1396.4** | ±33.9 | `1189.7` | `1446.2` | `1553.5` | `805.1` | 3/3 | 324 | 57.4% |
-| 16 | `bot:classic` | **1200.0** | ±0.0 | `1200.0` | `1200.0` | `1200.0` | `608.7` | 3/3 | 328 | 38.0% |
-| 17 | `bot:macro` | **1192.8** | ±34.2 | `1008.0` | `1211.1` | `1359.2` | `601.5` | 3/3 | 260 | 46.9% |
-| 18 | `bot:rusher` | **1181.4** | ±33.3 | `1104.7` | `1147.0` | `1292.5` | `590.1` | 3/3 | 292 | 37.0% |
-| 19 | `bot:tactical` | **1168.2** | ±32.9 | `1036.9` | `1203.6` | `1264.2` | `576.9` | 3/3 | 308 | 39.4% |
-| 20 | `bot:random` | **590.0** | ±84.9 | `583.4` | `552.9` | `633.7` | `0.0` | 3/3 | 172 | 2.9% |
+| 1 | `w25_search` | **1915.8** | ±44.9 | `1973.2` | `1984.4` | `1789.7` | `1324.2` | 3/3 | 400 | 60.1% |
+| 2 | `w19_search` | **1899.5** | ±44.2 | `1912.3` | `1921.5` | `1864.7` | `1308.0` | 3/3 | 472 | 60.0% |
+| 3 | `w20_search` | **1885.0** | ±44.4 | `1921.1` | `1938.1` | `1795.7` | `1293.4` | 3/3 | 432 | 59.4% |
+| 4 | `w22_search` | **1882.8** | ±44.6 | `1952.4` | `1925.2` | `1770.7` | `1291.2` | 3/3 | 428 | 58.8% |
+| 5 | `w18_search` | **1843.8** | ±44.0 | `1905.6` | `1845.8` | `1780.1` | `1252.3` | 3/3 | 460 | 52.1% |
+| 6 | `w30_pure` | **1843.3** | ±45.2 | `1967.3` | `1901.5` | `1661.0` | `1251.7` | 3/3 | 356 | 53.5% |
+| 7 | `w24_pure` | **1812.1** | ±44.6 | `1824.5` | `1872.4` | `1739.3` | `1220.5` | 3/3 | 368 | 49.6% |
+| 8 | `w21_pure` | **1794.5** | ±43.9 | `1929.3` | `1822.9` | `1631.3` | `1202.9` | 3/3 | 448 | 51.8% |
+| 9 | `w14_search` | **1791.9** | ±44.0 | `1735.4` | `1849.9` | `1790.3` | `1200.3` | 3/3 | 432 | 44.2% |
+| 10 | `w20_pure` | **1768.7** | ±43.5 | `1870.4` | `1802.0` | `1633.6` | `1177.1` | 3/3 | 440 | 46.4% |
+| 11 | `bot:sparky` | **1759.7** | ±42.5 | `1678.0` | `1781.5` | `1819.6` | `1168.2` | 3/3 | 432 | 50.7% |
+| 12 | `w18_pure` | **1729.5** | ±43.0 | `1747.3` | `1763.3` | `1678.0` | `1138.0` | 3/3 | 412 | 43.4% |
+| 13 | `bot:waffle` | **1696.1** | ±41.2 | `1637.0` | `1772.4` | `1679.0` | `1104.6` | 3/3 | 380 | 54.5% |
+| 14 | `gen3_pure` | **1513.0** | ±36.2 | `1446.9` | `1539.8` | `1552.4` | `921.6` | 3/3 | 340 | 56.5% |
+| 15 | `gen4_pure` | **1493.3** | ±36.7 | `1426.1` | `1531.9` | `1521.8` | `901.8` | 3/3 | 340 | 48.1% |
+| 16 | `bot:esparan` | **1396.7** | ±33.9 | `1189.7` | `1446.0` | `1554.3` | `805.2` | 3/3 | 324 | 57.4% |
+| 17 | `bot:classic` | **1200.0** | ±0.0 | `1200.0` | `1200.0` | `1200.0` | `608.5` | 3/3 | 328 | 38.0% |
+| 18 | `bot:macro` | **1193.1** | ±34.2 | `1008.0` | `1211.1` | `1360.2` | `601.7` | 3/3 | 260 | 46.9% |
+| 19 | `bot:rusher` | **1181.1** | ±33.3 | `1104.7` | `1146.9` | `1291.8` | `589.7` | 3/3 | 292 | 37.0% |
+| 20 | `bot:tactical` | **1168.1** | ±32.9 | `1037.0` | `1203.4` | `1263.9` | `576.7` | 3/3 | 308 | 39.4% |
+| 21 | `bot:random` | **590.0** | ±84.9 | `583.4` | `552.8` | `633.9` | `0.0` | 3/3 | 172 | 2.9% |
+| 22 | `w31_search` | **1990.2** | ±74.9 | `1990.2` | — | — | `1405.9` | 1/3 | 128 | 60.5% |
 
-### Compact 6pl (200×200 · Evan LightZero Geometry · 82 Pairs / 1,312 Games · [`galcon_ladder_compact6.json`](../docs/galcon_ladder_compact6.json))
+> **Note on `w31_search`:** `w31_search` differs from `w25_search` strictly on Compact `<=10pl` (`1990.2` BT Elo, `#1` of 22; `+44.2 ± 38.5` Elo over 480 paired games) and runs bit-identical `w24.pt` on Standard 18pl (`1984.4`) & Large 24pl (`1789.7`), giving an effective 3-size mean of **`1921.4` BT Elo** without introducing duplicate twins on the Standard/Large ladders.
 
-| Rank | Bot | Elo (`bot:classic=1200`) | ±Std | vs `bot:random` (0) | Games | W-D-L | Score% | Mean ms |
-|---:|---|---:|---:|---:|---:|:---:|---:|---:|
-| 1 | `w25_search` | **1982.2** | ±74.1 | `1398.0` | 128 | 73-17-38 | 63.7% | `13.61 ms` |
-| 2 | `w22_search` | **1979.0** | ±74.0 | `1394.9` | 144 | 82-22-40 | 64.6% | `15.81 ms` |
-| 3 | `w20_search` | **1931.2** | ±73.0 | `1347.1` | 144 | 79-13-52 | 59.4% | `15.09 ms` |
-| 4 | `w18_search` | **1921.7** | ±72.9 | `1337.5` | 144 | 80-7-57 | 58.0% | `15.66 ms` |
-| 5 | `w21_pure` | **1920.6** | ±72.0 | `1336.4` | 160 | 79-30-51 | 58.8% | `6.95 ms` |
-| 6 | `w19_search` | **1899.8** | ±72.4 | `1315.6` | 160 | 81-20-59 | 56.9% | `16.16 ms` |
-| 7 | `w20_pure` | **1870.4** | ±72.3 | `1286.2` | 160 | 77-15-68 | 52.8% | `6.75 ms` |
-| 8 | `w24_pure` | **1824.8** | ±73.1 | `1240.6` | 128 | 54-11-63 | 46.5% | `5.03 ms` |
-| 9 | `w14_search` | **1741.7** | ±71.9 | `1157.6` | 144 | 48-4-92 | 34.7% | `10.50 ms` |
-| 10 | `w18_pure` | **1731.1** | ±72.7 | `1146.9` | 144 | 46-2-96 | 32.6% | `5.72 ms` |
-| 11 | `bot:sparky` | **1679.0** | ±63.4 | `1094.9` | 160 | 82-6-72 | 53.1% | `0.37 ms` |
-| 12 | `bot:waffle` | **1637.4** | ±61.9 | `1053.3` | 128 | 81-8-39 | 66.4% | `0.41 ms` |
-| 13 | `gen3_pure` | **1446.5** | ±54.4 | `862.4` | 128 | 69-5-54 | 55.9% | `4.13 ms` |
-| 14 | `gen4_pure` | **1426.1** | ±53.7 | `842.1` | 128 | 68-2-58 | 53.9% | `3.87 ms` |
-| 15 | `bot:classic` | **1200.0** | ±0.0 | `615.9` | 128 | 50-1-77 | 39.5% | `0.01 ms` |
-| 16 | `bot:esparan` | **1189.7** | ±48.9 | `605.6` | 128 | 48-2-78 | 38.3% | `0.55 ms` |
-| 17 | `bot:rusher` | **1104.7** | ±50.6 | `520.7` | 112 | 50-2-60 | 45.5% | `0.23 ms` |
-| 18 | `bot:tactical` | **1036.9** | ±51.8 | `452.9` | 128 | 41-3-84 | 33.2% | `0.49 ms` |
-| 19 | `bot:macro` | **1008.0** | ±56.1 | `424.0` | 80 | 36-0-44 | 45.0% | `0.30 ms` |
-| 20 | `bot:random` | **583.4** | ±110.3 | `0.0` | 48 | 3-0-45 | 6.2% | `0.01 ms` |
-
-### Standard 18pl (400×240 Symmetric · Classic 1v1 · 81 Pairs / 1,296 Games · [`galcon_unified_ladder.json`](../docs/galcon_unified_ladder.json))
+### Compact 6pl (200×200 · Evan LightZero Geometry · 98 Pairs / 1,568 Games · [`galcon_ladder_compact6.json`](../docs/galcon_ladder_compact6.json))
 
 | Rank | Bot | Elo (`bot:classic=1200`) | ±Std | vs `bot:random` (0) | Games | W-D-L | Score% | Mean ms |
 |---:|---|---:|---:|---:|---:|:---:|---:|---:|
-| 1 | `w25_search` | **1969.6** | ±76.5 | `1414.9` | 128 | 74-16-38 | 64.1% | `43.04 ms` |
-| 2 | `w20_search` | **1936.2** | ±74.1 | `1381.5` | 160 | 93-16-51 | 63.1% | `45.96 ms` |
-| 3 | `w19_search` | **1922.4** | ±74.7 | `1367.7` | 144 | 80-11-53 | 59.4% | `46.10 ms` |
-| 4 | `w22_search` | **1921.8** | ±75.8 | `1367.1` | 144 | 80-17-47 | 61.5% | `44.53 ms` |
-| 5 | `w24_pure` | **1866.1** | ±75.2 | `1311.3` | 128 | 61-10-57 | 51.6% | `7.73 ms` |
-| 6 | `w18_search` | **1860.1** | ±73.7 | `1305.3` | 160 | 76-10-74 | 50.6% | `41.05 ms` |
-| 7 | `w14_search` | **1839.8** | ±73.7 | `1285.0` | 160 | 73-7-80 | 47.8% | `21.20 ms` |
-| 8 | `w21_pure` | **1817.5** | ±75.0 | `1262.7` | 144 | 60-17-67 | 47.6% | `9.76 ms` |
-| 9 | `w20_pure` | **1811.6** | ±73.7 | `1256.9` | 128 | 61-6-61 | 50.0% | `10.04 ms` |
-| 10 | `bot:sparky` | **1776.9** | ±72.5 | `1222.1` | 160 | 64-14-82 | 44.4% | `0.68 ms` |
-| 11 | `bot:waffle` | **1771.5** | ±71.4 | `1216.8` | 144 | 67-4-73 | 47.9% | `0.63 ms` |
-| 12 | `w18_pure` | **1763.6** | ±71.1 | `1208.9` | 144 | 69-2-73 | 48.6% | `8.66 ms` |
-| 13 | `gen3_pure` | **1540.7** | ±59.2 | `986.1` | 128 | 70-1-57 | 55.1% | `5.45 ms` |
-| 14 | `gen4_pure` | **1531.4** | ±60.5 | `976.7` | 128 | 56-1-71 | 44.1% | `5.25 ms` |
-| 15 | `bot:esparan` | **1446.2** | ±55.0 | `891.5` | 112 | 80-0-32 | 71.4% | `0.92 ms` |
-| 16 | `bot:macro` | **1211.1** | ±52.8 | `656.5` | 96 | 47-0-49 | 49.0% | `0.45 ms` |
-| 17 | `bot:tactical` | **1203.6** | ±52.9 | `648.9` | 96 | 46-0-50 | 47.9% | `0.82 ms` |
-| 18 | `bot:classic` | **1200.0** | ±0.0 | `645.3` | 128 | 48-0-80 | 37.5% | `0.01 ms` |
-| 19 | `bot:rusher` | **1147.0** | ±54.1 | `592.4` | 96 | 24-0-72 | 25.0% | `0.35 ms` |
-| 20 | `bot:random` | **552.9** | ±163.1 | `0.0` | 64 | 1-0-63 | 1.6% | `0.01 ms` |
+| 1 | `w31_search` | **1990.2** | ±74.9 | `1405.9` | 128 | 56-43-29 | 60.5% | `17.96 ms` |
+| 2 | `w25_search` | **1973.2** | ±72.7 | `1388.9` | 160 | 81-31-48 | 60.3% | `13.40 ms` |
+| 3 | `w30_pure` | **1967.3** | ±73.9 | `1383.0` | 144 | 62-42-40 | 57.6% | `5.51 ms` |
+| 4 | `w22_search` | **1952.4** | ±72.7 | `1368.1` | 176 | 90-26-60 | 58.5% | `15.02 ms` |
+| 5 | `w21_pure` | **1929.3** | ±71.3 | `1345.0` | 192 | 87-47-58 | 57.6% | `6.71 ms` |
+| 6 | `w20_search` | **1921.1** | ±72.0 | `1336.8` | 176 | 87-21-68 | 55.4% | `14.75 ms` |
+| 7 | `w19_search` | **1912.3** | ±71.7 | `1328.0` | 192 | 92-31-69 | 56.0% | `15.67 ms` |
+| 8 | `w18_search` | **1905.6** | ±71.9 | `1321.3` | 176 | 90-7-79 | 53.1% | `15.48 ms` |
+| 9 | `w20_pure` | **1870.4** | ±71.9 | `1286.1` | 176 | 80-22-74 | 51.7% | `6.66 ms` |
+| 10 | `w24_pure` | **1824.5** | ±73.1 | `1240.2` | 128 | 54-11-63 | 46.5% | `5.03 ms` |
+| 11 | `w18_pure` | **1747.3** | ±72.1 | `1163.0` | 160 | 52-4-104 | 33.8% | `5.66 ms` |
+| 12 | `w14_search` | **1735.4** | ±71.6 | `1151.1` | 160 | 50-4-106 | 32.5% | `10.49 ms` |
+| 13 | `bot:sparky` | **1678.0** | ±63.3 | `1093.8` | 160 | 82-6-72 | 53.1% | `0.37 ms` |
+| 14 | `bot:waffle` | **1637.0** | ±61.9 | `1052.8` | 128 | 81-8-39 | 66.4% | `0.41 ms` |
+| 15 | `gen3_pure` | **1446.9** | ±54.4 | `862.7` | 128 | 69-5-54 | 55.9% | `4.13 ms` |
+| 16 | `gen4_pure` | **1426.1** | ±53.7 | `841.8` | 128 | 68-2-58 | 53.9% | `3.87 ms` |
+| 17 | `bot:classic` | **1200.0** | ±0.0 | `615.8` | 128 | 50-1-77 | 39.5% | `0.01 ms` |
+| 18 | `bot:esparan` | **1189.7** | ±48.9 | `605.5` | 128 | 48-2-78 | 38.3% | `0.55 ms` |
+| 19 | `bot:rusher` | **1104.7** | ±50.6 | `520.6` | 112 | 50-2-60 | 45.5% | `0.23 ms` |
+| 20 | `bot:tactical` | **1037.0** | ±51.8 | `452.8` | 128 | 41-3-84 | 33.2% | `0.49 ms` |
+| 21 | `bot:macro` | **1008.0** | ±56.1 | `423.9` | 80 | 36-0-44 | 45.0% | `0.30 ms` |
+| 22 | `bot:random` | **583.4** | ±110.3 | `0.0` | 48 | 3-0-45 | 6.2% | `0.01 ms` |
 
-### Large 24pl (560×340 Asymmetric Macro · 75 Pairs / 900 Games · [`galcon_ladder_large24.json`](../docs/galcon_ladder_large24.json))
+### Standard 18pl (400×240 Symmetric · Classic 1v1 · 89 Pairs / 1,424 Games · [`galcon_unified_ladder.json`](../docs/galcon_unified_ladder.json))
 
 | Rank | Bot | Elo (`bot:classic=1200`) | ±Std | vs `bot:random` (0) | Games | W-D-L | Score% | Mean ms |
 |---:|---|---:|---:|---:|---:|:---:|---:|---:|
-| 1 | `w19_search` | **1877.6** | ±84.5 | `1242.3` | 108 | 74-0-34 | 68.5% | `113.35 ms` |
-| 2 | `bot:sparky` | **1821.6** | ±83.9 | `1186.3` | 96 | 57-0-39 | 59.4% | `1.03 ms` |
-| 3 | `w20_search` | **1798.3** | ±84.4 | `1163.0` | 96 | 58-0-38 | 60.4% | `114.70 ms` |
-| 4 | `w25_search` | **1794.5** | ±84.6 | `1159.2` | 96 | 50-0-46 | 52.1% | `113.55 ms` |
-| 5 | `w14_search` | **1792.7** | ±83.2 | `1157.5` | 96 | 54-0-42 | 56.2% | `44.67 ms` |
-| 6 | `w18_search` | **1783.4** | ±83.3 | `1148.1` | 108 | 62-0-46 | 57.4% | `111.00 ms` |
-| 7 | `w22_search` | **1760.5** | ±84.0 | `1125.2` | 96 | 50-0-46 | 52.1% | `110.71 ms` |
-| 8 | `w24_pure` | **1752.9** | ±85.0 | `1117.6` | 84 | 43-0-41 | 51.2% | `9.62 ms` |
-| 9 | `bot:waffle` | **1683.0** | ±80.6 | `1047.7` | 96 | 47-0-49 | 49.0% | `0.73 ms` |
-| 10 | `w18_pure` | **1666.2** | ±80.7 | `1030.9` | 96 | 47-0-49 | 49.0% | `9.71 ms` |
-| 11 | `w20_pure` | **1647.4** | ±81.6 | `1012.1` | 108 | 41-0-67 | 38.0% | `10.04 ms` |
-| 12 | `w21_pure` | **1625.0** | ±83.3 | `989.7` | 84 | 40-0-44 | 47.6% | `9.75 ms` |
-| 13 | `gen3_pure` | **1555.0** | ±73.3 | `919.7` | 84 | 50-0-34 | 59.5% | `5.71 ms` |
-| 14 | `bot:esparan` | **1553.5** | ±70.3 | `918.2` | 84 | 57-0-27 | 67.9% | `1.33 ms` |
-| 15 | `gen4_pure` | **1521.1** | ±74.6 | `885.9` | 84 | 38-0-46 | 45.2% | `5.66 ms` |
-| 16 | `bot:macro` | **1359.2** | ±67.7 | `724.0` | 84 | 39-0-45 | 46.4% | `0.60 ms` |
-| 17 | `bot:rusher` | **1292.5** | ±67.2 | `657.3` | 84 | 33-0-51 | 39.3% | `0.52 ms` |
-| 18 | `bot:tactical` | **1264.2** | ±65.3 | `629.0` | 84 | 33-0-51 | 39.3% | `1.06 ms` |
-| 19 | `bot:classic` | **1200.0** | ±0.0 | `564.8` | 72 | 26-0-46 | 36.1% | `0.01 ms` |
-| 20 | `bot:random` | **633.7** | ±161.5 | `0.0` | 60 | 1-0-59 | 1.7% | `0.01 ms` |
+| 1 | `w25_search` | **1984.4** | ±75.8 | `1429.6` | 144 | 86-16-42 | 65.3% | `43.44 ms` |
+| 2 | `w20_search` | **1938.1** | ±74.1 | `1383.3` | 160 | 93-16-51 | 63.1% | `45.46 ms` |
+| 3 | `w22_search` | **1925.2** | ±75.8 | `1370.4` | 144 | 80-17-47 | 61.5% | `45.67 ms` |
+| 4 | `w19_search` | **1921.5** | ±74.2 | `1366.7` | 160 | 87-13-60 | 58.4% | `46.76 ms` |
+| 5 | `w30_pure` | **1901.5** | ±75.9 | `1346.7` | 128 | 65-13-50 | 55.9% | `8.63 ms` |
+| 6 | `w24_pure` | **1872.4** | ±74.6 | `1317.6` | 144 | 67-14-63 | 51.4% | `7.66 ms` |
+| 7 | `w14_search` | **1849.9** | ±73.4 | `1295.1` | 176 | 81-8-87 | 48.3% | `22.16 ms` |
+| 8 | `w18_search` | **1845.8** | ±73.4 | `1291.0` | 176 | 79-10-87 | 47.7% | `40.56 ms` |
+| 9 | `w21_pure` | **1822.9** | ±74.5 | `1268.1` | 160 | 66-19-75 | 47.2% | `9.72 ms` |
+| 10 | `w20_pure` | **1802.0** | ±73.2 | `1247.2` | 144 | 64-8-72 | 47.2% | `9.75 ms` |
+| 11 | `bot:sparky` | **1781.5** | ±72.3 | `1226.7` | 176 | 69-16-91 | 43.8% | `0.69 ms` |
+| 12 | `bot:waffle` | **1772.4** | ±71.4 | `1217.6` | 144 | 67-4-73 | 47.9% | `0.63 ms` |
+| 13 | `w18_pure` | **1763.3** | ±71.2 | `1208.5` | 144 | 69-2-73 | 48.6% | `8.66 ms` |
+| 14 | `gen3_pure` | **1539.8** | ±59.2 | `985.0` | 128 | 70-1-57 | 55.1% | `5.45 ms` |
+| 15 | `gen4_pure` | **1531.9** | ±60.6 | `977.2` | 128 | 56-1-71 | 44.1% | `5.25 ms` |
+| 16 | `bot:esparan` | **1446.0** | ±55.0 | `891.3` | 112 | 80-0-32 | 71.4% | `0.92 ms` |
+| 17 | `bot:macro` | **1211.1** | ±52.8 | `656.4` | 96 | 47-0-49 | 49.0% | `0.45 ms` |
+| 18 | `bot:tactical` | **1203.4** | ±52.9 | `648.7` | 96 | 46-0-50 | 47.9% | `0.82 ms` |
+| 19 | `bot:classic` | **1200.0** | ±0.0 | `645.3` | 128 | 48-0-80 | 37.5% | `0.01 ms` |
+| 20 | `bot:rusher` | **1146.9** | ±54.1 | `592.2` | 96 | 24-0-72 | 25.0% | `0.35 ms` |
+| 21 | `bot:random` | **552.8** | ±163.1 | `0.0` | 64 | 1-0-63 | 1.6% | `0.01 ms` |
+
+### Large 24pl (560×340 Asymmetric Macro · 82 Pairs / 984 Games · [`galcon_ladder_large24.json`](../docs/galcon_ladder_large24.json))
+
+| Rank | Bot | Elo (`bot:classic=1200`) | ±Std | vs `bot:random` (0) | Games | W-D-L | Score% | Mean ms |
+|---:|---|---:|---:|---:|---:|:---:|---:|---:|
+| 1 | `w19_search` | **1864.7** | ±83.3 | `1229.2` | 120 | 82-0-38 | 68.3% | `112.01 ms` |
+| 2 | `bot:sparky` | **1819.6** | ±83.7 | `1184.1` | 96 | 57-0-39 | 59.4% | `1.03 ms` |
+| 3 | `w20_search` | **1795.7** | ±84.1 | `1160.2` | 96 | 58-0-38 | 60.4% | `114.70 ms` |
+| 4 | `w14_search` | **1790.3** | ±83.0 | `1154.8` | 96 | 54-0-42 | 56.2% | `44.67 ms` |
+| 5 | `w25_search` | **1789.7** | ±84.3 | `1154.2` | 96 | 50-0-46 | 52.1% | `113.55 ms` |
+| 6 | `w18_search` | **1780.1** | ±83.0 | `1144.6` | 108 | 62-0-46 | 57.4% | `111.00 ms` |
+| 7 | `w22_search` | **1770.7** | ±82.9 | `1135.1` | 108 | 60-0-48 | 55.6% | `110.17 ms` |
+| 8 | `w24_pure` | **1739.3** | ±83.7 | `1103.7` | 96 | 48-2-46 | 51.0% | `9.55 ms` |
+| 9 | `bot:waffle` | **1679.0** | ±79.8 | `1043.5` | 108 | 53-0-55 | 49.1% | `0.74 ms` |
+| 10 | `w18_pure` | **1678.0** | ±80.0 | `1042.5` | 108 | 55-0-53 | 50.9% | `9.69 ms` |
+| 11 | `w30_pure` | **1661.0** | ±84.4 | `1025.4` | 84 | 35-2-47 | 42.9% | `9.24 ms` |
+| 12 | `w20_pure` | **1633.6** | ±80.7 | `998.1` | 120 | 45-0-75 | 37.5% | `9.97 ms` |
+| 13 | `w21_pure` | **1631.3** | ±82.0 | `995.7` | 96 | 46-0-50 | 47.9% | `9.75 ms` |
+| 14 | `bot:esparan` | **1554.3** | ±70.3 | `918.8` | 84 | 57-0-27 | 67.9% | `1.33 ms` |
+| 15 | `gen3_pure` | **1552.4** | ±73.2 | `916.9` | 84 | 50-0-34 | 59.5% | `5.71 ms` |
+| 16 | `gen4_pure` | **1521.8** | ±74.6 | `886.3` | 84 | 38-0-46 | 45.2% | `5.66 ms` |
+| 17 | `bot:macro` | **1360.2** | ±67.7 | `724.8` | 84 | 39-0-45 | 46.4% | `0.60 ms` |
+| 18 | `bot:rusher` | **1291.8** | ±67.1 | `656.4` | 84 | 33-0-51 | 39.3% | `0.52 ms` |
+| 19 | `bot:tactical` | **1263.9** | ±65.3 | `628.5` | 84 | 33-0-51 | 39.3% | `1.06 ms` |
+| 20 | `bot:classic` | **1200.0** | ±0.0 | `564.5` | 72 | 26-0-46 | 36.1% | `0.01 ms` |
+| 21 | `bot:random` | **633.9** | ±161.5 | `0.0` | 60 | 1-0-59 | 1.7% | `0.01 ms` |
 
 ```bash
 # Re-anchor & print any per-size leaderboard without replaying games:
