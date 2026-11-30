@@ -8,8 +8,8 @@ A Galcon bot stack: Evan Sparano's real Galcon 2 C++ multi-ship physics (`galcon
 
 | Role | Checkpoint | Overall BT Elo (`bot:classic=1200`) |
 |---|---|---:|
-| Search (`--bot search`) | `checkpoints/galcon_gen5_w24.pt` + Guard75-Minimax80 engine (`w25_search`) | 1915.5 |
-| Zero-search Pure (`--bot transformer`) | `galcon_gen5_w29_pure_c6.pt` (`<=10pl`) + `galcon_gen5_w30_pure.pt` (`11–21pl`) + `galcon_gen5_w28_pure_lg.pt` (`>=22pl`) | 1814.6 base (`+43.0 ± 37.6` Elo Compact6 480g, `+40.3 ± 29.6` Elo Std18 480g, `+52.4 ± 44.0` Elo Large24 240g!) |
+| Search (`--bot search`) | `checkpoints/galcon_gen5_w24.pt` + Compact `<=10pl` `galcon_gen5_w29_pure_c6.pt` policy (`w31_search`) | **1990.2** Compact 6pl (`#1`, `+44.2 ± 38.5` Elo 480g paired gate) / **1915.8** `w25_search` 3-size base (`1984.4` Std18, `1789.7` L24) |
+| Zero-search Pure (`--bot transformer`) | `galcon_gen5_w29_pure_c6.pt` (`<=10pl`) + `galcon_gen5_w30_pure.pt` (`11–21pl`) + `galcon_gen5_w28_pure_lg.pt` (`>=22pl`) (`w30_pure`) | **1843.3 ± 45.2** (`#1` Pure overall: `1967.3` Compact6, `1901.5` Std18, `1661.0` Large24; `+31.2` Elo vs `w24_pure`, `+83.6` vs Sparky) |
 
 The full wave-by-wave log, leaderboards and ablations are in [`galcon/README.md`](galcon/README.md).
 

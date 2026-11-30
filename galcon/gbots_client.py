@@ -294,7 +294,18 @@ def _build_bot(
                 ckpts.append(checkpoint3)
             return EnsembleGalconSearchAgent(ckpts, use_d4_canonical=True, use_d4_tta=False).act
         if bot_kind == "search":
-            return GalconSearchTransformerAgent(ckpt, use_d4_canonical=True, use_d4_tta=False).act
+            compact_pol_ckpt = (
+                "checkpoints/galcon_gen5_w29_pure_c6.pt"
+                if (not checkpoint and Path("checkpoints/galcon_gen5_w29_pure_c6.pt").is_file())
+                else None
+            )
+            return GalconSearchTransformerAgent(
+                ckpt,
+                use_d4_canonical=True,
+                use_d4_tta=False,
+                policy_compact_checkpoint_path=compact_pol_ckpt,
+                policy_mode="replace",
+            ).act
         large_pure_ckpt = (
             "checkpoints/galcon_gen5_w28_pure_lg.pt"
             if (not checkpoint and Path("checkpoints/galcon_gen5_w28_pure_lg.pt").is_file())
