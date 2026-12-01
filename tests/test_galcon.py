@@ -4685,15 +4685,60 @@ def test_wave33_large_search_knobs_and_ens_kwargs(tmp_path):
 
 
 def test_load_bot_difficulty_presets_any_cwd(tmp_path, monkeypatch):
-    """Verify top-level galcon.load_bot() difficulty presets work from any working directory."""
-    from galcon import GalconSim, load_bot
+    """Verify top-level galcon.load_bot() difficulty presets and named model aliases work from any CWD."""
+    from galcon import GalconSim, list_bots, load_bot
 
     monkeypatch.chdir(tmp_path)
+    bots_map = list_bots()
+    assert {"random", "easy", "medium", "hard", "expert", "w31_search", "w25_search", "w30_pure", "w24_pure"} <= set(
+        bots_map.keys()
+    )
     sim = GalconSim.create(seed=42, num_planets=6, width=200.0, height=200.0, symmetric=False)
-    for kind in ("random", "easy", "classic", "tactical", "medium", "hard", "pure", "expert"):
+    for kind in (
+        "random",
+        "easy",
+        "medium",
+        "hard",
+        "expert",
+        "w31_search",
+        "w25_search",
+        "w19_search",
+        "w30_pure",
+        "w24_pure",
+        "w29_pure_c6",
+        "w30_pure_std",
+        "w28_pure_lg",
+        "gen3_pure",
+        "gen4_pure",
+    ):
         act = load_bot(kind)
         orders = act(sim, 1)
         assert isinstance(orders, list)
+
+
+def test_play_session_human_orders_and_step():
+    """Verify local PlaySession handles new_game, send/redir orders, and stepping cleanly."""
+    from galcon.play import PlaySession
+
+    sess = PlaySession(bot_name="easy", arena="compact6", seed=42)
+    st0 = sess.snapshot()
+    assert st0["bot"] == "easy" and st0["arena"] == "compact6" and st0["tick"] == 0
+    my_p = [p["id"] for p in st0["planets"] if p["owner"] == 1]
+    other_p = [p["id"] for p in st0["planets"] if p["owner"] != 1]
+    assert len(my_p) >= 1 and len(other_p) >= 1
+
+    assert sess.queue_send(my_p, other_p[0], 50) == len(my_p)
+    st1 = sess.step()
+    assert st1["tick"] == 1
+    my_fleets = [f["id"] for f in st1["fleets"] if f["owner"] == 1]
+    assert len(my_fleets) >= 1
+    if len(other_p) >= 2:
+        assert sess.queue_redir(my_fleets, other_p[1]) == len(my_fleets)
+        st2 = sess.step()
+        assert st2["tick"] == 2
+    st_sw = sess.new_game(bot_name="random", arena="standard18", seed=99)
+    assert st_sw["bot"] == "random" and st_sw["arena"] == "standard18" and len(st_sw["planets"]) == 18
+
 
 
 

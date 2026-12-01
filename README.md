@@ -65,23 +65,26 @@ pytest -q tests/test_galcon.py       # 60 passed, 1 skipped (DirectML test skipp
 ## Common Commands
 
 ```bash
-# Play through Phil Hassey's gbots CLI — pick any difficulty preset:
-./gbots pipe -exec "python3 -m galcon.gbots_client --bot random"  # Sandbox (~590 Elo, great for first games)
-./gbots pipe -exec "python3 -m galcon.gbots_client --bot easy"    # Classic heuristic (1200 Elo)
-./gbots pipe -exec "python3 -m galcon.gbots_client --bot medium"  # Gen 3 neural (~1513 Elo)
-./gbots pipe -exec "python3 -m galcon.gbots_client --bot hard"    # Zero-search Gen 5 w30_pure (~1843 Elo, 6–9 ms/t)
-./gbots pipe -exec "python3 -m galcon.gbots_client --bot expert"  # Full Search Gen 5 w31_search (~1921 Elo)
+# Play locally in your browser (zero extra deps — real C++ physics, click/drag to send & redirect):
+python3 -m galcon.play --bot random       # Sandbox (~590 Elo, great for first games)
+python3 -m galcon.play --bot easy         # Classic heuristic (1200 Elo)
+python3 -m galcon.play --bot medium       # Gen 3 Pure neural (~1513 Elo)
+python3 -m galcon.play --bot hard         # Gen 5 3-tier Pure w30_pure (~1843 Elo, 6–9 ms/t)
+python3 -m galcon.play --bot expert       # Gen 5 routed Search w31_search (~1921 Elo)
+python3 -m galcon.play --bot w24_pure     # Or pick any exact named model alias (--list-bots for all)
 
-# Or use a single generalist checkpoint directly (no map-size routing):
-./gbots pipe -exec "python3 -m galcon.gbots_client --bot search --checkpoint checkpoints/galcon_gen5_w24.pt"
-./gbots pipe -exec "python3 -m galcon.gbots_client --bot transformer --checkpoint checkpoints/galcon_gen5_w24_pure.pt"
+# Play through Phil Hassey's gbots CLI (accepts the exact same --bot presets & named model aliases):
+./gbots pipe -exec "python3 -m galcon.gbots_client --bot easy"
+./gbots pipe -exec "python3 -m galcon.gbots_client --bot w31_search"
+./gbots pipe -exec "python3 -m galcon.gbots_client --bot w30_pure"
 ```
 
 ```python
 # Direct Python import (works from any working directory after `pip install -e .`):
-from galcon import GalconSim, load_bot
+from galcon import GalconSim, list_bots, load_bot
 
-bot = load_bot("easy")   # "random", "easy", "medium", "hard"/"pure", "expert"/"search"
+print(list_bots())               # Difficulty presets + named models (w31_search, w25_search, w30_pure, w24_pure, ...)
+bot = load_bot("w24_pure")       # or "random", "easy", "medium", "hard", "expert", "w31_search", "w29_pure_c6", ...
 sim = GalconSim.create(seed=42, num_planets=18)
 orders = bot(sim, player=1)
 ```

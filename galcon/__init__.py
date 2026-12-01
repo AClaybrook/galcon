@@ -5,7 +5,7 @@ to classic Galcon / Phil Hassey's ``gbots`` protocol.
 """
 
 from galcon.fast_sim_cpp import HAS_FAST_SIM_CPP, FastGalconCppSim
-from galcon.gbots_client import load_bot
+from galcon.gbots_client import BOT_ALIASES, list_bots, load_bot
 from galcon.sim import (
     DEFAULT_NUM_PLANETS,
     DEFAULT_NUM_PLAYERS,
@@ -32,6 +32,7 @@ from galcon.sim import (
 )
 
 __all__ = [
+    "BOT_ALIASES",
     "DEFAULT_NUM_PLANETS",
     "DEFAULT_NUM_PLAYERS",
     "FastGalconCppSim",
@@ -52,6 +53,7 @@ __all__ = [
     "SPAWN_SETTLE_TOL",
     "SendOrder",
     "generate_galcon_map",
+    "list_bots",
     "load_bot",
     "physical_ship_count",
     "planet_radius_from_production",

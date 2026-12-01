@@ -224,23 +224,55 @@ def _find_ckpt(rel_path: str) -> Optional[str]:
     return None
 
 
+# Single source of truth for difficulty presets + explicit named model aliases.
+# Each entry maps alias -> (engine_kind, checkpoint_rel_or_none, human_description).
+# When checkpoint_rel_or_none is None, engine_kind uses its auto-routed default champion stack.
+BOT_ALIASES: Dict[str, tuple[str, Optional[str], str]] = {
+    # Difficulty presets
+    "random": ("random", None, "Sandbox random bot (~590 Elo)"),
+    "easy": ("classic", None, "Classic heuristic (1200 Elo)"),
+    "medium": ("transformer", "checkpoints/galcon_gen3_champion.pt", "Gen 3 Pure neural (~1513 Elo)"),
+    "hard": ("transformer", None, "Gen 5 3-tier Pure w30_pure (~1843 Elo, 6-9 ms/t)"),
+    "expert": ("search", None, "Gen 5 routed Search w31_search (~1921 Elo)"),
+    # Explicit named model aliases
+    "w31_search": ("search", None, "Routed Search default: w24.pt + Compact w29_pure_c6 policy (1990 C6 / 1984 S18 / 1790 L24)"),
+    "w25_search": ("search", "checkpoints/galcon_gen5_w24.pt", "Single-model Search generalist w24.pt (1916 Overall BT)"),
+    "w19_search": ("search", "checkpoints/galcon_gen5_w19.pt", "Single-model Search w19.pt (1900 Overall / 1865 Large24 BT)"),
+    "w30_pure": ("transformer", None, "3-tier routed Zero-Search Pure default (1843 Overall BT)"),
+    "w24_pure": ("transformer", "checkpoints/galcon_gen5_w24_pure.pt", "Single-model Zero-Search Pure generalist (1812 Overall / 1739 Large24 BT)"),
+    "w29_pure_c6": ("transformer", "checkpoints/galcon_gen5_w29_pure_c6.pt", "Compact <=10pl Pure specialist (v3)"),
+    "w30_pure_std": ("transformer", "checkpoints/galcon_gen5_w30_pure.pt", "Standard 11-21pl Pure specialist (v4 + ms_coord)"),
+    "w28_pure_lg": ("transformer", "checkpoints/galcon_gen5_w28_pure_lg.pt", "Large >=22pl Pure specialist"),
+    "gen3_pure": ("transformer", "checkpoints/galcon_gen3_champion.pt", "Gen 3 Pure baseline (1513 Overall BT)"),
+    "gen4_pure": ("transformer", "checkpoints/galcon_gen4_ppo_s2.pt", "Gen 4 Pure baseline (1493 Overall BT)"),
+    # Classic heuristic / generic engine names
+    "classic": ("classic", None, "Classic heuristic (1200 Elo)"),
+    "tactical": ("tactical", None, "Tactical heuristic (~1168 Elo)"),
+    "macro": ("macro", None, "Macro economy heuristic (~1193 Elo)"),
+    "rusher": ("rusher", None, "Aggressive rusher heuristic (~1181 Elo)"),
+    "pure": ("transformer", None, "Alias for default 3-tier Zero-Search Pure (w30_pure)"),
+    "transformer": ("transformer", None, "Default 3-tier Zero-Search Pure (w30_pure)"),
+    "search": ("search", None, "Default routed Search (w31_search)"),
+    "ensemble": ("ensemble", None, "Multi-checkpoint Search ensemble"),
+}
+
+
+def list_bots() -> Dict[str, str]:
+    """Return ``{alias: description}`` for all supported ``load_bot`` / ``--bot`` names."""
+    return {k: desc for k, (_, _, desc) in BOT_ALIASES.items()}
+
+
 def _build_bot(
     bot_kind: str,
     checkpoint: Optional[str],
     checkpoint2: Optional[str] = None,
     checkpoint3: Optional[str] = None,
 ) -> Callable[[GalconSim, int], List[Order]]:
-    # Beginner-to-expert difficulty aliases
-    if bot_kind == "easy":
-        bot_kind = "classic"
-    elif bot_kind == "medium":
-        bot_kind = "transformer"
-        if not checkpoint:
-            checkpoint = _find_ckpt("checkpoints/galcon_gen3_champion.pt") or "checkpoints/galcon_gen3_champion.pt"
-    elif bot_kind in ("hard", "pure"):
-        bot_kind = "transformer"
-    elif bot_kind == "expert":
-        bot_kind = "search"
+    if bot_kind in BOT_ALIASES:
+        engine_kind, alias_ckpt, _ = BOT_ALIASES[bot_kind]
+        bot_kind = engine_kind
+        if not checkpoint and alias_ckpt is not None:
+            checkpoint = _find_ckpt(alias_ckpt) or alias_ckpt
 
     if bot_kind == "random":
         from galcon.heuristic_bot import GalconRandomBot
@@ -356,10 +388,11 @@ def load_bot(
 ) -> Callable[[GalconSim, int], List[Order]]:
     """Load any Galcon bot callable ``act(sim, player) -> List[Order]`` from any working directory.
 
-    Difficulty presets: ``"random"`` (~590 Elo), ``"easy"`` (``classic``, 1200 Elo), ``"medium"``
-    (Gen 3 Pure, ~1513 Elo), ``"hard"`` (``pure`` / ``w30_pure``, ~1843 Elo), ``"expert"``
-    (``search`` / ``w31_search``, ~1921 Elo). Also accepts ``"tactical"``, ``"classic"``,
-    ``"rusher"``, ``"macro"``, ``"transformer"``, and ``"ensemble"``.
+    Accepts difficulty presets (``"random"``, ``"easy"``, ``"medium"``, ``"hard"``, ``"expert"``),
+    explicit named model aliases (``"w31_search"``, ``"w25_search"``, ``"w19_search"``, ``"w30_pure"``,
+    ``"w24_pure"``, ``"w29_pure_c6"``, ``"w30_pure_std"``, ``"w28_pure_lg"``, ``"gen3_pure"``,
+    ``"gen4_pure"``), and engine/heuristic names (``"search"``, ``"pure"``, ``"transformer"``,
+    ``"ensemble"``, ``"classic"``, ``"tactical"``, ``"macro"``, ``"rusher"``). See ``list_bots()``.
     """
     return _build_bot(kind, checkpoint, checkpoint2, checkpoint3)
 
@@ -368,27 +401,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run our Galcon bot over Phil Hassey's gbots pipe protocol.")
     parser.add_argument(
         "--bot",
-        choices=[
-            "random",
-            "easy",
-            "medium",
-            "hard",
-            "expert",
-            "tactical",
-            "classic",
-            "rusher",
-            "macro",
-            "pure",
-            "transformer",
-            "search",
-            "ensemble",
-        ],
+        choices=list(BOT_ALIASES.keys()),
         default="transformer",
     )
     parser.add_argument("--checkpoint", default=None)
     parser.add_argument("--checkpoint2", default=None)
     parser.add_argument("--checkpoint3", default=None)
+    parser.add_argument("--list-bots", action="store_true", help="Print all available bot presets/aliases and exit.")
     args = parser.parse_args(argv)
+    if args.list_bots:
+        for name, desc in list_bots().items():
+            print(f"  {name:14s}  {desc}")
+        return 0
     act_fn = _build_bot(args.bot, args.checkpoint, args.checkpoint2, args.checkpoint3)
     run_gbots_loop(act_fn)
     return 0
