@@ -210,12 +210,42 @@ def run_gbots_loop(
     return ticks_handled
 
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _find_ckpt(rel_path: str) -> Optional[str]:
+    """Return an existing checkpoint path checked against CWD first, then the repo root."""
+    p = Path(rel_path)
+    if p.is_file():
+        return str(p)
+    repo_p = _REPO_ROOT / rel_path
+    if repo_p.is_file():
+        return str(repo_p)
+    return None
+
+
 def _build_bot(
     bot_kind: str,
     checkpoint: Optional[str],
     checkpoint2: Optional[str] = None,
     checkpoint3: Optional[str] = None,
 ) -> Callable[[GalconSim, int], List[Order]]:
+    # Beginner-to-expert difficulty aliases
+    if bot_kind == "easy":
+        bot_kind = "classic"
+    elif bot_kind == "medium":
+        bot_kind = "transformer"
+        if not checkpoint:
+            checkpoint = _find_ckpt("checkpoints/galcon_gen3_champion.pt") or "checkpoints/galcon_gen3_champion.pt"
+    elif bot_kind in ("hard", "pure"):
+        bot_kind = "transformer"
+    elif bot_kind == "expert":
+        bot_kind = "search"
+
+    if bot_kind == "random":
+        from galcon.heuristic_bot import GalconRandomBot
+
+        return GalconRandomBot().act
     if bot_kind == "classic":
         return GalconClassicBot().act
     if bot_kind == "tactical":
@@ -235,71 +265,70 @@ def _build_bot(
             GalconTransformerAgent,
         )
 
+        ckpt: Optional[str] = None
         if checkpoint:
-            ckpt = checkpoint
-        elif bot_kind == "transformer" and Path("checkpoints/galcon_gen5_w30_pure.pt").is_file():
-            ckpt = "checkpoints/galcon_gen5_w30_pure.pt"
-        elif bot_kind == "transformer" and Path("checkpoints/galcon_gen5_w24_pure.pt").is_file():
-            ckpt = "checkpoints/galcon_gen5_w24_pure.pt"
-        elif bot_kind in ("search", "ensemble", "transformer") and Path("checkpoints/galcon_gen5_w24.pt").is_file():
-            ckpt = "checkpoints/galcon_gen5_w24.pt"
-        elif bot_kind == "transformer" and Path("checkpoints/galcon_gen5_w21_pure.pt").is_file():
-            ckpt = "checkpoints/galcon_gen5_w21_pure.pt"
-        elif bot_kind in ("search", "ensemble", "transformer") and Path("checkpoints/galcon_gen5_w21.pt").is_file():
-            ckpt = "checkpoints/galcon_gen5_w21.pt"
-        elif bot_kind == "transformer" and Path("checkpoints/galcon_gen5_w20_pure.pt").is_file():
-            ckpt = "checkpoints/galcon_gen5_w20_pure.pt"
-        elif bot_kind in ("search", "ensemble", "transformer") and Path("checkpoints/galcon_gen5_w20.pt").is_file():
-            ckpt = "checkpoints/galcon_gen5_w20.pt"
-        elif bot_kind in ("search", "ensemble", "transformer") and Path("checkpoints/galcon_gen5_w19.pt").is_file():
-            ckpt = "checkpoints/galcon_gen5_w19.pt"
-        elif bot_kind == "transformer" and Path("checkpoints/galcon_gen5_w18_pure.pt").is_file():
-            ckpt = "checkpoints/galcon_gen5_w18_pure.pt"
-        elif bot_kind in ("search", "ensemble", "transformer") and Path("checkpoints/galcon_gen5_w18.pt").is_file():
-            ckpt = "checkpoints/galcon_gen5_w18.pt"
-        elif bot_kind in ("transformer", "search") and Path("checkpoints/galcon_gen5_w16.pt").is_file():
-            ckpt = "checkpoints/galcon_gen5_w16.pt"
-        elif bot_kind == "transformer" and Path("checkpoints/galcon_wave8_pure.pt").is_file():
-            ckpt = "checkpoints/galcon_wave8_pure.pt"
-        elif bot_kind == "search" and Path("checkpoints/galcon_wave14_kd.pt").is_file():
-            ckpt = "checkpoints/galcon_wave14_kd.pt"
-        elif bot_kind in ("search", "ensemble") and Path("checkpoints/galcon_wave9_search.pt").is_file():
-            ckpt = "checkpoints/galcon_wave9_search.pt"
+            ckpt = _find_ckpt(str(checkpoint)) or str(checkpoint)
+        elif bot_kind == "transformer":
+            for cand in (
+                "checkpoints/galcon_gen5_w30_pure.pt",
+                "checkpoints/galcon_gen5_w24_pure.pt",
+                "checkpoints/galcon_gen5_w24.pt",
+                "checkpoints/galcon_gen5_w21_pure.pt",
+                "checkpoints/galcon_gen5_w21.pt",
+                "checkpoints/galcon_gen5_w20_pure.pt",
+                "checkpoints/galcon_gen5_w20.pt",
+                "checkpoints/galcon_gen5_w19.pt",
+                "checkpoints/galcon_gen5_w18_pure.pt",
+                "checkpoints/galcon_gen5_w18.pt",
+                "checkpoints/galcon_gen5_w16.pt",
+                "checkpoints/galcon_wave8_pure.pt",
+                "checkpoints/galcon_transformer_best.pt",
+            ):
+                ckpt = _find_ckpt(cand)
+                if ckpt:
+                    break
         else:
-            ckpt = "checkpoints/galcon_transformer_best.pt"
-        if not Path(ckpt).is_file():
-            raise FileNotFoundError(f"Galcon checkpoint not found: {ckpt}")
+            for cand in (
+                "checkpoints/galcon_gen5_w24.pt",
+                "checkpoints/galcon_gen5_w21.pt",
+                "checkpoints/galcon_gen5_w20.pt",
+                "checkpoints/galcon_gen5_w19.pt",
+                "checkpoints/galcon_gen5_w18.pt",
+                "checkpoints/galcon_gen5_w16.pt",
+                "checkpoints/galcon_wave14_kd.pt",
+                "checkpoints/galcon_wave9_search.pt",
+                "checkpoints/galcon_transformer_best.pt",
+            ):
+                ckpt = _find_ckpt(cand)
+                if ckpt:
+                    break
+        if not ckpt or not Path(ckpt).is_file():
+            raise FileNotFoundError(f"Galcon checkpoint not found: {ckpt or 'checkpoints/galcon_transformer_best.pt'}")
         if bot_kind == "ensemble":
             if checkpoint2:
-                ckpt2 = checkpoint2
-            elif Path(ckpt).name == "galcon_gen5_w24.pt" and Path("checkpoints/galcon_gen5_w21.pt").is_file():
-                ckpt2 = "checkpoints/galcon_gen5_w21.pt"
-            elif Path(ckpt).name == "galcon_gen5_w21.pt" and Path("checkpoints/galcon_gen5_w20.pt").is_file():
-                ckpt2 = "checkpoints/galcon_gen5_w20.pt"
-            elif Path(ckpt).name == "galcon_gen5_w20.pt" and Path("checkpoints/galcon_gen5_w19.pt").is_file():
-                ckpt2 = "checkpoints/galcon_gen5_w19.pt"
-            elif Path(ckpt).name == "galcon_gen5_w19.pt" and Path("checkpoints/galcon_gen5_w18.pt").is_file():
-                ckpt2 = "checkpoints/galcon_gen5_w18.pt"
-            elif Path(ckpt).name == "galcon_gen5_w18.pt" and Path("checkpoints/galcon_gen5_w18_pure.pt").is_file():
-                ckpt2 = "checkpoints/galcon_gen5_w18_pure.pt"
-            elif Path(ckpt).name == "galcon_wave9_search.pt" and Path("checkpoints/galcon_transformer_best.pt").is_file():
-                ckpt2 = "checkpoints/galcon_transformer_best.pt"
+                ckpt2: Optional[str] = _find_ckpt(str(checkpoint2)) or str(checkpoint2)
             else:
-                ckpt2 = "checkpoints/galcon_wave7_p1.pt"
-            if not Path(ckpt2).is_file():
+                pair_map = {
+                    "galcon_gen5_w24.pt": "checkpoints/galcon_gen5_w21.pt",
+                    "galcon_gen5_w21.pt": "checkpoints/galcon_gen5_w20.pt",
+                    "galcon_gen5_w20.pt": "checkpoints/galcon_gen5_w19.pt",
+                    "galcon_gen5_w19.pt": "checkpoints/galcon_gen5_w18.pt",
+                    "galcon_gen5_w18.pt": "checkpoints/galcon_gen5_w18_pure.pt",
+                    "galcon_wave9_search.pt": "checkpoints/galcon_transformer_best.pt",
+                }
+                default_c2 = pair_map.get(Path(ckpt).name, "checkpoints/galcon_wave7_p1.pt")
+                ckpt2 = _find_ckpt(default_c2) or default_c2
+            if not ckpt2 or not Path(ckpt2).is_file():
                 raise FileNotFoundError(f"Galcon ensemble secondary checkpoint not found: {ckpt2}")
             ckpts = [ckpt, ckpt2]
             if checkpoint3:
-                if not Path(checkpoint3).is_file():
-                    raise FileNotFoundError(f"Galcon ensemble tertiary checkpoint not found: {checkpoint3}")
-                ckpts.append(checkpoint3)
+                ckpt3 = _find_ckpt(str(checkpoint3)) or str(checkpoint3)
+                if not Path(ckpt3).is_file():
+                    raise FileNotFoundError(f"Galcon ensemble tertiary checkpoint not found: {ckpt3}")
+                ckpts.append(ckpt3)
             return EnsembleGalconSearchAgent(ckpts, use_d4_canonical=True, use_d4_tta=False).act
         if bot_kind == "search":
-            compact_pol_ckpt = (
-                "checkpoints/galcon_gen5_w29_pure_c6.pt"
-                if (not checkpoint and Path("checkpoints/galcon_gen5_w29_pure_c6.pt").is_file())
-                else None
-            )
+            compact_pol_ckpt = _find_ckpt("checkpoints/galcon_gen5_w29_pure_c6.pt") if not checkpoint else None
             return GalconSearchTransformerAgent(
                 ckpt,
                 use_d4_canonical=True,
@@ -307,16 +336,8 @@ def _build_bot(
                 policy_compact_checkpoint_path=compact_pol_ckpt,
                 policy_mode="replace",
             ).act
-        large_pure_ckpt = (
-            "checkpoints/galcon_gen5_w28_pure_lg.pt"
-            if (not checkpoint and Path("checkpoints/galcon_gen5_w28_pure_lg.pt").is_file())
-            else None
-        )
-        compact_pure_ckpt = (
-            "checkpoints/galcon_gen5_w29_pure_c6.pt"
-            if (not checkpoint and Path("checkpoints/galcon_gen5_w29_pure_c6.pt").is_file())
-            else None
-        )
+        large_pure_ckpt = _find_ckpt("checkpoints/galcon_gen5_w28_pure_lg.pt") if not checkpoint else None
+        compact_pure_ckpt = _find_ckpt("checkpoints/galcon_gen5_w29_pure_c6.pt") if not checkpoint else None
         return GalconTransformerAgent(
             ckpt,
             use_d4_canonical=True,
@@ -327,11 +348,41 @@ def _build_bot(
     raise ValueError(f"Unknown --bot kind: {bot_kind}")
 
 
+def load_bot(
+    kind: str = "search",
+    checkpoint: Optional[str] = None,
+    checkpoint2: Optional[str] = None,
+    checkpoint3: Optional[str] = None,
+) -> Callable[[GalconSim, int], List[Order]]:
+    """Load any Galcon bot callable ``act(sim, player) -> List[Order]`` from any working directory.
+
+    Difficulty presets: ``"random"`` (~590 Elo), ``"easy"`` (``classic``, 1200 Elo), ``"medium"``
+    (Gen 3 Pure, ~1513 Elo), ``"hard"`` (``pure`` / ``w30_pure``, ~1843 Elo), ``"expert"``
+    (``search`` / ``w31_search``, ~1921 Elo). Also accepts ``"tactical"``, ``"classic"``,
+    ``"rusher"``, ``"macro"``, ``"transformer"``, and ``"ensemble"``.
+    """
+    return _build_bot(kind, checkpoint, checkpoint2, checkpoint3)
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Run our Galcon bot over Phil Hassey's gbots pipe protocol.")
     parser.add_argument(
         "--bot",
-        choices=["tactical", "classic", "rusher", "macro", "transformer", "search", "ensemble"],
+        choices=[
+            "random",
+            "easy",
+            "medium",
+            "hard",
+            "expert",
+            "tactical",
+            "classic",
+            "rusher",
+            "macro",
+            "pure",
+            "transformer",
+            "search",
+            "ensemble",
+        ],
         default="transformer",
     )
     parser.add_argument("--checkpoint", default=None)

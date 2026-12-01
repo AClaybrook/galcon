@@ -4684,5 +4684,18 @@ def test_wave33_large_search_knobs_and_ens_kwargs(tmp_path):
     assert ens_bot.large_guard_v3 is True and ens_bot.large_h_horizon == 44
 
 
+def test_load_bot_difficulty_presets_any_cwd(tmp_path, monkeypatch):
+    """Verify top-level galcon.load_bot() difficulty presets work from any working directory."""
+    from galcon import GalconSim, load_bot
+
+    monkeypatch.chdir(tmp_path)
+    sim = GalconSim.create(seed=42, num_planets=6, width=200.0, height=200.0, symmetric=False)
+    for kind in ("random", "easy", "classic", "tactical", "medium", "hard", "pure", "expert"):
+        act = load_bot(kind)
+        orders = act(sim, 1)
+        assert isinstance(orders, list)
+
+
+
 
 
