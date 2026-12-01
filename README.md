@@ -65,9 +65,9 @@ pytest -q tests/test_galcon.py       # 60 passed, 1 skipped (DirectML test skipp
 ## Common Commands
 
 ```bash
-# Play locally in your browser (zero extra deps — real C++ physics, click/drag to send & redirect):
+# Play locally in your browser (zero extra deps — real 20Hz C++ multi-ship swarm physics + 60fps UI):
 python3 -m galcon.play --bot random       # Sandbox (~590 Elo, great for first games)
-python3 -m galcon.play --bot easy         # Classic heuristic (1200 Elo)
+python3 -m galcon.play --bot easy         # Macro heuristic (~1193 Elo, steady beginner bot)
 python3 -m galcon.play --bot medium       # Gen 3 Pure neural (~1513 Elo)
 python3 -m galcon.play --bot hard         # Gen 5 3-tier Pure w30_pure (~1843 Elo, 6–9 ms/t)
 python3 -m galcon.play --bot expert       # Gen 5 routed Search w31_search (~1921 Elo)

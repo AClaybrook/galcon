@@ -4717,12 +4717,14 @@ def test_load_bot_difficulty_presets_any_cwd(tmp_path, monkeypatch):
 
 
 def test_play_session_human_orders_and_step():
-    """Verify local PlaySession handles new_game, send/redir orders, and stepping cleanly."""
+    """Verify local PlaySession streams 20Hz multi-ship subframes, handles send/redir, and isolates bad new_game."""
+    import pytest
     from galcon.play import PlaySession
 
     sess = PlaySession(bot_name="easy", arena="compact6", seed=42)
     st0 = sess.snapshot()
     assert st0["bot"] == "easy" and st0["arena"] == "compact6" and st0["tick"] == 0
+    assert len(st0["subframes"]) == 1 and st0["game_id"] == 1
     my_p = [p["id"] for p in st0["planets"] if p["owner"] == 1]
     other_p = [p["id"] for p in st0["planets"] if p["owner"] != 1]
     assert len(my_p) >= 1 and len(other_p) >= 1
@@ -4730,14 +4732,27 @@ def test_play_session_human_orders_and_step():
     assert sess.queue_send(my_p, other_p[0], 50) == len(my_p)
     st1 = sess.step()
     assert st1["tick"] == 1
-    my_fleets = [f["id"] for f in st1["fleets"] if f["owner"] == 1]
+    assert len(st1["subframes"]) == 5
+    assert any(ev[0] == "launch" for sf in st1["subframes"] for ev in sf["ev"])
+    my_fleets = [f for f in st1["fleets"] if f["owner"] == 1]
     assert len(my_fleets) >= 1
+    assert len(my_fleets[0]["units"]) >= 5  # multi-ship physical swarm exposed
     if len(other_p) >= 2:
-        assert sess.queue_redir(my_fleets, other_p[1]) == len(my_fleets)
+        assert sess.queue_redir([f["id"] for f in my_fleets], other_p[1]) == len(my_fleets)
         st2 = sess.step()
         assert st2["tick"] == 2
+        assert any(ev[0] == "redir" for sf in st2["subframes"] for ev in sf["ev"])
+
+    # Invalid new_game must NOT corrupt the running match
+    with pytest.raises(ValueError):
+        sess.new_game(bot_name="does_not_exist")
+    st3 = sess.step()
+    assert st3["bot"] == "easy" and st3["game_id"] == 1 and st3["tick"] == st2["tick"] + 1
+
     st_sw = sess.new_game(bot_name="random", arena="standard18", seed=99)
     assert st_sw["bot"] == "random" and st_sw["arena"] == "standard18" and len(st_sw["planets"]) == 18
+    assert st_sw["game_id"] == 2
+
 
 
 

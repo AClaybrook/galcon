@@ -230,7 +230,7 @@ def _find_ckpt(rel_path: str) -> Optional[str]:
 BOT_ALIASES: Dict[str, tuple[str, Optional[str], str]] = {
     # Difficulty presets
     "random": ("random", None, "Sandbox random bot (~590 Elo)"),
-    "easy": ("classic", None, "Classic heuristic (1200 Elo)"),
+    "easy": ("macro", None, "Macro expansion heuristic (~1193 Elo, steady beginner bot)"),
     "medium": ("transformer", "checkpoints/galcon_gen3_champion.pt", "Gen 3 Pure neural (~1513 Elo)"),
     "hard": ("transformer", None, "Gen 5 3-tier Pure w30_pure (~1843 Elo, 6-9 ms/t)"),
     "expert": ("search", None, "Gen 5 routed Search w31_search (~1921 Elo)"),
