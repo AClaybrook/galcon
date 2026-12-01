@@ -65,14 +65,31 @@ pytest -q tests/test_galcon.py       # 60 passed, 1 skipped (DirectML test skipp
 ## Common Commands
 
 ```bash
-# Play through Phil Hassey's gbots CLI (default auto-routed Search or 3-tier Zero-Search Pure)
-./gbots pipe -exec "python3 -m galcon.gbots_client --bot search"
-./gbots pipe -exec "python3 -m galcon.gbots_client --bot transformer"
+# Play locally in your browser (zero extra deps — real C++ physics, click/drag to send & redirect):
+python3 -m galcon.play --bot random       # Sandbox (~590 Elo, great for first games)
+python3 -m galcon.play --bot easy         # Classic heuristic (1200 Elo)
+python3 -m galcon.play --bot medium       # Gen 3 Pure neural (~1513 Elo)
+python3 -m galcon.play --bot hard         # Gen 5 3-tier Pure w30_pure (~1843 Elo, 6–9 ms/t)
+python3 -m galcon.play --bot expert       # Gen 5 routed Search w31_search (~1921 Elo)
+python3 -m galcon.play --bot w24_pure     # Or pick any exact named model alias (--list-bots for all)
 
-# Play with a single generalist checkpoint (no map-size routing)
-./gbots pipe -exec "python3 -m galcon.gbots_client --bot search --checkpoint checkpoints/galcon_gen5_w24.pt"
-./gbots pipe -exec "python3 -m galcon.gbots_client --bot transformer --checkpoint checkpoints/galcon_gen5_w24_pure.pt"
+# Play through Phil Hassey's gbots CLI (accepts the exact same --bot presets & named model aliases):
+./gbots pipe -exec "python3 -m galcon.gbots_client --bot easy"
+./gbots pipe -exec "python3 -m galcon.gbots_client --bot w31_search"
+./gbots pipe -exec "python3 -m galcon.gbots_client --bot w30_pure"
+```
 
+```python
+# Direct Python import (works from any working directory after `pip install -e .`):
+from galcon import GalconSim, list_bots, load_bot
+
+print(list_bots())               # Difficulty presets + named models (w31_search, w25_search, w30_pure, w24_pure, ...)
+bot = load_bot("w24_pure")       # or "random", "easy", "medium", "hard", "expert", "w31_search", "w29_pure_c6", ...
+sim = GalconSim.create(seed=42, num_planets=18)
+orders = bot(sim, player=1)
+```
+
+```bash
 # Paired low-noise promotion gate (candidate vs. baseline on identical seeds/seats with 95% CI & disk cache)
 python3 -m galcon.gate --arena compact6 \
   --baseline "search:checkpoints/galcon_gen5_w24.pt" \
