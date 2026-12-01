@@ -1,9 +1,10 @@
 """Drop-in Phil Hassey ``gbots pipe`` wire-protocol client for our Galcon bots.
 
 Usage with Phil Hassey's official ``gbots`` CLI:
+    ./gbots pipe -exec "python3 -m galcon.gbots_client --bot search"
+    ./gbots pipe -exec "python3 -m galcon.gbots_client --bot transformer"
     ./gbots pipe -exec "python3 -m galcon.gbots_client --bot transformer --checkpoint checkpoints/galcon_gen5_w24_pure.pt"
     ./gbots pipe -exec "python3 -m galcon.gbots_client --bot tactical"
-    ./gbots pipe -exec "python3 -m galcon.gbots_client --bot search --checkpoint checkpoints/galcon_gen5_w24.pt"
 
 Speaks the exact tab-delimited stdin/stdout protocol documented in ``gbots/protocol.md``:
 - Incoming: ``/SET``, ``/RESET``, ``/USER``, ``/PLANET``, ``/FLEET``, ``/DESTROY``,

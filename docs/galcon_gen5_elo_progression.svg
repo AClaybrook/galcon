@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 420" width="860" height="420">
+<style>
+  text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif; }
+  .title { font-size: 16px; font-weight: 700; fill: #0f172a; }
+  .sub { font-size: 11.5px; fill: #475569; }
+  .axis { font-size: 11px; fill: #475569; }
+  .lbl { font-size: 10.5px; font-weight: 600; }
+  .ref { font-size: 10.5px; font-weight: 600; }
+</style>
+<rect x="0.5" y="0.5" width="859" height="419" rx="10" fill="#ffffff" stroke="#e2e8f0"/>
+<text x="24" y="28" class="title">Galcon AI Progression: Overall Cross-Map Bradley-Terry Elo (Gen 3 &#x2192; Wave 31)</text>
+<text x="24" y="46" class="sub">3,976 real-C++ games across Compact 6pl + Standard 18pl + Large 24pl &#xB7; Anchored at bot:classic = 1200</text>
+<line x1="76" y1="345.1" x2="685" y2="345.1" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66" y="349.1" text-anchor="end" class="axis">1200</text>
+<line x1="76" y1="311.4" x2="685" y2="311.4" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66" y="315.4" text-anchor="end" class="axis">1300</text>
+<line x1="76" y1="277.7" x2="685" y2="277.7" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66" y="281.7" text-anchor="end" class="axis">1400</text>
+<line x1="76" y1="244.0" x2="685" y2="244.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66" y="248.0" text-anchor="end" class="axis">1500</text>
+<line x1="76" y1="210.3" x2="685" y2="210.3" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66" y="214.3" text-anchor="end" class="axis">1600</text>
+<line x1="76" y1="176.6" x2="685" y2="176.6" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66" y="180.6" text-anchor="end" class="axis">1700</text>
+<line x1="76" y1="142.9" x2="685" y2="142.9" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66" y="146.9" text-anchor="end" class="axis">1800</text>
+<line x1="76" y1="109.2" x2="685" y2="109.2" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66" y="113.2" text-anchor="end" class="axis">1900</text>
+<line x1="76" y1="75.5" x2="685" y2="75.5" stroke="#e2e8f0" stroke-width="1"/>
+<text x="66" y="79.5" text-anchor="end" class="axis">2000</text>
+<line x1="76" y1="362" x2="685" y2="362" stroke="#cbd5e1" stroke-width="1.2"/>
+<line x1="76" y1="156.5" x2="685" y2="156.5" stroke="#dc2626" stroke-width="1.3" stroke-dasharray="5,4" opacity="0.72"/>
+<text x="693" y="160.5" class="ref" fill="#dc2626">Sparky v1.6 (1760)</text>
+<line x1="76" y1="177.9" x2="685" y2="177.9" stroke="#d97706" stroke-width="1.3" stroke-dasharray="5,4" opacity="0.72"/>
+<text x="693" y="181.9" class="ref" fill="#d97706">Waffle3z-GA (1696)</text>
+<line x1="76" y1="278.9" x2="685" y2="278.9" stroke="#7c3aed" stroke-width="1.3" stroke-dasharray="5,4" opacity="0.72"/>
+<text x="693" y="282.9" class="ref" fill="#7c3aed">EsparanBot v0.2 (1397)</text>
+<line x1="76" y1="345.1" x2="685" y2="345.1" stroke="#64748b" stroke-width="1.3" stroke-dasharray="5,4" opacity="0.72"/>
+<text x="693" y="349.1" class="ref" fill="#64748b">Classic (1200)</text>
+<line x1="76.0" y1="362" x2="76.0" y2="367" stroke="#94a3b8"/>
+<text x="76.0" y="381" text-anchor="middle" class="axis">Gen 3</text>
+<line x1="177.5" y1="362" x2="177.5" y2="367" stroke="#94a3b8"/>
+<text x="177.5" y="381" text-anchor="middle" class="axis">Gen 4</text>
+<line x1="279.0" y1="362" x2="279.0" y2="367" stroke="#94a3b8"/>
+<text x="279.0" y="381" text-anchor="middle" class="axis">W18</text>
+<line x1="380.5" y1="362" x2="380.5" y2="367" stroke="#94a3b8"/>
+<text x="380.5" y="381" text-anchor="middle" class="axis">W20</text>
+<line x1="482.0" y1="362" x2="482.0" y2="367" stroke="#94a3b8"/>
+<text x="482.0" y="381" text-anchor="middle" class="axis">W21</text>
+<line x1="583.5" y1="362" x2="583.5" y2="367" stroke="#94a3b8"/>
+<text x="583.5" y="381" text-anchor="middle" class="axis">W24</text>
+<line x1="685.0" y1="362" x2="685.0" y2="367" stroke="#94a3b8"/>
+<text x="685.0" y="381" text-anchor="middle" class="axis">W30</text>
+<text x="685.0" y="394" text-anchor="middle" class="axis">(3-tier)</text>
+<polyline fill="none" stroke="#0284c7" stroke-width="2.8" points="76.0,239.6 177.5,246.3 279.0,166.7 380.5,153.5 482.0,144.8 583.5,138.8 685.0,128.3"/>
+<circle cx="76.0" cy="239.6" r="4.2" fill="#0284c7" stroke="#ffffff" stroke-width="1.5"/>
+<text x="76.0" y="228.6" text-anchor="middle" class="lbl" fill="#0369a1">1513</text>
+<circle cx="177.5" cy="246.3" r="4.2" fill="#0284c7" stroke="#ffffff" stroke-width="1.5"/>
+<text x="177.5" y="264.3" text-anchor="middle" class="lbl" fill="#0369a1">1493</text>
+<circle cx="279.0" cy="166.7" r="4.2" fill="#0284c7" stroke="#ffffff" stroke-width="1.5"/>
+<text x="279.0" y="184.7" text-anchor="middle" class="lbl" fill="#0369a1">1730</text>
+<circle cx="380.5" cy="153.5" r="4.2" fill="#0284c7" stroke="#ffffff" stroke-width="1.5"/>
+<text x="380.5" y="171.5" text-anchor="middle" class="lbl" fill="#0369a1">1769</text>
+<circle cx="482.0" cy="144.8" r="4.2" fill="#0284c7" stroke="#ffffff" stroke-width="1.5"/>
+<text x="482.0" y="162.8" text-anchor="middle" class="lbl" fill="#0369a1">1794</text>
+<circle cx="583.5" cy="138.8" r="4.2" fill="#0284c7" stroke="#ffffff" stroke-width="1.5"/>
+<text x="583.5" y="156.8" text-anchor="middle" class="lbl" fill="#0369a1">1812</text>
+<circle cx="685.0" cy="128.3" r="5.5" fill="#0284c7" stroke="#ffffff" stroke-width="1.5"/>
+<text x="685.0" y="146.3" text-anchor="middle" class="lbl" fill="#0369a1">1843</text>
+<polyline fill="none" stroke="#059669" stroke-width="2.8" points="228.2,145.6 279.0,128.1 339.9,109.4 380.5,114.3 482.0,115.0 583.5,103.9"/>
+<line x1="583.5" y1="103.9" x2="685.0" y2="102.0" stroke="#059669" stroke-width="2.4" stroke-dasharray="4,3"/>
+<circle cx="228.2" cy="145.6" r="4.5" fill="#059669" stroke="#ffffff" stroke-width="1.5"/>
+<text x="220.2" y="133.6" text-anchor="middle" class="lbl" fill="#047857">W14: 1792</text>
+<circle cx="279.0" cy="128.1" r="4.5" fill="#059669" stroke="#ffffff" stroke-width="1.5"/>
+<text x="267.0" y="115.1" text-anchor="middle" class="lbl" fill="#047857">W18: 1844</text>
+<circle cx="339.9" cy="109.4" r="4.5" fill="#059669" stroke="#ffffff" stroke-width="1.5"/>
+<text x="339.9" y="95.4" text-anchor="middle" class="lbl" fill="#047857">W19: 1900</text>
+<circle cx="380.5" cy="114.3" r="4.5" fill="#059669" stroke="#ffffff" stroke-width="1.5"/>
+<text x="392.5" y="100.3" text-anchor="middle" class="lbl" fill="#047857">W20: 1885</text>
+<circle cx="482.0" cy="115.0" r="4.5" fill="#059669" stroke="#ffffff" stroke-width="1.5"/>
+<text x="482.0" y="101.0" text-anchor="middle" class="lbl" fill="#047857">W22: 1883</text>
+<circle cx="583.5" cy="103.9" r="4.5" fill="#059669" stroke="#ffffff" stroke-width="1.5"/>
+<text x="573.5" y="89.9" text-anchor="middle" class="lbl" fill="#047857">W25: 1916</text>
+<circle cx="685.0" cy="102.0" r="5.8" fill="#059669" stroke="#ffffff" stroke-width="1.8"/>
+<text x="679.0" y="90.0" text-anchor="middle" class="lbl" fill="#047857">W31*: 1921</text>
+<rect x="88" y="72" width="250" height="46" rx="6" fill="#f8fafc" stroke="#e2e8f0"/>
+<line x1="98" y1="88" x2="122" y2="88" stroke="#059669" stroke-width="2.8"/>
+<circle cx="110" cy="88" r="3.5" fill="#059669"/>
+<text x="130" y="92" class="lbl" fill="#0f172a">Search (--bot search, 18–114 ms/t)</text>
+<line x1="98" y1="106" x2="122" y2="106" stroke="#0284c7" stroke-width="2.8"/>
+<circle cx="110" cy="106" r="3.5" fill="#0284c7"/>
+<text x="130" y="110" class="lbl" fill="#0f172a">Zero-Search Pure (5.5–9.2 ms/t)</text>
+<text x="76" y="410" class="sub">*W31 Search = w31_search on Compact 6pl (1990.2, #1) + bit-identical w25_search on Std 18pl (1984.4, #1) &amp; Large 24pl (1789.7).</text>
+</svg>
