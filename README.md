@@ -65,14 +65,28 @@ pytest -q tests/test_galcon.py       # 60 passed, 1 skipped (DirectML test skipp
 ## Common Commands
 
 ```bash
-# Play through Phil Hassey's gbots CLI (default auto-routed Search or 3-tier Zero-Search Pure)
-./gbots pipe -exec "python3 -m galcon.gbots_client --bot search"
-./gbots pipe -exec "python3 -m galcon.gbots_client --bot transformer"
+# Play through Phil Hassey's gbots CLI — pick any difficulty preset:
+./gbots pipe -exec "python3 -m galcon.gbots_client --bot random"  # Sandbox (~590 Elo, great for first games)
+./gbots pipe -exec "python3 -m galcon.gbots_client --bot easy"    # Classic heuristic (1200 Elo)
+./gbots pipe -exec "python3 -m galcon.gbots_client --bot medium"  # Gen 3 neural (~1513 Elo)
+./gbots pipe -exec "python3 -m galcon.gbots_client --bot hard"    # Zero-search Gen 5 w30_pure (~1843 Elo, 6–9 ms/t)
+./gbots pipe -exec "python3 -m galcon.gbots_client --bot expert"  # Full Search Gen 5 w31_search (~1921 Elo)
 
-# Play with a single generalist checkpoint (no map-size routing)
+# Or use a single generalist checkpoint directly (no map-size routing):
 ./gbots pipe -exec "python3 -m galcon.gbots_client --bot search --checkpoint checkpoints/galcon_gen5_w24.pt"
 ./gbots pipe -exec "python3 -m galcon.gbots_client --bot transformer --checkpoint checkpoints/galcon_gen5_w24_pure.pt"
+```
 
+```python
+# Direct Python import (works from any working directory after `pip install -e .`):
+from galcon import GalconSim, load_bot
+
+bot = load_bot("easy")   # "random", "easy", "medium", "hard"/"pure", "expert"/"search"
+sim = GalconSim.create(seed=42, num_planets=18)
+orders = bot(sim, player=1)
+```
+
+```bash
 # Paired low-noise promotion gate (candidate vs. baseline on identical seeds/seats with 95% CI & disk cache)
 python3 -m galcon.gate --arena compact6 \
   --baseline "search:checkpoints/galcon_gen5_w24.pt" \
