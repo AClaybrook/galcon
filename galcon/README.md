@@ -1,6 +1,6 @@
 # Galcon AI Wave 33 — Large 24pl Search Loss Autopsy, Opt-In Large-Map Guard/Minimax Plumbing, & 96-Game Paired Ceiling Confirmation (Defaults Unchanged: `w31_search` & `w30_pure`)
 
-A competitive, self-contained Galcon AI stack featuring our **Gen 5 Edge-Gated Residual-Edge WDL Transformer** ([`galcon/gen5_model.py`](gen5_model.py), `2.93M` params + fused TorchScript [`FastGen5Infer`](gen5_model.py)), **`esparano`'s real Galcon 2 C++ multi-ship physics simulator** ([`galcon/sim_core.cpp`](sim_core.cpp)), Phil Hassey's official **`gbots`** protocol, and zero-copy head-to-head benchmarking against Evan Sparano's (`esparano/GalconModVault`) unmodified Lua tournament bots (`Sparky v1.6`, `Waffle3z-GA / bots_waffle3z_optimized`, & `EsparanBot v0.2`) via [`galcon/lua_bridge.py`](lua_bridge.py).
+A competitive, self-contained Galcon AI stack featuring our **Gen 5 Edge-Gated Residual-Edge WDL Transformer** ([`galcon/gen5_model.py`](gen5_model.py), `2.93M` params + fused TorchScript [`FastGen5Infer`](gen5_model.py)), **`esparano`'s real Galcon 2 C++ multi-ship physics simulator** ([`galcon/sim_core.cpp`](sim_core.cpp)), Phil Hassey's official **`gbots`** protocol, and zero-copy head-to-head benchmarking against `esparano/GalconModVault`'s unmodified Lua tournament bots (`Sparky v1.6`, `Waffle3z-GA / bots_waffle3z_optimized`, & `EsparanBot v0.2`) via [`galcon/lua_bridge.py`](lua_bridge.py).
 
 ## Wave 33 — Large 24pl Search Loss Autopsy, Opt-In Large-Map Search Knobs, & 96-Game Out-of-Sample Study (NOT Promoted; Plumbing Landed, Gen 5 CPU Capstone)
 - **Large 24pl Loss Autopsy (`w24.pt` vs. Sparky v1.6 on `560×340` 24pl maps):**
@@ -255,7 +255,7 @@ A competitive, self-contained Galcon AI stack featuring our **Gen 5 Edge-Gated R
 
 ## Unified Real-C++ Cross-Bot Bradley-Terry Elo Leaderboards (3,976 Games · 21/22 Bots · Overall + Per-Map-Size)
 
-To put **all** model generations (`Gen 3` → `Wave 31`, Pure & Search), built-in heuristics (`Random`, `Classic`, `Macro`, `Rusher`, `Tactical`), unmodified Lua tournament bosses (`Sparky v1.6`, `Waffle3z-GA`, `EsparanBot v0.2`), and future external bots (`esparano/LightZero` checkpoints via `py:mod:factory`) on **one shared leaderboard system**, [`galcon/elo_rating.py`](elo_rating.py) + [`galcon/tournament.py`](tournament.py) use **Evan Sparano's exact Bradley-Terry MLE solver** (`esparano/LightZero` `lzero/worker/elo_rating.py` — vectorized damped Newton-Raphson, played-edge prior `prior_draws=0.1`, `l2_reg=1e-4`, and analytical Laplace `±Std`) on **Evan's real Galcon 2 C++ simulator** ([`galcon/sim_core.cpp`](sim_core.cpp)).
+To put **all** model generations (`Gen 3` → `Wave 31`, Pure & Search), built-in heuristics (`Random`, `Classic`, `Macro`, `Rusher`, `Tactical`), unmodified Lua tournament bosses (`Sparky v1.6`, `Waffle3z-GA`, `EsparanBot v0.2`), and future external bots (`esparano/LightZero` checkpoints via `py:mod:factory`) on **one shared leaderboard system**, [`galcon/elo_rating.py`](elo_rating.py) + [`galcon/tournament.py`](tournament.py) use **`esparano`'s exact Bradley-Terry MLE solver** (`esparano/LightZero` `lzero/worker/elo_rating.py` — vectorized damped Newton-Raphson, played-edge prior `prior_draws=0.1`, `l2_reg=1e-4`, and analytical Laplace `±Std`) on **`esparano`'s real Galcon 2 C++ simulator** ([`galcon/sim_core.cpp`](sim_core.cpp)).
 
 Each map size has its own dedicated JSON ladder (`Compact 6pl`, `Standard 18pl`, `Large 24pl`), aggregated equal-weight into an **Overall Cross-Map Leaderboard**:
 
@@ -288,7 +288,7 @@ Each map size has its own dedicated JSON ladder (`Compact 6pl`, `Standard 18pl`,
 
 > **Note on `w31_search`:** `w31_search` differs from `w25_search` strictly on Compact `<=10pl` (`1990.2` BT Elo, `#1` of 22; `+44.2 ± 38.5` Elo over 480 paired games) and runs bit-identical `w24.pt` on Standard 18pl (`1984.4`) & Large 24pl (`1789.7`), giving an effective 3-size mean of **`1921.4` BT Elo** without introducing duplicate twins on the Standard/Large ladders.
 
-### Compact 6pl (200×200 · Evan LightZero Geometry · 98 Pairs / 1,568 Games · [`galcon_ladder_compact6.json`](../docs/galcon_ladder_compact6.json))
+### Compact 6pl (200×200 · `esparano` LightZero Geometry · 98 Pairs / 1,568 Games · [`galcon_ladder_compact6.json`](../docs/galcon_ladder_compact6.json))
 
 | Rank | Bot | Elo (`bot:classic=1200`) | ±Std | vs `bot:random` (0) | Games | W-D-L | Score% | Mean ms |
 |---:|---|---:|---:|---:|---:|:---:|---:|---:|
@@ -380,7 +380,7 @@ python3 -m galcon.tournament --combine \
   --anchor bot:classic --anchor-elo 1200 --secondary-anchor bot:random --secondary-anchor-elo 0
 
 # Add a new bot/checkpoint cleanly via catch-up Swiss on any map size (--arena compact6|standard18|large24):
-python3 -m galcon.tournament --resume --arena compact6 --bots evan_sez=py:my_adapter:make_bot \
+python3 -m galcon.tournament --resume --arena compact6 --bots esparano_sez=py:my_adapter:make_bot \
   --state docs/galcon_ladder_compact6.json --games-per-pair 16 --rounds 7 --workers 14
 ```
 

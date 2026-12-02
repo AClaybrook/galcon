@@ -1,4 +1,4 @@
-"""Unified cross-bot Bradley-Terry Elo tournament & ladder on Evan's C++ Galcon 2 physics.
+"""Unified cross-bot Bradley-Terry Elo tournament & ladder on esparano's C++ Galcon 2 physics.
 
 Allows rating heuristics (``random``, ``classic``, ``macro``, ``rusher``, ``tactical``),
 unmodified Lua tournament bots (``Sparky v1.6``, ``Waffle3z-GA``, ``EsparanBot v0.2``),
@@ -1076,7 +1076,7 @@ def run_tournament(args: argparse.Namespace) -> Optional[EloLadder]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="Unified cross-bot Bradley-Terry Elo tournament on Evan's C++ Galcon 2 physics."
+        description="Unified cross-bot Bradley-Terry Elo tournament on esparano's C++ Galcon 2 physics."
     )
     p.add_argument(
         "--preset",

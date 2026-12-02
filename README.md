@@ -2,7 +2,7 @@
 
 A competitive, CPU-runnable Galcon 2 AI stack featuring:
 
-- **Evan Sparano's real Galcon 2 C++ multi-ship physics** (`galcon/sim_core.cpp`, auto-compiled via ctypes) with native `/SEND` and mid-flight `/REDIR` support.
+- **`esparano`'s real Galcon 2 C++ multi-ship physics** (`galcon/sim_core.cpp`, auto-compiled via ctypes) with native `/SEND` and mid-flight `/REDIR` support.
 - **Gen 5 Edge-Gated Residual-Edge WDL Transformer** (`galcon/gen5_model.py`, `2.93M` params + fused TorchScript `FastGen5Infer`), operating on exact `1×` canonical-D4 planet/timeline/edge representations (`feature_version=2..4`).
 - **Opponent-adaptive multi-ply Search (`Guard75-Minimax80`) & Zero-Search Pure agents** (`galcon/transformer_bot.py`) with drop-in Phil Hassey `gbots pipe` wire-protocol support (`galcon/gbots_client.py`).
 - **3,976-game cross-map Bradley-Terry Elo ladders** (`galcon/tournament.py`, `galcon/elo_rating.py`) and paired low-noise promotion gates (`galcon/gate.py`) benchmarked head-to-head against unmodified Lua tournament bots from `esparano/GalconModVault` (`Sparky v1.6`, `Waffle3z-GA`, and `EsparanBot v0.2`).
