@@ -208,7 +208,7 @@ def test_gbots_wire_protocol_roundtrip(tmp_path: Path):
             "/SET\tYOU\t10",
             "/SET\tSTATE\tPLAY",
             "/USER\t10\tOurBot\t38bdf8\t1\t0",
-            "/USER\t20\tEvanBot\tf87171\t2\t0",
+            "/USER\t20\tOpponentBot\tf87171\t2\t0",
             "/PLANET\t1\t10\t100.0\t50.0\t120.0\t100.0\t28.0",
             "/PLANET\t2\t20\t100.0\t350.0\t120.0\t100.0\t28.0",
             "/PLANET\t3\t0\t15.0\t140.0\t120.0\t80.0\t24.0",

@@ -697,7 +697,7 @@ class GalconPassBot:
 
 
 class GalconRandomBot:
-    """Stochastic random-send baseline matching Evan's LightZero random anchor.
+    """Stochastic random-send baseline matching esparano's LightZero random anchor.
 
     Deterministically seeds its per-game RNG on tick 0 (or first call) from map
     geometry + seat + ``seed`` so paired seat-swap games and ``--resume`` runs
