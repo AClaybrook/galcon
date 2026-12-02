@@ -1,0 +1,621 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Galcon Gen 5 (Wave 30 / 31) — Interactive Architecture &amp; Block Wiring Diagram</title>
+  <style>
+    :root {
+      --bg: #0b101b;
+      --surface: #121929;
+      --surface-2: #182236;
+      --border: #26334d;
+      --fg: #e8eefc;
+      --muted: #93a4c7;
+      --primary: #4f8cff;
+      --primary-fg: #ffffff;
+      --success: #34d399;
+      --warning: #fbbf24;
+      --error: #f87171;
+      --chart-1: #38bdf8;
+      --chart-2: #a78bfa;
+      --chart-3: #2dd4bf;
+      --chart-4: #f472b6;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    }
+    [data-theme="light"] {
+      --bg: #f6f8fc;
+      --surface: #ffffff;
+      --surface-2: #eef2fa;
+      --border: #d5dfef;
+      --fg: #0f172a;
+      --muted: #475569;
+      --primary: #2563eb;
+      --primary-fg: #ffffff;
+      --success: #059669;
+      --warning: #d97706;
+      --error: #dc2626;
+      --chart-1: #0284c7;
+      --chart-2: #7c3aed;
+      --chart-3: #0d9488;
+      --chart-4: #db2777;
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 16px 40px;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+      line-height: 1.5;
+    }
+    .container {
+      max-width: 1060px;
+      margin: 0 auto;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    h1 {
+      margin: 0 0 4px;
+      font-size: 1.35rem;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+    }
+    .subtitle {
+      margin: 0;
+      font-size: 0.875rem;
+      color: var(--muted);
+    }
+    .subtitle a {
+      color: var(--primary);
+      text-decoration: none;
+    }
+    .subtitle a:hover { text-decoration: underline; }
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--fg);
+      border-radius: 7px;
+      padding: 6px 11px;
+      font-size: 0.8rem;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, color 0.15s;
+    }
+    .btn:hover { background: var(--surface-2); border-color: var(--primary); }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-2);
+    }
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .tab-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      border-radius: 7px;
+      padding: 6px 11px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, color 0.15s, border-color 0.15s;
+    }
+    .tab-btn:hover { color: var(--fg); border-color: var(--primary); }
+    .tab-btn.active {
+      background: var(--primary);
+      color: var(--primary-fg);
+      border-color: var(--primary);
+    }
+    .pill {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.76rem;
+      color: var(--muted);
+      padding: 4px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+    }
+    .diagram-wrap {
+      padding: 16px 14px 8px;
+      overflow-x: auto;
+    }
+    .diagram-wrap svg {
+      width: 100%;
+      min-width: 740px;
+      height: auto;
+      display: block;
+    }
+    .block-node { cursor: pointer; transition: filter 0.15s; }
+    .block-node:hover { filter: brightness(1.1); }
+    .block-node.selected rect.box { stroke-width: 2.6; }
+    .wire { fill: none; stroke-width: 1.65; transition: opacity 0.15s, stroke-width 0.15s; }
+    .wire.dim { opacity: 0.16; }
+    .wire.hi { stroke-width: 2.7; opacity: 1; }
+    .inspector {
+      margin: 8px 16px 16px;
+      padding: 12px 14px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+    }
+    .insp-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 4px;
+    }
+    .insp-title {
+      font-size: 0.9rem;
+      font-weight: 700;
+    }
+    .insp-shape {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.8rem;
+      color: var(--primary);
+      font-weight: 600;
+    }
+    .insp-desc {
+      margin: 0;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+    .insp-link {
+      display: inline-block;
+      margin-top: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.76rem;
+      color: var(--primary);
+      text-decoration: none;
+    }
+    .insp-link:hover { text-decoration: underline; }
+    .specs-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+      margin-top: 16px;
+    }
+    .spec-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .spec-label {
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+    .spec-val {
+      font-size: 0.92rem;
+      font-weight: 700;
+      margin-bottom: 3px;
+    }
+    .spec-sub {
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    footer {
+      margin-top: 18px;
+      font-size: 0.78rem;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    footer a { color: var(--primary); text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Galcon Gen 5 (Wave 30 / 31) — Bot Architecture &amp; Block Wiring</h1>
+        <p class="subtitle">
+          Interactive schematic of <a href="https://github.com/AClaybrook/galcon/blob/main/galcon/gen5_model.py" target="_blank" rel="noopener">GalconGen5Transformer</a>,
+          3-tier Pure routing (<code>w30_pure</code>), batched C++ lookahead (<code>w31_search</code>), and structural diff vs. <code>wafflenn</code>.
+        </p>
+      </div>
+      <div class="header-actions">
+        <button class="btn" onclick="downloadSvg()" title="Save the currently visible diagram as a crisp SVG file">Download SVG</button>
+        <button class="btn" id="theme-btn" onclick="toggleTheme()">Light mode</button>
+      </div>
+    </header>
+
+    <div class="panel">
+      <div class="toolbar">
+        <div class="tabs" role="tablist">
+          <button id="tab-model" class="tab-btn active" onclick="showTab('model')">1. Gen 5 Neural Wiring</button>
+          <button id="tab-block" class="tab-btn" onclick="showTab('block')">2. Inside 1 Layer (×6)</button>
+          <button id="tab-routing" class="tab-btn" onclick="showTab('routing')">3. Wave 30/31 Routing &amp; Search</button>
+          <button id="tab-compare" class="tab-btn" onclick="showTab('compare')">4. Ours vs. WaffleNN</button>
+        </div>
+        <span class="pill">2.96M params · D=192 · 6L · 6H · De=24</span>
+      </div>
+
+      <div id="diagram-wrap" class="diagram-wrap"></div>
+
+      <div class="inspector">
+        <div class="insp-head">
+          <span id="insp-title" class="insp-title">Click any block to inspect tensor shapes &amp; wiring</span>
+          <span id="insp-shape" class="insp-shape"></span>
+        </div>
+        <p id="insp-desc" class="insp-desc"></p>
+        <a id="insp-link" class="insp-link" href="#" target="_blank" rel="noopener" style="display:none;"></a>
+      </div>
+    </div>
+
+    <div class="specs-grid">
+      <div class="spec-card">
+        <div class="spec-label">w30_pure (Standard 11–21p)</div>
+        <div class="spec-val">2,960,910 params · fv=4</div>
+        <div class="spec-sub"><code>planet_dim=28</code>, <code>edge_dim=16</code>, <code>ms_coord=True</code>, ~6–13 ms/tick zero-search.</div>
+      </div>
+      <div class="spec-card">
+        <div class="spec-label">w28_pure_lg (Large ≥22p)</div>
+        <div class="spec-val">2,931,246 params · fv=2</div>
+        <div class="spec-sub"><code>planet_dim=22</code>, <code>edge_dim=12</code> (20-tick timeline horizon; auto-routed on 26p).</div>
+      </div>
+      <div class="spec-card">
+        <div class="spec-label">w29_pure_c6 (Compact ≤10p)</div>
+        <div class="spec-val">2,932,398 params · fv=3</div>
+        <div class="spec-sub"><code>planet_dim=28</code>, <code>edge_dim=12</code>. Used in <code>w30_pure</code> and <code>w31_search</code> policy replace.</div>
+      </div>
+      <div class="spec-card">
+        <div class="spec-label">w31_search (Batched 1-Ply)</div>
+        <div class="spec-val">w24.pt + FastGalconCppSim</div>
+        <div class="spec-sub">Rolls out ~16–32 candidate action bundles in C++ and selects argmax 3-class WDL value.</div>
+      </div>
+    </div>
+
+    <footer>
+      <span>Tip: click any block in the schematic to highlight its incoming/outgoing wires.</span>
+      <a href="https://github.com/AClaybrook/galcon" target="_blank" rel="noopener">github.com/AClaybrook/galcon</a>
+    </footer>
+  </div>
+
+  <script>
+    const REPO = "https://github.com/AClaybrook/galcon/blob/main";
+
+    const INFO = {
+      d4: {
+        title: "D4 Canonicalization & Feature Extraction",
+        shape: "N ≤ 32 planets · F fleets",
+        desc: "Maps coordinates into a unique canonical D4 octant (exact 8× rotation/mirror invariance in a single 1× forward pass). Splits state into planet features, 20-tick arrival histograms, pairwise edges, and separate fleet redirect features.",
+        file: "galcon/transformer_bot.py#L108-L120"
+      },
+      tl: {
+        title: "Temporal Timeline Conv1d (timeline_conv)",
+        shape: "(N, 20, 8) → (N, 192)",
+        desc: "2× Conv1d (8→64→64, kernel=3, SiLU) over each planet's exact 20-tick (5.0s) ship arrival timeline, followed by [mean, max, final-tick] concatenation → 192-d temporal summary. Fleets with ETA > 20 ticks only appear in v3/v4 overflow buckets.",
+        file: "galcon/gen5_model.py#L173-L179"
+      },
+      node_in: {
+        title: "Planet Node Encoder (node_in)",
+        shape: "(N, 28+192) → x₀ (N, 192)",
+        desc: "Concatenates per-planet features (28d in v3/v4 with long-range arrival overflow buckets; 22d in v2) with the 192d timeline pool. Projects via Linear→LayerNorm→SiLU→Linear into d_model=192.",
+        file: "galcon/gen5_model.py#L180-L185"
+      },
+      edge_in: {
+        title: "Pairwise Edge Encoder (edge_in)",
+        shape: "(N, N, 16) → e₀ (N, N, 24)",
+        desc: "Encodes every directed planet pair (i→j): ETA, ROI, distance, and in v4 (w30_pure_std) 4 full-horizon in-flight & exact-coverage features. Projects to edge_hidden=24.",
+        file: "galcon/gen5_model.py#L186-L191"
+      },
+      backbone: {
+        title: "6× EdgeGatedTransformerBlock (Dual Node + Edge Track)",
+        shape: "h (N, 192) & e₆ (N, N, 24)",
+        desc: "Planet-only self-attention (6 layers, 6 heads × 32d, SwiGLU dim_ff=384) with edge-biased attention, edge-conditioned value messages, and a residual pairwise edge track updated every layer. Flying fleets are NOT tokens here.",
+        file: "galcon/gen5_model.py#L47-L123"
+      },
+      ms_head: {
+        title: "Native Multi-Send Head + ms_coord (predict_multi_send)",
+        shape: "(N, N) logits + fracs → /SEND",
+        desc: "Fuses ms_src(h_i) + ms_dst(h_j) + ms_edge(e₆) + raw edge skip. In w30_pure (v4), adds zero-init Row-Max (outgoing budget) & Col-Max (target competition) cross-edge coordination before emitting send logit & ship fraction per pair.",
+        file: "galcon/gen5_model.py#L319-L351"
+      },
+      wdl_head: {
+        title: "Multi-Query Attention Pool + WDL Value Head (val_wdl_head)",
+        shape: "(B, 3) [P_loss, P_draw, P_win]",
+        desc: "4 learned global query tokens attend over h (4×192d), concatenated with valid-planet mean pool (192d) → MLP (960→192→96→3). Scalar value V = P_win − P_loss − c·P_draw drives w31_search lookahead.",
+        file: "galcon/gen5_model.py#L290-L317"
+      },
+      redir_head: {
+        title: "Post-Backbone Redirect Head (predict_redir_logits)",
+        shape: "(F, N) logits → /REDIR",
+        desc: "Runs AFTER the 6-layer planet backbone: combines h[cur_dst] + h[cand_dst] + redir_feats (F, N, 10) via a shallow 1-hidden MLP. Because fleets never self-attend or coordinate with planets, Pure emits only ~7–14 redirects/game.",
+        file: "galcon/gen5_model.py#L357-L374"
+      },
+      aux_head: {
+        title: "Aux t+10 World-Model Head (train-only)",
+        shape: "(N, 4) [own_3, log_ships]",
+        desc: "Predicts each planet's ownership & log-ships 10 ticks ahead during training to ground backbone representations; unused at inference.",
+        file: "galcon/gen5_model.py#L245-L250"
+      },
+      b_ln1: { title: "Pre-Norm 1 + QKV Projection", shape: "(B, N, 192) → 3×(B, 6, N, 32)", desc: "LayerNorm followed by fused QKV projection split into 6 heads × 32 dim.", file: "galcon/gen5_model.py#L98-L102" },
+      b_attn: { title: "Edge-Biased Multi-Head Attention", shape: "(B, 6, N, N)", desc: "Computes Q·Kᵀ/√32 + Linear(e→6), masks padded planets, and applies softmax attention weights across planets.", file: "galcon/gen5_model.py#L104-L108" },
+      b_node_v: { title: "Node Value Context (out_proj)", shape: "(B, N, 192)", desc: "Standard attention-weighted sum over planet V vectors projected back to d_model=192.", file: "galcon/gen5_model.py#L110" },
+      b_edge_v: { title: "Edge-Conditioned Message (edge_val → edge_msg_out)", shape: "(B, N, 6×24) → (B, N, 192)", desc: "Projects pairwise edges e→ev(24d), aggregates per head via AVX2 batched GEMM (attn @ ev), and adds tactical pairwise messages into the node residual stream.", file: "galcon/gen5_model.py#L111-L116" },
+      b_ffn: { title: "Pre-Norm SwiGLU FFN (norm2 + ffn)", shape: "192 → 384×2 → 192", desc: "w_down(SiLU(gate) * up) gated feed-forward block with residual connection.", file: "galcon/gen5_model.py#L36-L44" },
+      b_eupd: { title: "Residual Pairwise Edge Track Update", shape: "e_ij (B, N, N, 24)", desc: "e_ij ← e_ij + MLP(LayerNorm(e_ij) + W_s(x_i) + W_d(x_j)). Lets 2-hop pincer, supply-chain, and rescue interactions propagate across all 6 layers.", file: "galcon/gen5_model.py#L121-L122" },
+      r_state: { title: "GalconSim State (4 Hz tick)", shape: "N planets, F fleets", desc: "At each 0.25s decision tick, routes by planet count N to the matching specialist checkpoint tier.", file: "galcon/gbots_client.py#L362-L379" },
+      r_c6: { title: "Compact Tier (N ≤ 10): w29_pure_c6.pt", shape: "fv=3 · 2.93M params", desc: "Specialized for tight 6–10p maps. Used as Pure bot in w30_pure and as policy-replace proposal generator in w31_search.", file: "galcon/gbots_client.py#L243" },
+      r_std: { title: "Standard Tier (11 ≤ N ≤ 21): w30_pure.pt", shape: "fv=4 + ms_coord · 2.96M", desc: "Our strongest Pure checkpoint (full-horizon edge coverage + cross-edge coordination). Scored +101 Elo higher than w28_pure_lg when forced on 26p Redir-ON.", file: "galcon/gbots_client.py#L244" },
+      r_lg: { title: "Large Tier (N ≥ 22): w28_pure_lg.pt", shape: "fv=2 (H=20) · 2.93M", desc: "Auto-routed on 26p inside w30_pure. Trained on 24p 560×340 with v2 features (20-tick timeline cutoff), which helps Redir-OFF macro (+107 Elo over w30_pure_std) but lags w30_pure_std on 26p Redir-ON.", file: "galcon/gbots_client.py#L245" },
+      r_search: { title: "w31_search Lookahead (w24.pt + FastGalconCppSim)", shape: "1 batched leaf eval (~35–155ms)", desc: "Generates ~16–32 candidate action bundles (threshold sweeps, fraction scales, planet flips, rush guards, smart redirects), rolls them forward in C++, and picks argmax neural WDL value.", file: "galcon/gbots_client.py#L362-L370" },
+      cmp_ours: { title: "Our Gen 5 Architecture (Planet-Centric)", shape: "N tokens · ~2.96M params", desc: "Deep 6-layer edge-gated graph transformer over planets only. Excels at macro/value & Redir-OFF (beats wafflenn_main 75% on 16p, 58% on 26p), but compresses fleets into histograms and bolts /REDIR onto the end.", file: "galcon/gen5_model.py#L126-L146" },
+      cmp_waffle: { title: "WaffleNN reach6+opl1 (Joint Planet+Fleet)", shape: "P+F tokens · 2L · D=96 · 772 KB", desc: "Much smaller (2 layers, D=96), but feeds every own & enemy flying fleet as a token with reverse-Dijkstra multi-hop reachability, selects target→(planets + fleets jointly), and swaps a dedicated 10s opening net (opl1).", file: "" }
+    };
+
+    function box(id, x, y, w, h, title, sub, accentVar, dashed=false) {
+      return `
+        <g class="block-node" data-id="${id}" onclick="selectNode('${id}')">
+          <rect class="box" x="${x}" y="${y}" width="${w}" height="${h}" rx="7"
+            fill="var(--surface)" stroke="${accentVar}" stroke-width="1.65" ${dashed ? 'stroke-dasharray="4 3"' : ''}/>
+          <rect x="${x}" y="${y}" width="5" height="${h}" rx="2" fill="${accentVar}"/>
+          <text x="${x + 13}" y="${y + (sub ? h/2 - 3 : h/2 + 4)}" fill="var(--fg)" font-size="11.5" font-weight="600">${title}</text>
+          ${sub ? `<text x="${x + 13}" y="${y + h/2 + 12}" fill="var(--muted)" font-size="10.2" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">${sub}</text>` : ''}
+        </g>`;
+    }
+
+    function defs() {
+      return `
+        <defs>
+          <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--muted)" />
+          </marker>
+          <marker id="arr-p" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--primary)" />
+          </marker>
+          <marker id="arr-w" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--warning)" />
+          </marker>
+          <marker id="arr-c2" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--chart-2)" />
+          </marker>
+        </defs>`;
+    }
+
+    function wire(from, to, d, color="var(--muted)", marker="url(#arr)", dashed=false) {
+      return `<path class="wire" data-from="${from}" data-to="${to}" d="${d}" stroke="${color}" marker-end="${marker}" ${dashed ? 'stroke-dasharray="4 3"' : ''}/>`;
+    }
+
+    const SVGS = {
+      model: `
+        <svg id="active-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 330">
+          ${defs()}
+          <text x="14" y="16" fill="var(--muted)" font-size="10.5" font-weight="600">STATE &amp; FEATURES</text>
+          <text x="214" y="16" fill="var(--muted)" font-size="10.5" font-weight="600">ENCODERS</text>
+          <text x="444" y="16" fill="var(--muted)" font-size="10.5" font-weight="600">DUAL-TRACK BACKBONE</text>
+          <text x="676" y="16" fill="var(--muted)" font-size="10.5" font-weight="600">OUTPUT HEADS</text>
+
+          ${wire("d4", "tl", "M 178 72 L 210 58")}
+          ${wire("d4", "node_in", "M 178 96 L 210 132")}
+          ${wire("tl", "node_in", "M 308 82 L 308 106")}
+          ${wire("d4", "edge_in", "M 178 135 L 210 218")}
+          ${wire("node_in", "backbone", "M 406 136 L 440 136", "var(--primary)", "url(#arr-p)")}
+          ${wire("edge_in", "backbone", "M 406 218 L 440 198", "var(--chart-2)", "url(#arr-c2)")}
+          ${wire("edge_in", "ms_head", "M 308 248 L 308 272 L 656 272 L 656 80 L 672 80", "var(--chart-2)", "url(#arr-c2)", true)}
+          ${wire("backbone", "ms_head", "M 634 115 L 652 115 L 652 62 L 672 62", "var(--primary)", "url(#arr-p)")}
+          ${wire("backbone", "wdl_head", "M 634 150 L 672 150", "var(--primary)", "url(#arr-p)")}
+          ${wire("backbone", "redir_head", "M 634 185 L 652 185 L 652 224 L 672 224", "var(--warning)", "url(#arr-w)")}
+          ${wire("backbone", "aux_head", "M 634 210 L 644 210 L 644 295 L 672 295", "var(--muted)", "url(#arr)", true)}
+          ${wire("d4", "redir_head", "M 95 162 L 95 308 L 620 308 L 620 242 L 672 242", "var(--warning)", "url(#arr-w)", true)}
+          <text x="190" y="302" fill="var(--warning)" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">redir_feats (F, N, 10) bypasses Transformer</text>
+
+          ${box("d4", 12, 52, 166, 110, "D4 Canonicalize", "N≤32 planets, F fleets", "var(--chart-1)")}
+          ${box("tl", 212, 32, 194, 50, "Timeline Conv1d (×2)", "(N,20,8)→pool 192d", "var(--chart-3)")}
+          ${box("node_in", 212, 108, 194, 56, "Node Encoder", "cat(28+192)→x₀(N,192)", "var(--primary)")}
+          ${box("edge_in", 212, 192, 194, 56, "Edge Encoder", "(N,N,16)→e₀(N,N,24)", "var(--chart-2)")}
+
+          ${box("backbone", 442, 86, 192, 140, "6× EdgeGatedBlock", "h(N,192) + e₆(N,N,24)", "var(--primary)")}
+          <text x="456" y="188" fill="var(--muted)" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">6H×32d · SwiGLU 384</text>
+          <text x="456" y="204" fill="var(--muted)" font-size="10" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">Planet tokens only</text>
+
+          ${box("ms_head", 674, 34, 232, 66, "Multi-Send + ms_coord", "(N,N) logits,frac → /SEND", "var(--success)")}
+          ${box("wdl_head", 674, 116, 232, 66, "4-Query Pool + WDL", "[L,D,W] → V (for Search)", "var(--chart-4)")}
+          ${box("redir_head", 674, 198, 232, 62, "Post-Backbone /REDIR", "h_cur+h_dst+rf → (F,N)", "var(--warning)")}
+          ${box("aux_head", 674, 274, 232, 44, "Aux t+10 World Model", "train-only (N,4)", "var(--muted)", true)}
+        </svg>`,
+
+      block: `
+        <svg id="active-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 320">
+          ${defs()}
+          <text x="16" y="18" fill="var(--muted)" font-size="10.5" font-weight="600">INSIDE ONE EdgeGatedTransformerBlock (REPEATED ×6 WITH DUAL RESIDUAL TRACKS)</text>
+          <text x="16" y="96" fill="var(--primary)" font-size="11" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">x (N,192)</text>
+          <text x="16" y="256" fill="var(--chart-2)" font-size="11" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">e (N,N,24)</text>
+
+          ${wire("b_ln1", "b_ffn", "M 86 92 L 106 92 L 106 42 L 560 42 L 560 92", "var(--primary)", "url(#arr-p)", true)}
+          ${wire("b_ffn", "b_ffn", "M 578 92 L 578 42 L 850 42 L 850 92", "var(--primary)", "url(#arr-p)", true)}
+          ${wire("b_ln1", "b_attn", "M 86 92 L 116 92", "var(--primary)", "url(#arr-p)")}
+          ${wire("b_ln1", "b_attn", "M 218 92 L 246 92", "var(--primary)", "url(#arr-p)")}
+          ${wire("b_attn", "b_node_v", "M 412 82 L 434 74", "var(--primary)", "url(#arr-p)")}
+          ${wire("b_attn", "b_edge_v", "M 412 112 L 434 146", "var(--chart-2)", "url(#arr-c2)")}
+          ${wire("b_node_v", "b_ffn", "M 564 78 L 594 102", "var(--primary)", "url(#arr-p)")}
+          ${wire("b_edge_v", "b_ffn", "M 564 152 L 594 120", "var(--chart-2)", "url(#arr-c2)")}
+          ${wire("b_ffn", "b_ffn", "M 774 110 L 892 110", "var(--primary)", "url(#arr-p)")}
+
+          ${wire("b_eupd", "b_attn", "M 92 252 L 326 252 L 326 126", "var(--chart-2)", "url(#arr-c2)")}
+          ${wire("b_eupd", "b_edge_v", "M 326 252 L 498 252 L 498 182", "var(--chart-2)", "url(#arr-c2)")}
+          ${wire("b_eupd", "b_eupd", "M 498 252 L 594 252", "var(--chart-2)", "url(#arr-c2)")}
+          ${wire("b_ffn", "b_eupd", "M 684 146 L 684 220", "var(--primary)", "url(#arr-p)")}
+          ${wire("b_eupd", "b_eupd", "M 808 252 L 892 252", "var(--chart-2)", "url(#arr-c2)")}
+
+          <text x="854" y="101" fill="var(--primary)" font-size="11" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">x'</text>
+          <text x="854" y="243" fill="var(--chart-2)" font-size="11" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">e'</text>
+
+          ${box("b_ln1", 118, 66, 100, 52, "LN1 + QKV", "6H × 32d", "var(--primary)")}
+          ${box("b_attn", 248, 62, 164, 62, "Edge-Biased Attn", "QKᵀ/√d + W(e)", "var(--primary)")}
+          ${box("b_node_v", 436, 48, 128, 56, "Node Context", "out_proj(A·V)", "var(--primary)")}
+          ${box("b_edge_v", 436, 124, 128, 56, "Edge Message", "bmm(A, ev(e))", "var(--chart-2)")}
+          ${box("b_ffn", 596, 74, 178, 72, "LN2 + SwiGLU FFN", "192→384×2→192", "var(--chart-4)")}
+          ${box("b_eupd", 596, 222, 212, 62, "Residual Edge Update", "e + MLP(LN(e)+Wₛxᵢ+W_dxⱼ)", "var(--chart-2)")}
+        </svg>`,
+
+      routing: `
+        <svg id="active-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 325">
+          ${defs()}
+          <text x="16" y="18" fill="var(--muted)" font-size="10.5" font-weight="600">PRODUCTION STACK ROUTING: w30_pure (ZERO-SEARCH) vs. w31_search (BATCHED LOOKAHEAD)</text>
+
+          <rect x="12" y="28" width="896" height="148" rx="8" fill="none" stroke="var(--border)" stroke-dasharray="4 3"/>
+          <text x="24" y="46" fill="var(--success)" font-size="11" font-weight="700">w30_pure — 3-Tier Routed Zero-Search (~6–13 ms/tick)</text>
+
+          ${wire("r_state", "r_c6", "M 186 98 L 246 76")}
+          ${wire("r_state", "r_std", "M 186 108 L 246 110")}
+          ${wire("r_state", "r_lg", "M 186 118 L 246 146")}
+          ${wire("r_c6", "ms_head", "M 538 76 L 620 102")}
+          ${wire("r_std", "ms_head", "M 538 110 L 620 110")}
+          ${wire("r_lg", "ms_head", "M 538 146 L 620 118")}
+
+          ${box("r_state", 24, 74, 162, 66, "Live Sim State", "Route by planet N", "var(--chart-1)")}
+          ${box("r_c6", 248, 56, 290, 34, "N ≤ 10 → w29_pure_c6.pt (fv=3)", "", "var(--chart-3)")}
+          ${box("r_std", 248, 94, 290, 34, "11–21 → w30_pure.pt (fv=4+coord)", "", "var(--success)")}
+          ${box("r_lg", 248, 132, 290, 34, "N ≥ 22 → w28_pure_lg.pt (fv=2)", "", "var(--warning)")}
+          ${box("ms_head", 622, 74, 270, 68, "Single 1× Forward Pass", "Multi-Send + Post /REDIR", "var(--success)")}
+
+          <rect x="12" y="188" width="896" height="128" rx="8" fill="none" stroke="var(--border)" stroke-dasharray="4 3"/>
+          <text x="24" y="206" fill="var(--primary)" font-size="11" font-weight="700">w31_search — Routed Batched 1-Ply Lookahead (~35–155 ms/tick)</text>
+
+          ${wire("r_c6", "r_search", "M 218 258 L 254 258", "var(--primary)", "url(#arr-p)")}
+          ${wire("r_search", "wdl_head", "M 588 258 L 622 258", "var(--primary)", "url(#arr-p)")}
+
+          ${box("r_c6", 24, 222, 194, 74, "Policy Proposal", "N≤10: w29_c6 · else w24", "var(--chart-3)")}
+          ${box("r_search", 256, 218, 332, 82, "C++ Rollout Bundle Generator", "Thresholds · Fracs · Flips · Smart /REDIR", "var(--primary)")}
+          ${box("wdl_head", 624, 222, 268, 74, "Batched WDL Leaf Eval", "w24.pt argmax(P_w−P_l−cP_d)", "var(--chart-4)")}
+        </svg>`,
+
+      compare: `
+        <svg id="active-svg" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 315">
+          ${defs()}
+          <text x="16" y="18" fill="var(--muted)" font-size="10.5" font-weight="600">STRUCTURAL COMPARISON: OUR GEN 5 vs. WAFFLENN (reach6+opl1)</text>
+
+          <rect x="12" y="30" width="438" height="274" rx="8" fill="none" stroke="var(--primary)" stroke-opacity="0.5"/>
+          <text x="26" y="52" fill="var(--primary)" font-size="12" font-weight="700">Our Gen 5 (w30_pure_std · 2.96M params)</text>
+          ${box("cmp_ours", 26, 66, 410, 52, "Tokens: Planets Only (N ≤ 32)", "Fleets collapsed into 20-tick planet histograms", "var(--primary)")}
+          ${box("backbone", 26, 128, 410, 52, "Backbone: 6L Edge-Gated Transformer (D=192)", "Deep residual (N×N) edge track + SwiGLU FFN", "var(--chart-2)")}
+          ${box("ms_head", 26, 190, 410, 48, "Action: All Pairs (N×N) Send + Separate /REDIR", "Independent send logits; redirects bolted on after", "var(--warning)")}
+          <text x="26" y="262" fill="var(--success)" font-size="11" font-weight="600">✓ Redir-OFF: Beats wafflenn_main 75% (16p) / 58% (26p)</text>
+          <text x="26" y="282" fill="var(--error)" font-size="11" font-weight="600">✗ Redir-ON: ~7–14 redirs/g vs 50–320 → -780 Elo swing</text>
+
+          <rect x="470" y="30" width="438" height="274" rx="8" fill="none" stroke="var(--success)" stroke-opacity="0.55"/>
+          <text x="484" y="52" fill="var(--success)" font-size="12" font-weight="700">WaffleNN reach6+opl1 (~0.77 MB int8 · 2 nets)</text>
+          ${box("cmp_waffle", 484, 66, 410, 52, "Tokens: Joint Planets + Flying Fleets (P + F)", "Reverse-Dijkstra multi-hop reachability per fleet", "var(--success)")}
+          ${box("cmp_waffle", 484, 128, 410, 52, "Backbone: 2L Pre-Norm Transformer (D=96, 4H)", "Learned dist slopes + fleet↔target attn biases", "var(--chart-3)")}
+          ${box("cmp_waffle", 484, 190, 410, 48, "Action: Pick Target → Joint (Planets + Fleets) Mask", "10s opening net (opl1) + coordinated /SEND &amp; /REDIR", "var(--success)")}
+          <text x="484" y="262" fill="var(--success)" font-size="11" font-weight="600">✓ Redir-ON: #1 on 26p (2253 Elo) &amp; 16p (1700 Elo)</text>
+          <text x="484" y="282" fill="var(--muted)" font-size="11" font-weight="600">• opl1 opening net alone = +96 Elo (ON) / +215 Elo (OFF)</text>
+        </svg>`
+    };
+
+    let currentTab = "model";
+
+    function showTab(name) {
+      currentTab = name;
+      document.getElementById("diagram-wrap").innerHTML = SVGS[name];
+      for (const t of ["model", "block", "routing", "compare"]) {
+        document.getElementById("tab-" + t).classList.toggle("active", t === name);
+      }
+      const defaults = { model: "backbone", block: "b_eupd", routing: "r_std", compare: "cmp_waffle" };
+      selectNode(defaults[name]);
+    }
+
+    function selectNode(id) {
+      const info = INFO[id];
+      if (!info) return;
+      document.getElementById("insp-title").textContent = info.title;
+      document.getElementById("insp-shape").textContent = info.shape;
+      document.getElementById("insp-desc").textContent = info.desc;
+      const link = document.getElementById("insp-link");
+      if (info.file) {
+        link.href = `${REPO}/${info.file}`;
+        link.textContent = `Source: ${info.file} ↗`;
+        link.style.display = "inline-block";
+      } else {
+        link.style.display = "none";
+      }
+      document.querySelectorAll(".block-node").forEach(el => {
+        el.classList.toggle("selected", el.dataset.id === id);
+      });
+      document.querySelectorAll(".wire").forEach(w => {
+        const connected = w.dataset.from === id || w.dataset.to === id;
+        w.classList.toggle("hi", connected);
+        w.classList.toggle("dim", !connected);
+      });
+    }
+
+    function applyTheme(theme) {
+      document.documentElement.setAttribute("data-theme", theme);
+      document.getElementById("theme-btn").textContent = theme === "light" ? "Dark mode" : "Light mode";
+    }
+
+    function toggleTheme() {
+      const cur = document.documentElement.getAttribute("data-theme") || "dark";
+      applyTheme(cur === "light" ? "dark" : "light");
+    }
+
+    function downloadSvg() {
+      const svg = document.getElementById("active-svg");
+      if (!svg) return;
+      const cs = getComputedStyle(document.documentElement);
+      const clone = svg.cloneNode(true);
+      const bgRect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+      bgRect.setAttribute("width", "100%");
+      bgRect.setAttribute("height", "100%");
+      bgRect.setAttribute("fill", cs.getPropertyValue("--bg").trim());
+      clone.insertBefore(bgRect, clone.firstChild);
+      let raw = new XMLSerializer().serializeToString(clone);
+      // Resolve CSS var(--*) tokens to concrete colors so exported SVG renders everywhere
+      raw = raw.replace(/var\((--[a-z0-9-]+)\)/gi, (_, name) => cs.getPropertyValue(name).trim() || "#888");
+      const blob = new Blob([raw], { type: "image/svg+xml;charset=utf-8" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = `galcon_gen5_${currentTab}.svg`;
+      a.click();
+      URL.revokeObjectURL(a.href);
+    }
+
+    if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+      applyTheme("light");
+    } else {
+      applyTheme("dark");
+    }
+    showTab("model");
+  </script>
+</body>
+</html>
