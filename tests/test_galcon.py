@@ -4830,6 +4830,142 @@ def test_g2_calibrated_standard26_and_arena_parity():
             assert abs(os_.fleets[fid].ships - es.fleets[fid].ships) == 0.0
 
 
+def test_galcon_gen6_fleet_transformer_pipeline(tmp_path):
+    """Verify Gen 6 C99<->NumPy reachability parity, mixed-P collation, dual checkpoint, mirror stability, and specs."""
+    import torch
+
+    import galcon.gen6_model as g6m
+    from galcon.gen6_model import (
+        GEN6_GLOB_DIM,
+        GEN6_NUM_PCT_BUCKETS,
+        GEN6_TOKEN_DIM,
+        GalconGen6Agent,
+        build_galcon_gen6_transformer,
+        decode_gen6_orders,
+        extract_gen6_state,
+        load_gen6_checkpoint,
+        save_gen6_checkpoint,
+    )
+    from galcon.gen6_train import _PackedGen6Dataset, _orders_to_gen6_label, _pack_fixed
+    from galcon.sim import GalconSim, RedirOrder, SendOrder, generate_galcon_map
+    from galcon.tournament import build_bot, validate_spec
+
+    # 1. C99 vs pure-NumPy reverse-Dijkstra reachability bit-exact parity on a multi-fleet 26p board
+    p26 = generate_galcon_map(seed=4201, num_planets=26, width=618.0, height=412.0, symmetric=True)
+    sim26 = GalconSim(p26, [], width=618.0, height=412.0, max_ticks=240, allow_redirect=True, use_cpp=True)
+    pids26 = sorted(sim26.planets.keys())
+    p1_home = next(pid for pid in pids26 if sim26.planets[pid].owner == 1)
+    p2_home = next(pid for pid in pids26 if sim26.planets[pid].owner == 2)
+    neut_ids = [pid for pid in pids26 if sim26.planets[pid].owner == 0]
+    sim26.step(
+        {
+            1: [SendOrder(p1_home, neut_ids[0], 30), SendOrder(p1_home, neut_ids[1], 30)],
+            2: [SendOrder(p2_home, neut_ids[-1], 30), SendOrder(p2_home, neut_ids[-2], 30)],
+        }
+    )
+    for _ in range(4):
+        sim26.step({})
+    assert len(sim26.fleets) >= 4
+
+    enc_c = extract_gen6_state(sim26, 1, mirror_x=False, mirror_y=False)
+    saved_lib = g6m._REACH_C_LIB
+    try:
+        g6m._REACH_C_LIB = None
+        enc_py = extract_gen6_state(sim26, 1, mirror_x=False, mirror_y=False)
+    finally:
+        g6m._REACH_C_LIB = saved_lib
+
+    assert enc_c.tok.shape == (26 + len(enc_c.fleet_ids), GEN6_TOKEN_DIM)
+    assert enc_c.glob.shape == (GEN6_GLOB_DIM,)
+    max_diff = float(np.max(np.abs(enc_c.tok - enc_py.tok)))
+    assert max_diff <= 1e-6, f"C99 vs NumPy reachability mismatch: {max_diff}"
+
+    # 2. Target-first coordinated send + redirect label encoding & order decoding roundtrip
+    my_fl = next(fid for fid, fl in sim26.fleets.items() if fl.owner == 1)
+    dst_id = neut_ids[2]
+    if sim26.fleets[my_fl].target == dst_id:
+        dst_id = neut_ids[3]
+    sample_orders = [SendOrder(p1_home, dst_id, 50), RedirOrder(my_fl, dst_id)]
+    act_idx, pct_b, has_pct, sel_t, sel_ex, legal_s = _orders_to_gen6_label(sim26, enc_c, sample_orders)
+    assert act_idx == enc_c.planet_ids.index(dst_id) + 1
+    assert has_pct == 1 and pct_b == 9  # 50% -> bucket 9
+    decoded = decode_gen6_orders(sim26, enc_c, act_idx - 1, pct_b, sel_t > 0.5)
+    assert any(isinstance(o, SendOrder) and o.src_id == p1_home and o.dst_id == dst_id and o.percent == 50 for o in decoded)
+    assert any(isinstance(o, RedirOrder) and o.fleet_id == my_fl and o.dst_id == dst_id for o in decoded)
+
+    # 3. Mixed P=16 and P=26 batch collation preserves ftgt planet indexing and passes gradients cleanly
+    p16 = generate_galcon_map(seed=4202, num_planets=16, width=480.0, height=320.0, symmetric=True)
+    sim16 = GalconSim(p16, [], width=480.0, height=320.0, max_ticks=240, allow_redirect=True, use_cpp=True)
+    p1_16 = next(p.id for p in sim16.planets.values() if p.owner == 1)
+    n_16 = next(p.id for p in sim16.planets.values() if p.owner == 0)
+    sim16.step({1: [SendOrder(p1_16, n_16, 40)]})
+    enc16 = extract_gen6_state(sim16, 1, mirror_x=False, mirror_y=False)
+    a16, pb16, hp16, st16, sex16, ls16 = _orders_to_gen6_label(sim16, enc16, [SendOrder(p1_16, n_16, 40)])
+
+    packed = [
+        _pack_fixed(enc_c, act_idx, pct_b, has_pct, 1, sel_t, sel_ex, legal_s, 2, sim26.tick),
+        _pack_fixed(enc16, a16, pb16, hp16, 1, st16, sex16, ls16, 0, sim16.tick),
+    ]
+    npz_path = tmp_path / "mixed_gen6.npz"
+    offsets = np.array([0, packed[0]["tok"].shape[0], packed[0]["tok"].shape[0] + packed[1]["tok"].shape[0]], dtype=np.int64)
+    np.savez_compressed(
+        str(npz_path),
+        offsets=offsets,
+        p_cnt=np.array([s["p_cnt"] for s in packed], dtype=np.int16),
+        f_cnt=np.array([s["f_cnt"] for s in packed], dtype=np.int16),
+        tok_flat=np.concatenate([s["tok"] for s in packed], axis=0),
+        coords_flat=np.concatenate([s["coords"] for s in packed], axis=0),
+        ftgt_flat=np.concatenate([s["ftgt"] for s in packed], axis=0),
+        sel_t_flat=np.concatenate([s["sel_target"] for s in packed], axis=0),
+        sel_ex_flat=np.concatenate([s["sel_extra"] for s in packed], axis=0),
+        legal_flat=np.concatenate([s["legal_sel"] for s in packed], axis=0),
+        glob=np.stack([s["glob"] for s in packed], axis=0),
+        act_idx=np.array([s["act_idx"] for s in packed], dtype=np.int16),
+        pct_bucket=np.array([s["pct_bucket"] for s in packed], dtype=np.int16),
+        has_pct=np.array([s["has_pct"] for s in packed], dtype=np.int8),
+        has_policy=np.array([s["has_policy"] for s in packed], dtype=np.int8),
+        wdl_target=np.array([s["wdl_target"] for s in packed], dtype=np.int8),
+        ticks=np.array([s["tick"] for s in packed], dtype=np.int16),
+    )
+    ds = _PackedGen6Dataset(npz_path)
+    batch = ds.collate([0, 1])
+    assert batch["planet_mask"].shape == (2, 26)
+    assert bool(batch["planet_mask"][1, 15]) and not bool(batch["planet_mask"][1, 16])
+
+    model = build_galcon_gen6_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64)
+    h, g = model.encode(batch["tok"], batch["coords"], batch["ftgt"], batch["glob"], batch["tok_mask"])
+    act_logits, wdl_logits, val = model.decode_target_and_value(h, g, batch["tok_mask"], batch["planet_mask"])
+    assert act_logits.shape == (2, 27) and wdl_logits.shape == (2, 3) and val.shape == (2,)
+    tslot = (batch["act_idx"] - 1).clamp(min=0)
+    pct_logits, sel_logits = model.decode_pct_and_sources(h, g, tslot, batch["sel_ex"], batch["legal_s"])
+    assert pct_logits.shape == (2, GEN6_NUM_PCT_BUCKETS)
+    loss = act_logits.sum() + pct_logits.sum() + sel_logits[batch["legal_s"]].sum() + wdl_logits.sum()
+    loss.backward()
+    assert all(p.grad is not None for p in model.parameters())
+
+    # 4. Atomic dual opening+main checkpoint save/load, tick-continuous mirror lock, and tournament spec
+    open_model = build_galcon_gen6_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64)
+    ckpt_p = tmp_path / "gen6_dual.pt"
+    save_gen6_checkpoint(ckpt_p, model, opening_model=open_model, opening_swap_t=10.0, meta={"test": True})
+    m_ld, o_ld, swap_t, meta = load_gen6_checkpoint(ckpt_p)
+    assert o_ld is not None and swap_t == 10.0 and meta.get("test") is True
+
+    agent = GalconGen6Agent(ckpt_p)
+    sim_t0 = GalconSim(p26, [], width=618.0, height=412.0, max_ticks=240, use_cpp=True)
+    assert agent.active_model(sim_t0) is agent.opening_model
+    m0 = agent._get_mirror(sim_t0, 1)
+    # Passing a brand-new GalconSim object at tick=50 must keep the locked tick-0 orientation
+    sim_t50 = GalconSim(p26, [], width=618.0, height=412.0, max_ticks=240, tick=50, use_cpp=True)
+    assert agent.active_model(sim_t50) is agent.main_model
+    assert agent._get_mirror(sim_t50, 1) == m0
+    _ = agent.act(sim_t0, 1)
+
+    spec = f"gen6:{ckpt_p}"
+    validate_spec(spec)
+    bot = build_bot(spec)
+    assert isinstance(bot, GalconGen6Agent)
+
+
 
 
 

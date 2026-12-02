@@ -162,6 +162,9 @@ def validate_spec(spec: str) -> None:
             raise ValueError(f"Ensemble spec {spec!r} requires at least one checkpoint")
         for ck in parts:
             _resolve_repo_path(ck)
+    elif kind == "gen6":
+        raw, _ = _split_spec_kwargs(rest)
+        _resolve_repo_path(raw)
     elif kind == "py":
         if ":" not in rest:
             raise ValueError(f"Python spec {spec!r} must be py:<module.path>:<callable>")
@@ -171,11 +174,11 @@ def validate_spec(spec: str) -> None:
 
 def _infer_kind(spec: str) -> str:
     kind = spec.split(":", 1)[0]
-    return "checkpoint" if kind in {"search", "pure", "ens"} else "bot"
+    return "checkpoint" if kind in {"search", "pure", "ens", "gen6"} else "bot"
 
 
 def build_bot(spec: str):
-    """Instantiate any bot (heuristic, Lua, Pure/Search/Ensemble neural, or py callable)."""
+    """Instantiate any bot (heuristic, Lua, Pure/Search/Ensemble/Gen6 neural, or py callable)."""
     if spec in _BOT_CACHE:
         return _BOT_CACHE[spec]
     _init_worker_threads()
@@ -209,6 +212,11 @@ def build_bot(spec: str):
     elif kind == "pure":
         raw, kw = _split_spec_kwargs(rest)
         bot = GalconTransformerAgent(_resolve_repo_path(raw), use_d4_canonical=True, use_d4_tta=False, **kw)
+    elif kind == "gen6":
+        from galcon.gen6_model import GalconGen6Agent
+
+        raw, kw = _split_spec_kwargs(rest)
+        bot = GalconGen6Agent(_resolve_repo_path(raw), **kw)
     elif kind == "ens":
         raw_ens, kw = _split_spec_kwargs(rest)
         ckpts = [_resolve_repo_path(p.strip()) for p in raw_ens.split("+") if p.strip()]
