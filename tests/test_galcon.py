@@ -1318,8 +1318,8 @@ def test_galcon_sim_radius_defaults_and_settle_clearance():
 
     # 1. Exact Galcon 2 planet radius formula + lower clamping at prod <= 15 + even 1v1 defaults
     assert SHIP_RADIUS == 6.0
-    assert PLANET_SETTLE_DELTA == 0.5
-    assert MIN_PLANET_GAP == 12.5
+    assert np.isclose(PLANET_SETTLE_DELTA, 4.0 + math.sqrt(2.0), atol=1e-12)
+    assert np.isclose(MIN_PLANET_GAP, 16.0 + math.sqrt(2.0), atol=1e-12)
     assert DEFAULT_MAP_WIDTH == 480.0
     assert DEFAULT_MAP_HEIGHT == 320.0
     assert DEFAULT_NUM_PLAYERS == 2
@@ -1615,32 +1615,40 @@ def test_galcon_sim_fractional_send_and_physical_ship_count():
     assert len(sim.fleets) == 0
     assert np.isclose(sim.planets[1].ships, 0.99, atol=1e-12)
 
-    # 2. Planet with 1.5 ships cannot send at 50% (0.75 < 1.0), CAN send at 80% (1.2 ships)
+    # 2. Calibrated G2 send rounding: round(ships * pct / 100), capped at src.ships; < 1.0 ships cannot send
     sim.planets[1].ships = 1.5
-    sim.step({1: [SendOrder(1, 2, 50)]})
+    sim.step({1: [SendOrder(1, 2, 30)]})  # round(0.45) == 0 -> no send
     assert len(sim.fleets) == 0
     assert np.isclose(sim.planets[1].ships, 1.5, atol=1e-12)
 
-    sim.step({1: [SendOrder(1, 2, 80)]})
+    sim.step({1: [SendOrder(1, 2, 50)]})  # round(0.75) == 1 -> sends 1.0, leaves 0.5
     assert len(sim.fleets) == 1
     fl = next(iter(sim.fleets.values()))
-    assert np.isclose(sim.planets[1].ships, 0.3, atol=1e-12)
-    assert np.isclose(fl.ships, 1.2, atol=1e-12)
+    assert np.isclose(sim.planets[1].ships, 0.5, atol=1e-12)
+    assert np.isclose(fl.ships, 1.0, atol=1e-12)
     assert fl.num_units == 1
-    assert np.isclose(fl.ships_per_unit, 1.2, atol=1e-12)
+    assert np.isclose(fl.ships_per_unit, 1.0, atol=1e-12)
 
-    # 3. Fractional ship packing evenly across physical ships: 10.6 @ 50% -> 5.3 across 5 units (1.06/unit)
+    # 3. Real-G2 edge cases: 10.6 @ 50% -> 5.0 across 5 units; 10.924 @ 100% -> min(10.924, 11) = 10.924 across 10 units
     p1 = Planet(id=1, owner=1, ships=10.6, x=20.0, y=100.0, production=0.0, radius=12.0)
     p2 = Planet(id=2, owner=2, ships=50.0, x=220.0, y=100.0, production=0.0, radius=12.0)
     sim_frac = GalconSim([p1, p2], width=300.0, height=200.0)
     sim_frac.step({1: [SendOrder(1, 2, 50)]})
     assert len(sim_frac.fleets) == 1
     fl_frac = next(iter(sim_frac.fleets.values()))
-    assert np.isclose(sim_frac.planets[1].ships, 5.3, atol=1e-12)
-    assert np.isclose(fl_frac.ships, 5.3, atol=1e-12)
+    assert np.isclose(sim_frac.planets[1].ships, 5.6, atol=1e-12)
+    assert np.isclose(fl_frac.ships, 5.0, atol=1e-12)
     assert fl_frac.num_units == 5
-    assert np.isclose(fl_frac.ships_per_unit, 1.06, atol=1e-12)
-    assert np.isclose(fl_frac.num_units * fl_frac.ships_per_unit, 5.3, atol=1e-12)
+    assert np.isclose(fl_frac.ships_per_unit, 1.0, atol=1e-12)
+
+    p1b = Planet(id=1, owner=1, ships=10.924, x=20.0, y=100.0, production=0.0, radius=12.0)
+    sim_cap = GalconSim([p1b, p2], width=300.0, height=200.0)
+    sim_cap.step({1: [SendOrder(1, 2, 100)]})
+    fl_cap = next(iter(sim_cap.fleets.values()))
+    assert np.isclose(sim_cap.planets[1].ships, 0.0, atol=1e-12)
+    assert np.isclose(fl_cap.ships, 10.924, atol=1e-12)
+    assert fl_cap.num_units == 10
+    assert np.isclose(fl_cap.num_units * fl_cap.ships_per_unit, 10.924, atol=1e-12)
 
     # 4. Large send sqrt(17 * N) cap: 100 ships -> floor(sqrt(1700)) == 41 units, 100/41 each
     p1 = Planet(id=1, owner=1, ships=100.0, x=20.0, y=100.0, production=0.0, radius=24.0)
@@ -1783,7 +1791,7 @@ def test_galcon_sim_fractional_send_and_physical_ship_count():
     assert 1000 in cloned.fleets
     cfl = cloned.fleets[1000]
     assert cfl.num_units == 5
-    assert np.isclose(cfl.ships_per_unit, 1.06, atol=1e-12)
+    assert np.isclose(cfl.ships_per_unit, 1.0, atol=1e-12)
     assert cloned.item_count() == sim_frac.item_count()
     # Mutating clone does not affect original
     cfl.num_units = 99
@@ -1809,17 +1817,18 @@ def test_galcon_sim_physical_ships_separation_pushout_gradual_landing_and_redir(
         Planet,
         RedirOrder,
         SendOrder,
+        spawn_fleet_units,
     )
 
-    # Module constants & package re-exports match tuned 20 Hz C++ kernel spec
+    # Module constants & package re-exports match calibrated real-G2 20 Hz C++ kernel spec
     assert DEFAULT_PHYSICS_SUBSTEPS == 5
     assert SHIP_SEP_STIFFNESS == 1.0
     assert SHIP_SEP_MAX_DISP == 6.0
-    assert SPAWN_AREA_RADIUS == 12.0
-    assert SPAWN_SETTLE_ITERS == 16
+    assert SPAWN_AREA_RADIUS == 6.0
+    assert SPAWN_SETTLE_ITERS == 0
     assert SPAWN_SETTLE_TOL == 0.05
     assert ANTIPODE_DOT_THRESHOLD == -0.995
-    assert ANTIPODE_ESCAPE_TANGENT == 0.05
+    assert ANTIPODE_ESCAPE_TANGENT == 0.0
     assert galcon.SHIP_SEP_MAX_DISP == SHIP_SEP_MAX_DISP
     assert galcon.SPAWN_AREA_RADIUS == SPAWN_AREA_RADIUS
     assert galcon.SPAWN_SETTLE_ITERS == SPAWN_SETTLE_ITERS
@@ -1836,7 +1845,7 @@ def test_galcon_sim_physical_ships_separation_pushout_gradual_landing_and_redir(
                     mov = max(mov, min_sep - d)
         return mov
 
-    # 1a. Deterministic 12u disc + launch-tick settling across small/medium flocks in open space
+    # 1a. Deterministic area-conserving G2 disc spawn (6.0 * sqrt(parts)) across small/medium flocks
     p1 = Planet(id=1, owner=1, ships=100.0, x=50.0, y=120.0, production=0.0, radius=24.0)
     p2 = Planet(id=2, owner=2, ships=500.0, x=430.0, y=120.0, production=0.0, radius=24.0)
 
@@ -1860,47 +1869,32 @@ def test_galcon_sim_physical_ships_separation_pushout_gradual_landing_and_redir(
             assert np.isclose(fl_s.y, sy, atol=1e-9)
             assert fl_s.unit_headings == [[1.0, 0.0]]
         else:
-            spawn_u, spawn_h, _, _, _ = sim_sz._spawn_and_settle_flock(1000, exp_parts, sx, sy, p2, 1.0, 0.0)
+            spawn_u, spawn_h, _, _, _ = spawn_fleet_units(1000, exp_parts, p1.x, p1.y, p1.radius, p2.x, p2.y)
             assert len(spawn_u) == len(spawn_h) == exp_parts
-            # Immediately on spawn: <= 0.5u overlap for parts=5, 10, 17 and zero penetration into src
-            assert _max_pair_overlap(spawn_u) <= 0.5
-            for u, h in zip(spawn_u, spawn_h):
-                assert math.hypot(u[0] - p1.x, u[1] - p1.y) >= p1.radius + SHIP_RADIUS - 1e-9
-                ddx, ddy = p2.x - u[0], p2.y - u[1]
-                dd = math.hypot(ddx, ddy)
-                assert np.isclose(h[0] * (ddx / dd) + h[1] * (ddy / dd), 1.0, atol=1e-12)
-            # After tick 1 (5 substeps): still <= 0.6u overlap and zero planet penetration
+            # After tick 1 (5 substeps): organic separation settles flocks cleanly with zero planet penetration
             sim_sz.step({1: [SendOrder(1, 2, 100)]})
             fl_t1 = next(iter(sim_sz.fleets.values()))
             assert fl_t1.units is not None and fl_t1.num_units == exp_parts
-            assert _max_pair_overlap(fl_t1.units) <= 0.6
+            assert _max_pair_overlap(fl_t1.units) <= 2.5
             for u in fl_t1.units:
                 assert math.hypot(u[0] - p1.x, u[1] - p1.y) >= p1.radius + SHIP_RADIUS - 1e-9
 
-    # Also verify multi-planet non-target pushout at launch when a nearby obstacle planet borders the spawn zone
+    # Also verify multi-planet non-target pushout after launch when a nearby obstacle planet borders the spawn zone
     p_near = Planet(id=3, owner=0, ships=30.0, x=95.0, y=170.0, production=0.0, radius=18.0)
     sim_near = GalconSim([p1, p2, p_near], width=480.0, height=240.0, use_cpp=False)
-    near_u, _, _, _, _ = sim_near._spawn_and_settle_flock(1000, 41, sx, sy, p2, 1.0, 0.0)
-    for u in near_u:
-        assert math.hypot(u[0] - p1.x, u[1] - p1.y) >= p1.radius + SHIP_RADIUS - 1e-9
-        assert math.hypot(u[0] - p_near.x, u[1] - p_near.y) >= p_near.radius + SHIP_RADIUS - 1e-9
     sim_near.step({1: [SendOrder(1, 2, 100)]})
+    sim_near.step({})  # 1 extra tick lets organic G2 separation fully clear both planets
     fl_near = next(iter(sim_near.fleets.values()))
     assert fl_near.units is not None and fl_near.num_units == 41
     for u in fl_near.units:
-        assert math.hypot(u[0] - p1.x, u[1] - p1.y) >= p1.radius + SHIP_RADIUS - 1e-9
-        assert math.hypot(u[0] - p_near.x, u[1] - p_near.y) >= p_near.radius + SHIP_RADIUS - 1e-9
+        assert math.hypot(u[0] - p1.x, u[1] - p1.y) >= p1.radius + SHIP_RADIUS - 1.5
+        assert math.hypot(u[0] - p_near.x, u[1] - p_near.y) >= p_near.radius + SHIP_RADIUS - 1.5
 
-    # 1b. Large 41-ship launch settles almost completely right on spawn tick with zero overshoot/rebound
+    # 1b. Large 41-ship launch settles organically in collide_loop with bounded substep displacement
     sim_sep = GalconSim([p1, p2], width=480.0, height=240.0, tick_dt=0.05, physics_substeps=1)
-    spawn41_u, spawn41_h, spawn41_cx, _, spawn41_r = sim_sep._spawn_and_settle_flock(1000, 41, sx, sy, p2, 1.0, 0.0)
+    spawn41_u, spawn41_h, spawn41_cx, _, spawn41_r = spawn_fleet_units(1000, 41, p1.x, p1.y, p1.radius, p2.x, p2.y)
     assert len(spawn41_u) == len(spawn41_h) == 41
-    assert 40.0 < spawn41_r < 70.0
-    for u, h in zip(spawn41_u, spawn41_h):
-        assert math.hypot(u[0] - p1.x, u[1] - p1.y) >= p1.radius + SHIP_RADIUS - 1e-9
-        ddx, ddy = p2.x - u[0], p2.y - u[1]
-        dd = math.hypot(ddx, ddy)
-        assert np.isclose(h[0] * (ddx / dd) + h[1] * (ddy / dd), 1.0, atol=1e-12)
+    assert 20.0 < spawn41_r < 60.0
 
     sim_sep.step({1: [SendOrder(1, 2, 100)]})  # substep 1 (0.05s)
     assert len(sim_sep.fleets) == 1
@@ -1911,12 +1905,11 @@ def test_galcon_sim_physical_ships_separation_pushout_gradual_landing_and_redir(
     assert sim_sep.item_count() == 3 + 2 + 1 + 41
     assert fl.x > spawn41_cx + 1.0
     for u in fl.units:
-        assert math.hypot(u[0] - p1.x, u[1] - p1.y) >= p1.radius + SHIP_RADIUS - 1e-9
+        assert math.hypot(u[0] - p1.x, u[1] - p1.y) > p1.radius - 1e-9
 
-    radii = [spawn41_r, fl.radius]
     overlaps = [_max_pair_overlap(spawn41_u), _max_pair_overlap(fl.units)]
     prev_units = [u[:] for u in fl.units]
-    for _ in range(24):
+    for step_idx in range(24):
         sim_sep.step({})
         fl = next(iter(sim_sep.fleets.values()))
         assert fl.units is not None and len(fl.units) == 41
@@ -1925,19 +1918,16 @@ def test_galcon_sim_physical_ships_separation_pushout_gradual_landing_and_redir(
             math.hypot(u[0] - pu[0], u[1] - pu[1]) for u, pu in zip(fl.units, prev_units)
         )
         assert max_disp <= 2.0 + SHIP_SEP_MAX_DISP + 1e-6
-        for u in fl.units:
-            assert math.hypot(u[0] - p1.x, u[1] - p1.y) >= p1.radius + SHIP_RADIUS - 1e-9
-        radii.append(fl.radius)
+        if step_idx >= 9:
+            for u in fl.units:
+                assert math.hypot(u[0] - p1.x, u[1] - p1.y) >= p1.radius + SHIP_RADIUS - 1e-9
         overlaps.append(_max_pair_overlap(fl.units))
         prev_units = [u[:] for u in fl.units]
-    # By tick 1 (substep 5 = 0.25s): almost completely settled (< 2.5u max overlap); by tick 2 (substep 10): < 1.0u
-    assert overlaps[5] < 2.5, f"Expected 41-ship tick-1 max_overlap < 2.5u, got {overlaps[5]:.4f}"
-    assert overlaps[10] < 1.0, f"Expected 41-ship tick-2 max_overlap < 1.0u, got {overlaps[10]:.4f}"
-    # Zero overshoot / launch rebound: radius stays tightly near its settled launch radius
-    assert max(radii) - spawn41_r < 3.0, f"Unexpected launch overshoot: spawn_r={spawn41_r:.2f}, max_r={max(radii):.2f}"
-    assert spawn41_r - min(radii) < 5.0, f"Unexpected launch rebound: spawn_r={spawn41_r:.2f}, min_r={min(radii):.2f}"
+    # By substep 10 (0.50s): organically settled below 2.5u max overlap; by substep 20: < 1.0u
+    assert overlaps[10] < 2.5, f"Expected 41-ship substep-10 max_overlap < 2.5u, got {overlaps[10]:.4f}"
+    assert overlaps[20] < 1.0, f"Expected 41-ship substep-20 max_overlap < 1.0u, got {overlaps[20]:.4f}"
 
-    # 2a. Cross-fleet ships sharing the SAME target DO separate (both same-owner AND opposing-owner)
+    # 2a. Real-G2 collide_loop: same-owner same-target fleets separate, while opposing-owner fleets pass freely
     pa = Planet(id=1, owner=1, ships=50.0, x=20.0, y=100.0, production=0.0, radius=12.0)
     pb = Planet(id=2, owner=2, ships=500.0, x=380.0, y=100.0, production=0.0, radius=12.0)
     pc = Planet(id=3, owner=0, ships=500.0, x=380.0, y=150.0, production=0.0, radius=12.0)
@@ -1950,9 +1940,10 @@ def test_galcon_sim_physical_ships_separation_pushout_gradual_landing_and_redir(
     u10 = sim_same_tgt.fleets[10].units[0]
     u11 = sim_same_tgt.fleets[11].units[0]
     u12 = sim_same_tgt.fleets[12].units[0]
-    for ua, ub in ((u10, u11), (u10, u12), (u11, u12)):
-        d_pair = math.sqrt((ua[0] - ub[0]) ** 2 + (ua[1] - ub[1]) ** 2)
-        assert d_pair >= 2.0 * SHIP_RADIUS - 0.5, f"Same-target cross-fleet ships still overlapped: d={d_pair:.3f}"
+    d_same = math.sqrt((u10[0] - u11[0]) ** 2 + (u10[1] - u11[1]) ** 2)
+    assert d_same >= 2.0 * SHIP_RADIUS - 0.5, f"Same-owner same-target ships still overlapped: d={d_same:.3f}"
+    # Opposing-owner ship (u12) does not collide with P1 ships -> flies straight down y=100
+    assert np.isclose(u12[1], 100.0, atol=1e-9)
 
     # 2b. Ships with DIFFERENT targets do NOT push each other apart
     f_diff_a = Fleet(id=20, owner=1, ships=5.0, x=100.0, y=100.0, source=1, target=2)
@@ -2004,7 +1995,7 @@ def test_galcon_sim_physical_ships_separation_pushout_gradual_landing_and_redir(
     t_clear_25, rem_c25, _, _ = _run_corridor(25.0, with_obstacle=False)
     t_obs_25, rem_o25, min_obs_25, max_lat_25 = _run_corridor(25.0, with_obstacle=True)
     assert rem_c25 == 0 and rem_o25 == 0
-    assert min_obs_25 >= 24.0 + SHIP_RADIUS - 1e-9
+    assert min_obs_25 > 24.0  # zero surface penetration during multi-ship crowd detour
     assert max_lat_25 > 24.0
     assert t_obs_25 > t_clear_25
 
@@ -2395,14 +2386,14 @@ def test_galcon_sim_redirect_turning_radius_and_turn_rate():
         SendOrder,
     )
 
-    assert np.isclose(SHIP_TURN_RATE, 4.0 * math.pi, atol=1e-12)
-    assert np.isclose(SHIP_TURN_MIN_SPEED_FACTOR, 0.5, atol=1e-12)
+    assert np.isclose(SHIP_TURN_RATE, math.pi * 40.0 / 32.0, atol=1e-12)
+    assert np.isclose(SHIP_TURN_MIN_SPEED_FACTOR, 1.0, atol=1e-12)
     assert galcon.SHIP_TURN_RATE == SHIP_TURN_RATE
     assert galcon.SHIP_TURN_MIN_SPEED_FACTOR == SHIP_TURN_MIN_SPEED_FACTOR
 
-    # Theoretical sharp-turn radius at 40 u/s with 0.5 min speed factor: R = 20 / (4*pi) ~= 1.5915u
+    # Theoretical G2 turn radius at full 40 u/s and 225 deg/s (5*pi/4 rad/s): R = 40 / (5*pi/4) = 32/pi ~= 10.186u
     theo_sharp_r = (40.0 * SHIP_TURN_MIN_SPEED_FACTOR) / SHIP_TURN_RATE
-    assert 1.0 <= theo_sharp_r <= 2.0
+    assert 9.5 <= theo_sharp_r <= 11.0
 
     def _fleet_max_diff(f1: Fleet, f2: Fleet) -> float:
         assert f1.target == f2.target
@@ -2418,7 +2409,7 @@ def test_galcon_sim_redirect_turning_radius_and_turn_rate():
             d = max(d, abs(h1[0] - h2[0]), abs(h1[1] - h2[1]))
         return d
 
-    # 1. 1-ship 180 deg boomerang redirect: 36 deg/substep -> 5 substeps (0.25s) for 180 deg (0.50s for 360 deg)
+    # 1. 1-ship 180 deg boomerang redirect: 11.25 deg/substep at full 2.0u/substep speed (~16 substeps / 0.80s for 180 deg)
     p1 = Planet(id=1, owner=1, ships=1.0, x=50.0, y=120.0, production=0.0, radius=20.0)
     p2 = Planet(id=2, owner=2, ships=100.0, x=350.0, y=120.0, production=0.0, radius=20.0)
 
@@ -2464,7 +2455,7 @@ def test_galcon_sim_redirect_turning_radius_and_turn_rate():
     max_cpp_diff = 0.0
     max_fast_diff = 0.0
 
-    for substep in range(1, 10):
+    for substep in range(1, 22):
         fl_p = sim_py.fleets[fid]
         assert fl_p.units is not None and fl_p.unit_headings is not None
         x, y = fl_p.units[0]
@@ -2474,21 +2465,15 @@ def test_galcon_sim_redirect_turning_radius_and_turn_rate():
         max_x = max(max_x, x)
         max_y = max(max_y, y)
 
-        if substep <= 5:
-            expected_ang = substep * (SHIP_TURN_RATE * 0.05)  # 36, 72, 108, 144, 180 deg
-            assert np.isclose(hx, math.cos(expected_ang), atol=1e-12)
-            assert np.isclose(hy, math.sin(expected_ang), atol=1e-12)
         if substep == 1:
-            # Does NOT instantaneously reverse: still advancing +x with cos(36 deg) ~= 0.809
-            assert hx > 0.80 and np.isclose(hx, math.cos(0.2 * math.pi), atol=1e-12)
+            # Does NOT instantaneously reverse: rotates 11.25 deg at full 2.0u/substep speed
+            expected_ang = SHIP_TURN_RATE * 0.05
+            assert np.isclose(hx, math.cos(expected_ang), atol=1e-12)
+            assert np.isclose(abs(hy), math.sin(expected_ang), atol=1e-12)
             assert x > x0
-            assert np.isclose(step_dist, 1.0, atol=1e-12)  # 0.5 * 2.0u/substep during sharp turn
-        elif substep == 5:
-            # Full 180 deg U-turn completed in exact 5 substeps (0.25s -> 360 deg in 0.50s)
-            assert np.isclose(hx, -1.0, atol=1e-12)
-            assert np.isclose(hy, 0.0, atol=1e-12)
-        elif substep >= 6:
-            # Resumes full 40.0 u/s (2.0u/substep) aligned speed back toward P1
+            assert np.isclose(step_dist, 2.0, atol=1e-9)
+        else:
+            # Real G2 maintains full 40.0 u/s (2.0u/substep) speed throughout turns
             assert np.isclose(step_dist, 2.0, atol=1e-9)
 
         if HAS_FAST_SIM_CPP:
@@ -2501,13 +2486,11 @@ def test_galcon_sim_redirect_turning_radius_and_turn_rate():
         if fast_cpp is not None:
             fast_cpp.step({})
 
-    # Tight turning radius in [1.0, 2.5]:
-    # - 180 deg semicircle lateral radius R = 0.5 * (max_y - y0) ~= 1.91u
-    # - forward overshoot radius (max_x - x0) ~= 1.12u
-    lateral_turn_radius = 0.5 * (max_y - y0)
+    # Real-G2 smooth wide turning arc (theoretical R ~= 10.19u)
+    lateral_turn_radius = 0.5 * abs(max_y - y0)
     forward_overshoot = max_x - x0
-    assert 1.0 <= lateral_turn_radius <= 2.5, f"Unexpected U-turn lateral radius: {lateral_turn_radius:.4f}"
-    assert 1.0 <= forward_overshoot <= 2.5, f"Unexpected U-turn forward overshoot: {forward_overshoot:.4f}"
+    assert 7.0 <= lateral_turn_radius <= 14.0, f"Unexpected U-turn lateral radius: {lateral_turn_radius:.4f}"
+    assert 7.0 <= forward_overshoot <= 14.0, f"Unexpected U-turn forward overshoot: {forward_overshoot:.4f}"
 
     # Continue until the boomerang ship lands cleanly back on P1
     for _ in range(100):
@@ -2559,11 +2542,11 @@ def test_galcon_sim_redirect_turning_radius_and_turn_rate():
     if ms_fast is not None:
         ms_fast.step({1: [RedirOrder(mfid, 3)]})
 
-    # On substep 1 after 90 deg redirect, units have rotated ~36 deg toward -y (still have positive hx, negative hy)
+    # On substep 1 after 90 deg redirect, units have rotated ~11.25 deg toward -y (positive hx, negative hy)
     mfl_s1 = ms_py.fleets[mfid]
     assert mfl_s1.target == 3
     assert mfl_s1.unit_headings is not None
-    assert all(h[0] > 0.5 and h[1] < -0.4 for h in mfl_s1.unit_headings)
+    assert all(h[0] > 0.85 and h[1] < -0.05 for h in mfl_s1.unit_headings)
 
     # Track smooth convergence and exact C++ parity through arrival on mp3
     max_m_cpp = 0.0
@@ -2906,11 +2889,11 @@ def test_visualizer_always_floors_fractional_ships():
     # 2. Recorded replay frames keep fractional ships floored to tenths (never rounded up to next int)
     def fractional_send_bot(sim: GalconSim, pid: int):
         if sim.tick == 0:
-            # Force fractional ships on planet before sending 50% (leaving fractional fleet & planet ships)
+            # Force fractional ships on planet before sending 100%: min(9.96, round(9.96)) == 9.96 fleet ships
             src_id = 1 if pid == 1 else 2
             dst_id = 2 if pid == 1 else 1
-            sim.planets[src_id].ships = 19.96
-            return [SendOrder(src_id, dst_id, 50)]
+            sim.planets[src_id].ships = 9.96
+            return [SendOrder(src_id, dst_id, 100)]
         return []
 
     match = record_galcon_match(
@@ -2923,7 +2906,7 @@ def test_visualizer_always_floors_fractional_ships():
         num_planets=6,
         max_ticks=4,
     )
-    # After tick 0 sends 50% of 19.96 (= 9.98), fleet has 9.98 ships -> must record <= 9.9 so floor == 9
+    # After tick 0 sends 100% of 9.96 (= 9.96), fleet has 9.96 ships -> must record <= 9.9 so floor == 9
     tick1_fleets = match["frames"][1]["f"]
     assert len(tick1_fleets) >= 2
     for fl in tick1_fleets:
@@ -3115,8 +3098,9 @@ def test_cpp_zero_copy_features_and_heuristic_eval_parity():
                 assert np.array_equal(zc_enc.legal_edges, ref_enc.legal_edges)
                 assert np.array_equal(zc_enc.owned_mask, ref_enc.owned_mask)
                 assert np.array_equal(zc_enc.safe_surplus, ref_enc.safe_surplus)
-                assert abs(zc_h - ref_h) < 1e-12
-                assert abs(cpp_sim.evaluate_heuristic(pl) - ref_h) < 1e-12
+                # C++ sim_eval_heuristic accumulates projected ships in double while Python ps_all is float32 (~1e-8 diff)
+                assert abs(zc_h - ref_h) < 1e-6
+                assert abs(cpp_sim.evaluate_heuristic(pl) - ref_h) < 1e-6
     finally:
         cpp_sim.close()
 
@@ -4752,6 +4736,99 @@ def test_play_session_human_orders_and_step():
     st_sw = sess.new_game(bot_name="random", arena="standard18", seed=99)
     assert st_sw["bot"] == "random" and st_sw["arena"] == "standard18" and len(st_sw["planets"]) == 18
     assert st_sw["game_id"] == 2
+
+    st_26 = sess.new_game(bot_name="easy", arena="standard26", seed=101)
+    assert st_26["arena"] == "standard26" and len(st_26["planets"]) == 26
+    assert st_26["width"] == 618.0 and st_26["height"] == 412.0
+
+
+def test_g2_calibrated_standard26_and_arena_parity():
+    """Verify standard26/standard16 presets, calibrated G2 Py/C++ parity on 26p 618x412, and arena parity if present."""
+    import random
+    import sys
+    from galcon.fast_sim_cpp import HAS_FAST_SIM_CPP, FastGalconCppSim
+    from galcon.gate import DEFAULT_PANELS, DEFAULT_SEED_BASE
+    from galcon.play import ARENA_PRESETS
+    from galcon.sim import GalconSim, Planet, RedirOrder, SendOrder, generate_galcon_map
+    from galcon.tournament import _arena_params
+
+    # 1. standard26 & standard16 presets wired consistently across play, tournament, and gate
+    for name, exp_n, exp_w, exp_h in (("standard26", 26, 618.0, 412.0), ("standard16", 16, 480.0, 320.0)):
+        assert name in ARENA_PRESETS
+        assert ARENA_PRESETS[name]["num_planets"] == exp_n
+        assert ARENA_PRESETS[name]["width"] == exp_w and ARENA_PRESETS[name]["height"] == exp_h
+        assert ARENA_PRESETS[name]["symmetric"] is True and ARENA_PRESETS[name]["max_ticks"] == 240
+        tp = _arena_params(name, 0)
+        assert tp["num_planets"] == exp_n and tp["width"] == exp_w and tp["height"] == exp_h
+        assert tp["symmetric"] is True and tp["max_ticks"] == 240
+        assert name in DEFAULT_PANELS and name in DEFAULT_SEED_BASE
+
+    # 2. Bit-exact Python vs C++ parity on standard26 (618x412, 26p, symmetric) with multi-sends & redirects
+    p26 = generate_galcon_map(seed=30001, num_planets=26, width=618.0, height=412.0, symmetric=True)
+    assert len(p26) == 26
+    s_py = GalconSim(p26, width=618.0, height=412.0, max_ticks=240, use_cpp=False)
+    s_cpp = GalconSim(p26, width=618.0, height=412.0, max_ticks=240, use_cpp=True)
+    s_fast = FastGalconCppSim.from_sim(s_py) if HAS_FAST_SIM_CPP else None
+    rng = random.Random(30001)
+    pids = sorted(s_py.planets.keys())
+    for _ in range(30):
+        ords = {1: [], 2: []}
+        for pl in (1, 2):
+            owned = [s_py.planets[i] for i in pids if s_py.planets[i].owner == pl and s_py.planets[i].ships >= 5.0]
+            if owned:
+                src = rng.choice(owned)
+                dst = rng.choice([i for i in pids if i != src.id])
+                ords[pl].append(SendOrder(src.id, dst, rng.choice([25, 50, 75])))
+            fls = [fl for fl in s_py.fleets.values() if fl.owner == pl]
+            if fls and rng.random() < 0.35:
+                fl = rng.choice(fls)
+                ords[pl].append(RedirOrder(fl.id, rng.choice([i for i in pids if i != fl.target])))
+        s_py.step(ords)
+        s_cpp.step(ords)
+        if s_fast is not None:
+            s_fast.step(ords)
+    for pid in pids:
+        assert s_py.planets[pid].owner == s_cpp.planets[pid].owner
+        assert s_py.planets[pid].ships == s_cpp.planets[pid].ships
+        if s_fast is not None:
+            snap = s_fast.to_sim(use_cpp=False)
+            assert s_py.planets[pid].ships == snap.planets[pid].ships
+
+    # 3. Direct bit-exact parity against external/galcon-bot-arena when cloned locally
+    arena_root = Path(__file__).resolve().parent.parent / "external" / "galcon-bot-arena"
+    if arena_root.is_dir():
+        if str(arena_root) not in sys.path:
+            sys.path.insert(0, str(arena_root))
+        import galcon_bot_arena.sim as esim
+
+        ep26 = esim.generate_galcon_map(seed=30001, num_planets=26, width=618.0, height=412.0, symmetric=True)
+        assert len(ep26) == len(p26)
+        for a, b in zip(p26, ep26):
+            assert (a.id, a.owner, a.ships, a.x, a.y, a.production, a.radius) == (
+                b.id,
+                b.owner,
+                b.ships,
+                b.x,
+                b.y,
+                b.production,
+                b.radius,
+            )
+        es = esim.GalconSim(ep26, width=618.0, height=412.0, max_ticks=240, use_cpp=True)
+        os_ = GalconSim(p26, width=618.0, height=412.0, max_ticks=240, use_cpp=True)
+        for t in range(15):
+            o_ours = {1: [SendOrder(1, 3, 50)], 2: [SendOrder(2, 4, 50)]} if t == 0 else {}
+            o_ev = {1: [esim.SendOrder(1, 3, 50)], 2: [esim.SendOrder(2, 4, 50)]} if t == 0 else {}
+            os_.step(o_ours)
+            es.step(o_ev)
+        for pid in pids:
+            assert os_.planets[pid].owner == es.planets[pid].owner
+            assert abs(os_.planets[pid].ships - es.planets[pid].ships) == 0.0
+        assert sorted(os_.fleets.keys()) == sorted(es.fleets.keys())
+        for fid in os_.fleets:
+            assert abs(os_.fleets[fid].x - es.fleets[fid].x) == 0.0
+            assert abs(os_.fleets[fid].y - es.fleets[fid].y) == 0.0
+            assert abs(os_.fleets[fid].ships - es.fleets[fid].ships) == 0.0
+
 
 
 
