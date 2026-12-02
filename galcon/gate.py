@@ -36,9 +36,17 @@ DEFAULT_PANELS: Dict[str, List[str]] = {
         "pure:checkpoints/galcon_gen5_w24_pure.pt",
     ],
 }
+DEFAULT_PANELS["standard16"] = list(DEFAULT_PANELS["large24"])
 DEFAULT_PANELS["standard18"] = list(DEFAULT_PANELS["large24"])
+DEFAULT_PANELS["standard26"] = list(DEFAULT_PANELS["large24"])
 DEFAULT_PANELS["compact6"] = list(DEFAULT_PANELS["large24"])
-DEFAULT_SEED_BASE = {"compact6": 81000, "standard18": 82000, "large24": 83000}
+DEFAULT_SEED_BASE = {
+    "compact6": 81000,
+    "standard18": 82000,
+    "large24": 83000,
+    "standard26": 84000,
+    "standard16": 85000,
+}
 _SCORE = {"win": 1.0, "draw": 0.5, "loss": 0.0}
 
 

@@ -18,17 +18,26 @@ namespace {
 
 constexpr double PRODUCTION_DIVISOR = 50.0;
 constexpr double DEFAULT_SHIP_RADIUS = 6.0;
+constexpr double DEFAULT_SHIP_SEP_DIST = 12.5;
 constexpr double TIE_EPS = 1e-9;
 constexpr double ARRIVAL_EPS = 1e-9;
 constexpr double GOLDEN_ANGLE = 2.399963229728653; // pi * (3 - sqrt(5))
-constexpr double SPAWN_AREA_RADIUS = 12.0;
-constexpr int32_t SPAWN_SETTLE_ITERS = 16;
+constexpr double SPAWN_AREA_RADIUS = 6.0;
+constexpr int32_t SPAWN_SETTLE_ITERS = 0;
 constexpr double SPAWN_SETTLE_TOL = 0.05;
 constexpr double EPS_DIST2 = 1e-12;
 constexpr double ANTIPODE_DOT_THRESHOLD = -0.995;
 constexpr double PI = 3.14159265358979323846;
-constexpr double DEFAULT_SHIP_TURN_RATE = 4.0 * PI;
-constexpr double DEFAULT_SHIP_TURN_MIN_SPEED_FACTOR = 0.5;
+// Real Galcon 2 (unit_move @0x453ac0): base angular rate = (pi/32) * 40 = 3.92699 rad/s (225 deg/s);
+// after >1.0s of sustained turning, escalates by +pi/32 rad per tick (= +3.92699 rad/s per sec) and never resets.
+constexpr double DEFAULT_SHIP_TURN_RATE = PI * 40.0 / 32.0;
+constexpr double TURN_ESCALATE_PER_SEC = PI * 40.0 / 32.0;
+constexpr double DEFAULT_SHIP_TURN_MIN_SPEED_FACTOR = 1.0;
+// Real Galcon 2 (unit_move @0x453ac0) stuck-unit jitter rule:
+// if age > 0, |x-px|+|y-py| < travel/15, and (uid + age) % mod == 0, nudge x,y in [-travel, +travel].
+// Real G2 uses 48 frames at 40 Hz (1.20s) => 24 substeps at 20 Hz.
+constexpr double STUCK_DIST_DIVISOR = 15.0;
+constexpr int32_t STUCK_JITTER_MOD = 24;
 
 constexpr int32_t ITEMS_MAX = 4096;
 constexpr int32_t ITEMS_RESERVED = 16;
@@ -62,8 +71,11 @@ struct PhysicsScratch {
     double p_land_r2_guard[SIM_MAX_PLANETS];
     double p_prod_sub[SIM_MAX_PLANETS];
     int32_t tgt_head[SIM_MAX_PLANETS];
-    int32_t tgt_tail[SIM_MAX_PLANETS];
-    int32_t tgt_cnt[SIM_MAX_PLANETS];
+    int32_t grp_head[SIM_MAX_FLEETS];
+    int32_t grp_tail[SIM_MAX_FLEETS];
+    int32_t grp_cnt[SIM_MAX_FLEETS];
+    int32_t grp_owner[SIM_MAX_FLEETS];
+    int32_t grp_next[SIM_MAX_FLEETS];
     int32_t fl_next[SIM_MAX_FLEETS];
     int32_t grp_uids[SIM_MAX_UNITS];
     double grp_x[SIM_MAX_UNITS];
@@ -488,6 +500,12 @@ static int32_t run_physics_substeps_core(
     double* __restrict__ uy,
     double* __restrict__ uhx,
     double* __restrict__ uhy,
+    double* __restrict__ u_px,
+    double* __restrict__ u_py,
+    int32_t* __restrict__ u_age,
+    int32_t* __restrict__ u_uid,
+    double* __restrict__ u_turn_rate,
+    double* __restrict__ u_turn_clock,
     double tick_dt,
     double fleet_speed,
     int32_t substeps,
@@ -513,8 +531,11 @@ static int32_t run_physics_substeps_core(
     double* __restrict__ p_land_r2_guard,
     double* __restrict__ p_prod_sub,
     int32_t* __restrict__ tgt_head,
-    int32_t* __restrict__ tgt_tail,
-    int32_t* __restrict__ tgt_cnt,
+    int32_t* __restrict__ grp_head,
+    int32_t* __restrict__ grp_tail,
+    int32_t* __restrict__ grp_cnt,
+    int32_t* __restrict__ grp_owner,
+    int32_t* __restrict__ grp_next,
     int32_t* __restrict__ fl_next,
     int32_t* __restrict__ grp_uids,
     double* __restrict__ grp_x,
@@ -549,7 +570,7 @@ static int32_t run_physics_substeps_core(
     }
 
     const double sub_step_dist = fleet_speed * sub_dt;
-    const double min_sep = 2.0 * ship_radius;
+    const double min_sep = DEFAULT_SHIP_SEP_DIST;
     const double min_sep2 = min_sep * min_sep;
     const double half_k = 0.5 * sep_stiffness;
     const double max_turn = turn_rate * sub_dt;
@@ -580,24 +601,35 @@ static int32_t run_physics_substeps_core(
         if (fl_unit_count[f] > 0) ++active_fleets;
     }
 
-    // Group fleets by target planet index (preserving ascending fleet index order)
+    // Group fleets by (owner, target planet index) preserving ascending fleet index order.
+    // Real Galcon 2 (collide_do @0x43db40) keys unit separation by ((owner << 12) | target) << 8,
+    // so opposing-owner fleets converging on the same planet pass through each other.
     for (int32_t p = 0; p < n_planets; ++p) {
         tgt_head[p] = -1;
-        tgt_tail[p] = -1;
-        tgt_cnt[p] = 0;
     }
+    int32_t n_groups = 0;
     for (int32_t f = 0; f < n_fleets; ++f) {
         fl_next[f] = -1;
         const int32_t tgt = fl_target_idx[f];
         if (tgt < 0 || tgt >= n_planets) continue;
-        if (tgt_head[tgt] < 0) {
-            tgt_head[tgt] = f;
-            tgt_tail[tgt] = f;
-        } else {
-            fl_next[tgt_tail[tgt]] = f;
-            tgt_tail[tgt] = f;
+        const int32_t own = fl_owner[f];
+        int32_t g = tgt_head[tgt];
+        while (g >= 0 && grp_owner[g] != own) {
+            g = grp_next[g];
         }
-        tgt_cnt[tgt] += 1;
+        if (g < 0) {
+            g = n_groups++;
+            grp_owner[g] = own;
+            grp_head[g] = f;
+            grp_tail[g] = f;
+            grp_cnt[g] = 1;
+            grp_next[g] = tgt_head[tgt];
+            tgt_head[tgt] = g;
+        } else {
+            fl_next[grp_tail[g]] = f;
+            grp_tail[g] = f;
+            grp_cnt[g] += 1;
+        }
     }
 
     for (int32_t t = 0; t < n_ticks; ++t) {
@@ -623,18 +655,295 @@ static int32_t run_physics_substeps_core(
             }
         }
 
-        // 2. Same-target ship-ship circle separation
+        // 2. Exact Galcon 2 sys_loop (@0x442e40) order:
+        //    unit_loop (move -> touch-to-land) then collide_loop (planet pushout -> ship separation).
+        int32_t n_dirty = 0;
+
+        for (int32_t f = 0; f < n_fleets; ++f) {
+            const int32_t alive_c = fl_alive_cnt[f];
+            if (alive_c <= 0) continue;
+            const int32_t tgt = fl_target_idx[f];
+            if (tgt < 0 || tgt >= n_planets) {
+                fl_alive_cnt[f] = 0;
+                continue;
+            }
+            const double tx = p_x[tgt];
+            const double ty = p_y[tgt];
+            const int32_t start = fl_unit_start[f];
+            const int32_t cnt = fl_unit_count[f];
+            const int32_t end = start + cnt;
+            const bool all_alive = (alive_c == cnt);
+
+            // Step 2a: G2 stuck-unit jitter + move toward target with heading turn limit + track exact fleet AABB
+            double min_x = 1e300, max_x = -1e300, min_y = 1e300, max_y = -1e300;
+            const double stuck_thresh = sub_step_dist / STUCK_DIST_DIVISOR;
+            for (int32_t u = start; u < end; ++u) {
+                if (!all_alive && !u_alive[u]) continue;
+                double x = ux[u];
+                double y = uy[u];
+                if (u_age && u_age[u] > 0) {
+                    if (std::fabs(x - u_px[u]) + std::fabs(y - u_py[u]) < stuck_thresh
+                        && ((u_uid[u] + u_age[u]) % STUCK_JITTER_MOD) == 0) {
+                        const uint32_t hseed = static_cast<uint32_t>(u_uid[u]) * 1000003u
+                                             ^ static_cast<uint32_t>(u_age[u]) * 2654435761u;
+                        x += (spawn_hash_u01(hseed + 1u) * 2.0 - 1.0) * sub_step_dist;
+                        y += (spawn_hash_u01(hseed + 2u) * 2.0 - 1.0) * sub_step_dist;
+                    }
+                }
+                if (u_px) {
+                    u_px[u] = x;
+                    u_py[u] = y;
+                }
+                const double dx = tx - x;
+                const double dy = ty - y;
+                const double dist = dist2d(dx, dy);
+                if (dist > 0.0) {
+                    const double des_x = dx / dist;
+                    const double des_y = dy / dist;
+                    double hx = uhx[u];
+                    double hy = uhy[u];
+                    const double dot = hx * des_x + hy * des_y;
+                    const double u_tr = u_turn_rate ? u_turn_rate[u] : turn_rate;
+                    double u_cos = cos_max;
+                    double u_sin = sin_max;
+                    bool u_instant = instant_turn;
+                    if (u_tr != turn_rate) {
+                        const double u_max_turn = u_tr * sub_dt;
+                        u_instant = (u_tr <= 0.0) || (u_max_turn >= PI);
+                        if (!u_instant) {
+                            u_cos = std::cos(u_max_turn);
+                            u_sin = std::sin(u_max_turn);
+                        }
+                    }
+                    if (u_instant || dot >= u_cos) {
+                        hx = des_x;
+                        hy = des_y;
+                        if (u_turn_clock) u_turn_clock[u] = 0.0;
+                        if (dist <= sub_step_dist) {
+                            x = tx;
+                            y = ty;
+                        } else {
+                            x += hx * sub_step_dist;
+                            y += hy * sub_step_dist;
+                        }
+                    } else {
+                        const double cross = hx * des_y - hy * des_x;
+                        const double turn_sign = (cross >= 0.0) ? 1.0 : -1.0;
+                        const double s_rot = turn_sign * u_sin;
+                        const double nhx = hx * u_cos - hy * s_rot;
+                        const double nhy = hx * s_rot + hy * u_cos;
+                        const double hn = dist2d(nhx, nhy);
+                        if (hn > 0.0) {
+                            hx = nhx / hn;
+                            hy = nhy / hn;
+                        } else {
+                            hx = des_x;
+                            hy = des_y;
+                        }
+                        if (u_turn_clock) {
+                            const double tc = u_turn_clock[u] + sub_dt;
+                            u_turn_clock[u] = tc;
+                            if (tc > 1.0 && u_turn_rate) {
+                                u_turn_rate[u] = u_tr + sub_dt * TURN_ESCALATE_PER_SEC;
+                            }
+                        }
+                        const double align = hx * des_x + hy * des_y;
+                        const double speed_scale =
+                            turn_min_speed_factor + (1.0 - turn_min_speed_factor) * (align > 0.0 ? align : 0.0);
+                        const double step = sub_step_dist * speed_scale;
+                        x += hx * step;
+                        y += hy * step;
+                    }
+                    uhx[u] = hx;
+                    uhy[u] = hy;
+                    ux[u] = x;
+                    uy[u] = y;
+                }
+                if (u_age) ++u_age[u];
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+            }
+
+            // Step 2b: Touch-to-land check (before collide_loop, matching real G2 unit_loop @0x453e50)
+            int32_t alive_left = alive_c;
+            const double land_r = p_land_r[tgt];
+            const double land_r_g = land_r + 1e-6;
+            if (max_x >= tx - land_r_g && min_x <= tx + land_r_g &&
+                max_y >= ty - land_r_g && min_y <= ty + land_r_g) {
+                const double land_r2_g = p_land_r2_guard[tgt];
+                const int32_t owner = fl_owner[f];
+                const double spu = fl_spu[f];
+
+                for (int32_t u = start; u < end; ++u) {
+                    if (!all_alive && !u_alive[u]) continue;
+                    const double dx = tx - ux[u];
+                    const double dy = ty - uy[u];
+                    const double d2 = dx * dx + dy * dy;
+                    if (d2 <= land_r2_g && std::sqrt(d2) <= land_r) {
+                        u_alive[u] = 0;
+                        --alive_left;
+
+                        ArrivalBucket& b = arr_buckets[tgt];
+                        if (b.count == 0) {
+                            dirty_planets[n_dirty++] = tgt;
+                            if (p_ships[tgt] > 0.0) {
+                                b.owners[0] = p_owner[tgt];
+                                b.ships[0] = p_ships[tgt];
+                                b.count = 1;
+                            }
+                        }
+                        bool found = false;
+                        for (int32_t k = 0; k < b.count; ++k) {
+                            if (b.owners[k] == owner) {
+                                b.ships[k] += spu;
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found && b.count < MAX_ARR_OWNERS) {
+                            b.owners[b.count] = owner;
+                            b.ships[b.count] = spu;
+                            b.count++;
+                        }
+                    }
+                }
+                fl_alive_cnt[f] = alive_left;
+            }
+            if (alive_left <= 0) continue;
+            const bool all_alive_after = (alive_left == cnt);
+
+            // Step 3: collide_loop phase 1 - Planet collider radial pushout (exact AABB broadphase)
+            bool any_exact_hit = false;
+            for (int32_t p = 0; p < n_planets; ++p) {
+                if (p == tgt) continue;
+                const double mr = p_min_r[p];
+                if (p_x[p] + mr >= min_x && p_x[p] - mr <= max_x &&
+                    p_y[p] + mr >= min_y && p_y[p] - mr <= max_y) {
+                    any_exact_hit = true;
+                    break;
+                }
+            }
+
+            if (any_exact_hit) {
+                int32_t n_near = 0;
+                const double pad_min_x = min_x - max_mr;
+                const double pad_max_x = max_x + max_mr;
+                const double pad_min_y = min_y - max_mr;
+                const double pad_max_y = max_y + max_mr;
+                for (int32_t p = 0; p < n_planets; ++p) {
+                    if (p == tgt) continue;
+                    const double mr = p_min_r[p];
+                    if (p_x[p] + mr >= pad_min_x && p_x[p] - mr <= pad_max_x &&
+                        p_y[p] + mr >= pad_min_y && p_y[p] - mr <= pad_max_y) {
+                        near_planets[n_near++] = p;
+                    }
+                }
+                for (int32_t u = start; u < end; ++u) {
+                    if (!all_alive_after && !u_alive[u]) continue;
+                    double x = ux[u];
+                    double y = uy[u];
+                    for (int32_t ni = 0; ni < n_near; ++ni) {
+                        const int32_t p = near_planets[ni];
+                        const double dx = x - p_x[p];
+                        const double dy = y - p_y[p];
+                        const double d2 = dx * dx + dy * dy;
+                        if (d2 < p_min_r2[p]) {
+                            const double mr = p_min_r[p];
+                            if (d2 > EPS_DIST2) {
+                                const double dist = std::sqrt(d2);
+                                double nx = dx / dist;
+                                double ny = dy / dist;
+                                if (obstacle_escape_eps > 0.0) {
+                                    const double tdx = tx - p_x[p];
+                                    const double tdy = ty - p_y[p];
+                                    const double td = std::sqrt(tdx * tdx + tdy * tdy);
+                                    if (td > 1e-6) {
+                                        const double tnx = tdx / td;
+                                        const double tny = tdy / td;
+                                        const double dot = nx * tnx + ny * tny;
+                                        if (dot < ANTIPODE_DOT_THRESHOLD) {
+                                            const double cross = tnx * ny - tny * nx;
+                                            const double sign = (std::fabs(cross) > 1e-9)
+                                                ? (cross > 0.0 ? 1.0 : -1.0)
+                                                : ((((u - start) & 1) == 0) ? 1.0 : -1.0);
+                                            nx += (-tny) * sign * obstacle_escape_eps;
+                                            ny += (tnx) * sign * obstacle_escape_eps;
+                                            const double nn = std::sqrt(nx * nx + ny * ny);
+                                            nx /= nn;
+                                            ny /= nn;
+                                        }
+                                    }
+                                }
+                                x = p_x[p] + nx * mr;
+                                y = p_y[p] + ny * mr;
+                            } else {
+                                const double tdx = tx - p_x[p];
+                                const double tdy = ty - p_y[p];
+                                const double td2 = tdx * tdx + tdy * tdy;
+                                if (td2 > EPS_DIST2) {
+                                    const double td = std::sqrt(td2);
+                                    x = p_x[p] + (tdx / td) * mr;
+                                    y = p_y[p] + (tdy / td) * mr;
+                                } else {
+                                    x = p_x[p] + mr;
+                                    y = p_y[p];
+                                }
+                            }
+                        }
+                    }
+                    ux[u] = x;
+                    uy[u] = y;
+                }
+            }
+        }
+
+        // Step 2c: Resolve gradual combat on planets with arrivals
+        for (int32_t di = 0; di < n_dirty; ++di) {
+            const int32_t p = dirty_planets[di];
+            ArrivalBucket& b = arr_buckets[p];
+            const int32_t cnt = b.count;
+            if (cnt == 1) {
+                p_owner[p] = b.owners[0];
+                p_ships[p] = b.ships[0];
+            } else if (cnt >= 2) {
+                double top_v = -1.0;
+                double sec_v = -1.0;
+                int32_t top_o = p_owner[p];
+                for (int32_t k = 0; k < cnt; ++k) {
+                    const double v = b.ships[k];
+                    const int32_t o = b.owners[k];
+                    if (v > top_v) {
+                        sec_v = top_v;
+                        top_v = v;
+                        top_o = o;
+                    } else if (v > sec_v) {
+                        sec_v = v;
+                    }
+                }
+                if (std::fabs(top_v - sec_v) <= TIE_EPS) {
+                    p_ships[p] = 0.0;
+                } else {
+                    p_owner[p] = top_o;
+                    p_ships[p] = top_v - sec_v;
+                }
+            }
+            b.count = 0;
+        }
+
+        // Step 4: collide_loop phase 2 - Same-owner same-target ship-ship circle separation
         if (sep_stiffness > 0.0) {
             const bool ship_cap = (sep_mode == 1 && max_sep_push > 0.0);
             const bool pair_cap = (sep_mode == 0 && max_sep_push > 0.0);
             const double cap2 = (max_sep_push > 0.0) ? (max_sep_push * max_sep_push) : 0.0;
 
-            for (int32_t tgt = 0; tgt < n_planets; ++tgt) {
-                const int32_t nf_tgt = tgt_cnt[tgt];
-                if (nf_tgt <= 0) continue;
+            for (int32_t g = 0; g < n_groups; ++g) {
+                const int32_t nf_grp = grp_cnt[g];
+                if (nf_grp <= 0) continue;
 
-                if (nf_tgt == 1) {
-                    const int32_t f = tgt_head[tgt];
+                if (nf_grp == 1) {
+                    const int32_t f = grp_head[g];
                     const int32_t alive_c = fl_alive_cnt[f];
                     if (alive_c <= 1) continue;
                     const int32_t start = fl_unit_start[f];
@@ -708,7 +1017,7 @@ static int32_t run_physics_substeps_core(
                     double sl_x0[MAX_SLICES], sl_x1[MAX_SLICES], sl_y0[MAX_SLICES], sl_y1[MAX_SLICES];
                     int32_t n_slices = 0;
                     int32_t m = 0;
-                    for (int32_t f = tgt_head[tgt]; f >= 0; f = fl_next[f]) {
+                    for (int32_t f = grp_head[g]; f >= 0; f = fl_next[f]) {
                         const int32_t alive_c = fl_alive_cnt[f];
                         if (alive_c <= 0) continue;
                         const int32_t start = fl_unit_start[f];
@@ -840,250 +1149,6 @@ static int32_t run_physics_substeps_core(
                 }
             }
         }
-
-        // 3. Move toward target + 4. Planet collider pushout + 5a. Touch-to-land
-        int32_t n_dirty = 0;
-
-        for (int32_t f = 0; f < n_fleets; ++f) {
-            const int32_t alive_c = fl_alive_cnt[f];
-            if (alive_c <= 0) continue;
-            const int32_t tgt = fl_target_idx[f];
-            if (tgt < 0 || tgt >= n_planets) {
-                fl_alive_cnt[f] = 0;
-                continue;
-            }
-            const double tx = p_x[tgt];
-            const double ty = p_y[tgt];
-            const int32_t start = fl_unit_start[f];
-            const int32_t cnt = fl_unit_count[f];
-            const int32_t end = start + cnt;
-            const bool all_alive = (alive_c == cnt);
-
-            // Step 3: Move toward target with heading turn limit + track exact fleet AABB
-            double min_x = 1e300, max_x = -1e300, min_y = 1e300, max_y = -1e300;
-            for (int32_t u = start; u < end; ++u) {
-                if (!all_alive && !u_alive[u]) continue;
-                double x = ux[u];
-                double y = uy[u];
-                const double dx = tx - x;
-                const double dy = ty - y;
-                const double dist = dist2d(dx, dy);
-                if (dist > 0.0) {
-                    const double des_x = dx / dist;
-                    const double des_y = dy / dist;
-                    double hx = uhx[u];
-                    double hy = uhy[u];
-                    const double dot = hx * des_x + hy * des_y;
-                    if (instant_turn || dot >= cos_max) {
-                        hx = des_x;
-                        hy = des_y;
-                        if (dist <= sub_step_dist) {
-                            x = tx;
-                            y = ty;
-                        } else {
-                            x += hx * sub_step_dist;
-                            y += hy * sub_step_dist;
-                        }
-                    } else {
-                        const double cross = hx * des_y - hy * des_x;
-                        const double turn_sign = (cross >= 0.0) ? 1.0 : -1.0;
-                        const double s_rot = turn_sign * sin_max;
-                        const double nhx = hx * cos_max - hy * s_rot;
-                        const double nhy = hx * s_rot + hy * cos_max;
-                        const double hn = dist2d(nhx, nhy);
-                        if (hn > 0.0) {
-                            hx = nhx / hn;
-                            hy = nhy / hn;
-                        } else {
-                            hx = des_x;
-                            hy = des_y;
-                        }
-                        const double align = hx * des_x + hy * des_y;
-                        const double speed_scale =
-                            turn_min_speed_factor + (1.0 - turn_min_speed_factor) * (align > 0.0 ? align : 0.0);
-                        const double step = sub_step_dist * speed_scale;
-                        x += hx * step;
-                        y += hy * step;
-                    }
-                    uhx[u] = hx;
-                    uhy[u] = hy;
-                    ux[u] = x;
-                    uy[u] = y;
-                }
-                if (x < min_x) min_x = x;
-                if (x > max_x) max_x = x;
-                if (y < min_y) min_y = y;
-                if (y > max_y) max_y = y;
-            }
-
-            // Exact zero-margin broadphase: check if any planet p != tgt overlaps the fleet AABB
-            bool any_exact_hit = false;
-            for (int32_t p = 0; p < n_planets; ++p) {
-                if (p == tgt) continue;
-                const double mr = p_min_r[p];
-                if (p_x[p] + mr >= min_x && p_x[p] - mr <= max_x &&
-                    p_y[p] + mr >= min_y && p_y[p] - mr <= max_y) {
-                    any_exact_hit = true;
-                    break;
-                }
-            }
-
-            // Step 4: Planet collider radial pushout (padded candidate list preserves exactness)
-            if (any_exact_hit) {
-                int32_t n_near = 0;
-                const double pad_min_x = min_x - max_mr;
-                const double pad_max_x = max_x + max_mr;
-                const double pad_min_y = min_y - max_mr;
-                const double pad_max_y = max_y + max_mr;
-                for (int32_t p = 0; p < n_planets; ++p) {
-                    if (p == tgt) continue;
-                    const double mr = p_min_r[p];
-                    if (p_x[p] + mr >= pad_min_x && p_x[p] - mr <= pad_max_x &&
-                        p_y[p] + mr >= pad_min_y && p_y[p] - mr <= pad_max_y) {
-                        near_planets[n_near++] = p;
-                    }
-                }
-                for (int32_t u = start; u < end; ++u) {
-                    if (!all_alive && !u_alive[u]) continue;
-                    double x = ux[u];
-                    double y = uy[u];
-                    for (int32_t ni = 0; ni < n_near; ++ni) {
-                        const int32_t p = near_planets[ni];
-                        const double dx = x - p_x[p];
-                        const double dy = y - p_y[p];
-                        const double d2 = dx * dx + dy * dy;
-                        if (d2 < p_min_r2[p]) {
-                            const double mr = p_min_r[p];
-                            if (d2 > EPS_DIST2) {
-                                const double dist = std::sqrt(d2);
-                                double nx = dx / dist;
-                                double ny = dy / dist;
-                                if (obstacle_escape_eps > 0.0) {
-                                    const double tdx = tx - p_x[p];
-                                    const double tdy = ty - p_y[p];
-                                    const double td = std::sqrt(tdx * tdx + tdy * tdy);
-                                    if (td > 1e-6) {
-                                        const double tnx = tdx / td;
-                                        const double tny = tdy / td;
-                                        const double dot = nx * tnx + ny * tny;
-                                        if (dot < ANTIPODE_DOT_THRESHOLD) {
-                                            const double cross = tnx * ny - tny * nx;
-                                            const double sign = (std::fabs(cross) > 1e-9)
-                                                ? (cross > 0.0 ? 1.0 : -1.0)
-                                                : ((((u - start) & 1) == 0) ? 1.0 : -1.0);
-                                            nx += (-tny) * sign * obstacle_escape_eps;
-                                            ny += (tnx) * sign * obstacle_escape_eps;
-                                            const double nn = std::sqrt(nx * nx + ny * ny);
-                                            nx /= nn;
-                                            ny /= nn;
-                                        }
-                                    }
-                                }
-                                x = p_x[p] + nx * mr;
-                                y = p_y[p] + ny * mr;
-                            } else {
-                                const double tdx = tx - p_x[p];
-                                const double tdy = ty - p_y[p];
-                                const double td2 = tdx * tdx + tdy * tdy;
-                                if (td2 > EPS_DIST2) {
-                                    const double td = std::sqrt(td2);
-                                    x = p_x[p] + (tdx / td) * mr;
-                                    y = p_y[p] + (tdy / td) * mr;
-                                } else {
-                                    x = p_x[p] + mr;
-                                    y = p_y[p];
-                                }
-                            }
-                        }
-                    }
-                    ux[u] = x;
-                    uy[u] = y;
-                    if (x < min_x) min_x = x;
-                    if (x > max_x) max_x = x;
-                    if (y < min_y) min_y = y;
-                    if (y > max_y) max_y = y;
-                }
-            }
-
-            // Step 5a: Touch-to-land check (exact fleet-AABB early-out skips mid-flight fleets)
-            const double land_r = p_land_r[tgt];
-            const double land_r_g = land_r + 1e-6;
-            if (max_x >= tx - land_r_g && min_x <= tx + land_r_g &&
-                max_y >= ty - land_r_g && min_y <= ty + land_r_g) {
-                const double land_r2_g = p_land_r2_guard[tgt];
-                const int32_t owner = fl_owner[f];
-                const double spu = fl_spu[f];
-                int32_t alive_left = alive_c;
-
-                for (int32_t u = start; u < end; ++u) {
-                    if (!all_alive && !u_alive[u]) continue;
-                    const double dx = tx - ux[u];
-                    const double dy = ty - uy[u];
-                    const double d2 = dx * dx + dy * dy;
-                    if (d2 <= land_r2_g && std::sqrt(d2) <= land_r) {
-                        u_alive[u] = 0;
-                        --alive_left;
-
-                        ArrivalBucket& b = arr_buckets[tgt];
-                        if (b.count == 0) {
-                            dirty_planets[n_dirty++] = tgt;
-                            if (p_ships[tgt] > 0.0) {
-                                b.owners[0] = p_owner[tgt];
-                                b.ships[0] = p_ships[tgt];
-                                b.count = 1;
-                            }
-                        }
-                        bool found = false;
-                        for (int32_t k = 0; k < b.count; ++k) {
-                            if (b.owners[k] == owner) {
-                                b.ships[k] += spu;
-                                found = true;
-                                break;
-                            }
-                        }
-                        if (!found && b.count < MAX_ARR_OWNERS) {
-                            b.owners[b.count] = owner;
-                            b.ships[b.count] = spu;
-                            b.count++;
-                        }
-                    }
-                }
-                fl_alive_cnt[f] = alive_left;
-            }
-        }
-
-        // Step 5b: Resolve gradual combat on planets with arrivals
-        for (int32_t di = 0; di < n_dirty; ++di) {
-            const int32_t p = dirty_planets[di];
-            ArrivalBucket& b = arr_buckets[p];
-            const int32_t cnt = b.count;
-            if (cnt == 1) {
-                p_owner[p] = b.owners[0];
-                p_ships[p] = b.ships[0];
-            } else if (cnt >= 2) {
-                double top_v = -1.0;
-                double sec_v = -1.0;
-                int32_t top_o = p_owner[p];
-                for (int32_t k = 0; k < cnt; ++k) {
-                    const double v = b.ships[k];
-                    const int32_t o = b.owners[k];
-                    if (v > top_v) {
-                        sec_v = top_v;
-                        top_v = v;
-                        top_o = o;
-                    } else if (v > sec_v) {
-                        sec_v = v;
-                    }
-                }
-                if (std::fabs(top_v - sec_v) <= TIE_EPS) {
-                    p_ships[p] = 0.0;
-                } else {
-                    p_owner[p] = top_o;
-                    p_ships[p] = top_v - sec_v;
-                }
-            }
-            b.count = 0;
-        }
         } // end substeps loop
 
         if (n_ticks > 1) {
@@ -1120,6 +1185,14 @@ static int32_t run_physics_substeps_core(
                                         uy[wp] = uy[u];
                                         uhx[wp] = uhx[u];
                                         uhy[wp] = uhy[u];
+                                        if (u_px) {
+                                            u_px[wp] = u_px[u];
+                                            u_py[wp] = u_py[u];
+                                            u_age[wp] = u_age[u];
+                                            u_uid[wp] = u_uid[u];
+                                            u_turn_rate[wp] = u_turn_rate[u];
+                                            u_turn_clock[wp] = u_turn_clock[u];
+                                        }
                                     }
                                     u_alive[wp] = 1;
                                     ++wp;
@@ -1133,7 +1206,7 @@ static int32_t run_physics_substeps_core(
         }
     } // end ticks loop
 
-    // 6. Compact alive units in-place & compute fleet summaries
+    // 6. Compact alive units in-place & compute fleet summaries (G2 fleets_loop @0x442720)
     int32_t write_pos = 0;
     for (int32_t f = 0; f < n_fleets; ++f) {
         const int32_t old_start = fl_unit_start[f];
@@ -1141,6 +1214,7 @@ static int32_t run_physics_substeps_core(
         const int32_t new_start = write_pos;
         double sum_x = 0.0;
         double sum_y = 0.0;
+        double min_x = 1e300, max_x = -1e300, min_y = 1e300, max_y = -1e300;
         int32_t kept = 0;
 
         if (fl_alive_cnt[f] == old_count && old_count > 0) {
@@ -1149,10 +1223,24 @@ static int32_t run_physics_substeps_core(
                 std::memmove(uy + write_pos, uy + old_start, (size_t)old_count * sizeof(double));
                 std::memmove(uhx + write_pos, uhx + old_start, (size_t)old_count * sizeof(double));
                 std::memmove(uhy + write_pos, uhy + old_start, (size_t)old_count * sizeof(double));
+                if (u_px) {
+                    std::memmove(u_px + write_pos, u_px + old_start, (size_t)old_count * sizeof(double));
+                    std::memmove(u_py + write_pos, u_py + old_start, (size_t)old_count * sizeof(double));
+                    std::memmove(u_age + write_pos, u_age + old_start, (size_t)old_count * sizeof(int32_t));
+                    std::memmove(u_uid + write_pos, u_uid + old_start, (size_t)old_count * sizeof(int32_t));
+                    std::memmove(u_turn_rate + write_pos, u_turn_rate + old_start, (size_t)old_count * sizeof(double));
+                    std::memmove(u_turn_clock + write_pos, u_turn_clock + old_start, (size_t)old_count * sizeof(double));
+                }
             }
             for (int32_t u = new_start; u < new_start + old_count; ++u) {
-                sum_x += ux[u];
-                sum_y += uy[u];
+                const double x = ux[u];
+                const double y = uy[u];
+                sum_x += x;
+                sum_y += y;
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
             }
             kept = old_count;
             write_pos += old_count;
@@ -1165,8 +1253,20 @@ static int32_t run_physics_substeps_core(
                     uy[write_pos] = y;
                     uhx[write_pos] = uhx[u];
                     uhy[write_pos] = uhy[u];
+                    if (u_px) {
+                        u_px[write_pos] = u_px[u];
+                        u_py[write_pos] = u_py[u];
+                        u_age[write_pos] = u_age[u];
+                        u_uid[write_pos] = u_uid[u];
+                        u_turn_rate[write_pos] = u_turn_rate[u];
+                        u_turn_clock[write_pos] = u_turn_clock[u];
+                    }
                     sum_x += x;
                     sum_y += y;
+                    if (x < min_x) min_x = x;
+                    if (x > max_x) max_x = x;
+                    if (y < min_y) min_y = y;
+                    if (y > max_y) max_y = y;
                     ++write_pos;
                     ++kept;
                 }
@@ -1176,24 +1276,15 @@ static int32_t run_physics_substeps_core(
         fl_unit_start[f] = new_start;
         fl_unit_count[f] = kept;
         if (kept > 0) {
-            const double cx = sum_x / (double)kept;
-            const double cy = sum_y / (double)kept;
-            double max_d2 = 0.0;
-            for (int32_t u = new_start; u < new_start + kept; ++u) {
-                const double dx = ux[u] - cx;
-                const double dy = uy[u] - cy;
-                const double d2 = dx * dx + dy * dy;
-                if (d2 > max_d2) max_d2 = d2;
-            }
             fl_out_ships[f] = (double)kept * fl_spu[f];
-            fl_out_cx[f] = cx;
-            fl_out_cy[f] = cy;
-            fl_out_radius[f] = std::sqrt(max_d2) + ship_radius;
+            fl_out_cx[f] = sum_x / (double)kept;
+            fl_out_cy[f] = sum_y / (double)kept;
+            fl_out_radius[f] = (kept > 1) ? (((max_x - min_x) + (max_y - min_y)) / 5.0) : 0.0;
         } else {
             fl_out_ships[f] = 0.0;
             fl_out_cx[f] = 0.0;
             fl_out_cy[f] = 0.0;
-            fl_out_radius[f] = ship_radius;
+            fl_out_radius[f] = 0.0;
         }
     }
 
@@ -1223,6 +1314,12 @@ int32_t run_physics_substeps(
     double* __restrict__ uy,
     double* __restrict__ uhx,
     double* __restrict__ uhy,
+    double* __restrict__ u_px,
+    double* __restrict__ u_py,
+    int32_t* __restrict__ u_age,
+    int32_t* __restrict__ u_uid,
+    double* __restrict__ u_turn_rate,
+    double* __restrict__ u_turn_clock,
     double tick_dt,
     double fleet_speed,
     int32_t substeps,
@@ -1248,8 +1345,11 @@ int32_t run_physics_substeps(
     double* __restrict__ p_land_r2_guard,
     double* __restrict__ p_prod_sub,
     int32_t* __restrict__ tgt_head,
-    int32_t* __restrict__ tgt_tail,
-    int32_t* __restrict__ tgt_cnt,
+    int32_t* __restrict__ grp_head,
+    int32_t* __restrict__ grp_tail,
+    int32_t* __restrict__ grp_cnt,
+    int32_t* __restrict__ grp_owner,
+    int32_t* __restrict__ grp_next,
     int32_t* __restrict__ fl_next,
     int32_t* __restrict__ grp_uids,
     double* __restrict__ grp_x,
@@ -1260,13 +1360,14 @@ int32_t run_physics_substeps(
         n_fleets, fl_owner, fl_target_idx, const_cast<double*>(fl_spu), fl_unit_start, fl_unit_count,
         fl_out_ships, fl_out_cx, fl_out_cy, fl_out_radius,
         total_units, ux, uy, uhx, uhy,
+        u_px, u_py, u_age, u_uid, u_turn_rate, u_turn_clock,
         tick_dt, fleet_speed, substeps, ship_radius,
         sep_stiffness, max_sep_push, sep_mode, prod_divisor, obstacle_escape_eps,
         turn_rate, turn_min_speed_factor,
         u_alive, fl_alive_cnt, tmp_x, tmp_y,
         arr_buckets, dirty_planets, near_planets,
         p_min_r, p_min_r2, p_land_r, p_land_r2_guard, p_prod_sub,
-        tgt_head, tgt_tail, tgt_cnt, fl_next, grp_uids, grp_x, grp_y,
+        tgt_head, grp_head, grp_tail, grp_cnt, grp_owner, grp_next, fl_next, grp_uids, grp_x, grp_y,
         1,
         nullptr,
         nullptr
@@ -1311,6 +1412,7 @@ struct SimState {
     // Dynamic scalar state
     int32_t tick;
     int32_t next_fleet_id;
+    int32_t next_uid;
     int32_t done;
     int32_t winner;
 
@@ -1344,6 +1446,12 @@ struct SimState {
     double uy[SIM_MAX_UNITS];
     double uhx[SIM_MAX_UNITS];
     double uhy[SIM_MAX_UNITS];
+    double u_px[SIM_MAX_UNITS];
+    double u_py[SIM_MAX_UNITS];
+    int32_t u_age[SIM_MAX_UNITS];
+    int32_t u_uid[SIM_MAX_UNITS];
+    double u_turn_rate[SIM_MAX_UNITS];
+    double u_turn_clock[SIM_MAX_UNITS];
 
     int32_t find_planet_idx(int32_t planet_id) const {
         for (int32_t i = 0; i < n_planets; ++i) {
@@ -1426,8 +1534,10 @@ struct SimState {
         if (p_ships[si] < 1.0 - TIE_EPS) return -1;
 
         const int32_t pct = percent < 1 ? 1 : (percent > 100 ? 100 : percent);
-        const double frac_ships = p_ships[si] * ((double)pct / 100.0);
-        const double send_ships = (frac_ships < p_ships[si]) ? frac_ships : p_ships[si];
+        // Exact Galcon 2 send formula (verified via send_rounding_edges + prod_and_rounding):
+        // min(p_ships, floor(p_ships * pct / 100 + 0.5))
+        const double rounded = std::floor(p_ships[si] * ((double)pct / 100.0) + 0.5);
+        const double send_ships = (rounded < p_ships[si]) ? rounded : p_ships[si];
         if (send_ships < 1.0 - TIE_EPS) return -1;
 
         double total_planet_ships = 0.0;
@@ -1448,12 +1558,11 @@ struct SimState {
         const double dx = p_x[di] - p_x[si];
         const double dy = p_y[di] - p_y[si];
         const double raw_d = dist2d(dx, dy);
-        const double d = (raw_d > 1e-6) ? raw_d : 1e-6;
+        const double hx0 = (raw_d > 1e-6) ? (dx / raw_d) : 1.0;
+        const double hy0 = (raw_d > 1e-6) ? (dy / raw_d) : 0.0;
         const double spawn_r = p_radius[si] + ship_radius;
-        const double sx = p_x[si] + (dx / d) * spawn_r;
-        const double sy = p_y[si] + (dy / d) * spawn_r;
-        const double hx0 = (raw_d > 1e-6) ? (dx / d) : 1.0;
-        const double hy0 = (raw_d > 1e-6) ? (dy / d) : 0.0;
+        const double sx = p_x[si] + hx0 * spawn_r;
+        const double sy = p_y[si] + hy0 * spawn_r;
 
         const int32_t f = n_fleets++;
         const int32_t fid = next_fleet_id++;
@@ -1472,27 +1581,47 @@ struct SimState {
             uy[u_start] = sy;
             uhx[u_start] = hx0;
             uhy[u_start] = hy0;
+            u_px[u_start] = sx;
+            u_py[u_start] = sy;
+            u_age[u_start] = 0;
+            u_uid[u_start] = next_uid++;
+            u_turn_rate[u_start] = turn_rate;
+            u_turn_clock[u_start] = 0.0;
             fl_cx[f] = sx;
             fl_cy[f] = sy;
-            fl_radius[f] = ship_radius;
+            fl_radius[f] = 0.0;
         } else {
             double* const fux = ux + u_start;
             double* const fuy = uy + u_start;
-            const double two_pi = 2.0 * PI;
-            const uint32_t seed_base = static_cast<uint32_t>(fid) * 1000003u;
-            for (int32_t j = 0; j < parts; ++j) {
-                const uint32_t uj = static_cast<uint32_t>(j);
-                const double u1 = spawn_hash_u01(seed_base + uj * 2u + 1u);
-                const double u2 = spawn_hash_u01(seed_base + uj * 2u + 2u);
-                const double r = SPAWN_AREA_RADIUS * std::sqrt(u1);
-                const double ang = two_pi * u2;
-                fux[j] = sx + r * std::cos(ang);
-                fuy[j] = sy + r * std::sin(ang);
-            }
-
+            const double lx = p_x[si] + hx0 * p_radius[si];
+            const double ly = p_y[si] + hy0 * p_radius[si];
             const double tx = p_x[di];
             const double ty = p_y[di];
-            const double min_sep = 2.0 * ship_radius;
+            const double two_pi = 2.0 * PI;
+            const uint32_t seed_base = static_cast<uint32_t>(fid) * 1000003u;
+            const double base_ang = two_pi * spawn_hash_u01(seed_base);
+            const double spawn_disc_r = SPAWN_AREA_RADIUS * std::sqrt(static_cast<double>(parts));
+            const double parts_f = static_cast<double>(parts);
+            for (int32_t j = 0; j < parts; ++j) {
+                const double r = spawn_disc_r * std::sqrt((static_cast<double>(j) + 0.5) / parts_f);
+                const double ang = base_ang + GOLDEN_ANGLE * static_cast<double>(j);
+                const double px = lx + r * std::cos(ang);
+                const double py = ly + r * std::sin(ang);
+                const double hdx = tx - px;
+                const double hdy = ty - py;
+                const double hd2 = hdx * hdx + hdy * hdy;
+                double chx = hx0;
+                double chy = hy0;
+                if (hd2 > EPS_DIST2) {
+                    const double hd = std::sqrt(hd2);
+                    chx = hdx / hd;
+                    chy = hdy / hd;
+                }
+                fux[j] = px + chx * ship_radius;
+                fuy[j] = py + chy * ship_radius;
+            }
+
+            const double min_sep = DEFAULT_SHIP_SEP_DIST;
             const double min_sep2 = min_sep * min_sep;
             const double half_k = 0.5 * sep_stiffness;
             const double cap2 = max_sep_push * max_sep_push;
@@ -1616,35 +1745,38 @@ struct SimState {
 
             double sum_x = 0.0;
             double sum_y = 0.0;
+            double min_x = 1e300, max_x = -1e300, min_y = 1e300, max_y = -1e300;
             for (int32_t j = 0; j < parts; ++j) {
                 const double xj = fux[j];
                 const double yj = fuy[j];
                 sum_x += xj;
                 sum_y += yj;
+                if (xj < min_x) min_x = xj;
+                if (xj > max_x) max_x = xj;
+                if (yj < min_y) min_y = yj;
+                if (yj > max_y) max_y = yj;
+                const int32_t ui = u_start + j;
+                u_px[ui] = xj;
+                u_py[ui] = yj;
+                u_age[ui] = 0;
+                u_uid[ui] = next_uid++;
+                u_turn_rate[ui] = turn_rate;
+                u_turn_clock[ui] = 0.0;
                 const double hdx = tx - xj;
                 const double hdy = ty - yj;
                 const double hd2 = hdx * hdx + hdy * hdy;
                 if (hd2 > EPS_DIST2) {
                     const double hd = std::sqrt(hd2);
-                    uhx[u_start + j] = hdx / hd;
-                    uhy[u_start + j] = hdy / hd;
+                    uhx[ui] = hdx / hd;
+                    uhy[ui] = hdy / hd;
                 } else {
-                    uhx[u_start + j] = hx0;
-                    uhy[u_start + j] = hy0;
+                    uhx[ui] = hx0;
+                    uhy[ui] = hy0;
                 }
             }
-            const double cx = sum_x / (double)parts;
-            const double cy = sum_y / (double)parts;
-            double max_d2 = 0.0;
-            for (int32_t j = 0; j < parts; ++j) {
-                const double ddx = fux[j] - cx;
-                const double ddy = fuy[j] - cy;
-                const double dd2 = ddx * ddx + ddy * ddy;
-                if (dd2 > max_d2) max_d2 = dd2;
-            }
-            fl_cx[f] = cx;
-            fl_cy[f] = cy;
-            fl_radius[f] = std::sqrt(max_d2) + ship_radius;
+            fl_cx[f] = sum_x / (double)parts;
+            fl_cy[f] = sum_y / (double)parts;
+            fl_radius[f] = ((max_x - min_x) + (max_y - min_y)) / 5.0;
         }
         n_units += parts;
         return fid;
@@ -1681,13 +1813,14 @@ struct SimState {
             fl_owner, fl_target_idx, fl_spu, fl_unit_start, fl_unit_count,
             fl_ships, fl_cx, fl_cy, fl_radius,
             n_units, ux, uy, uhx, uhy,
+            u_px, u_py, u_age, u_uid, u_turn_rate, u_turn_clock,
             tick_dt, fleet_speed, substeps, ship_radius,
             sep_stiffness, max_sep_push, sep_mode, prod_divisor, obstacle_escape_eps,
             turn_rate, turn_min_speed_factor,
             s.u_alive, s.fl_alive_cnt, s.tmp_x, s.tmp_y,
             s.arr_buckets, s.dirty_planets, s.near_planets,
             s.p_min_r, s.p_min_r2, s.p_land_r, s.p_land_r2_guard, s.p_prod_sub,
-            s.tgt_head, s.tgt_tail, s.tgt_cnt, s.fl_next, s.grp_uids, s.grp_x, s.grp_y
+            s.tgt_head, s.grp_head, s.grp_tail, s.grp_cnt, s.grp_owner, s.grp_next, s.fl_next, s.grp_uids, s.grp_x, s.grp_y
         );
 
         int32_t wf = 0;
@@ -1750,13 +1883,14 @@ struct SimState {
             fl_owner, fl_target_idx, fl_spu, fl_unit_start, fl_unit_count,
             fl_ships, fl_cx, fl_cy, fl_radius,
             n_units, ux, uy, uhx, uhy,
+            u_px, u_py, u_age, u_uid, u_turn_rate, u_turn_clock,
             tick_dt, fleet_speed, substeps, ship_radius,
             sep_stiffness, max_sep_push, sep_mode, prod_divisor, obstacle_escape_eps,
             turn_rate, turn_min_speed_factor,
             s.u_alive, s.fl_alive_cnt, s.tmp_x, s.tmp_y,
             s.arr_buckets, s.dirty_planets, s.near_planets,
             s.p_min_r, s.p_min_r2, s.p_land_r, s.p_land_r2_guard, s.p_prod_sub,
-            s.tgt_head, s.tgt_tail, s.tgt_cnt, s.fl_next, s.grp_uids, s.grp_x, s.grp_y,
+            s.tgt_head, s.grp_head, s.grp_tail, s.grp_cnt, s.grp_owner, s.grp_next, s.fl_next, s.grp_uids, s.grp_x, s.grp_y,
             n_ticks,
             &SimState::on_multi_tick_end,
             &ctx
@@ -1807,6 +1941,7 @@ static inline void copy_sim_state_fast(const SimState* src, SimState* dst) {
     dst->base_item_users = src->base_item_users;
     dst->tick = src->tick;
     dst->next_fleet_id = src->next_fleet_id;
+    dst->next_uid = src->next_uid;
     dst->done = src->done;
     dst->winner = src->winner;
 
@@ -1845,6 +1980,12 @@ static inline void copy_sim_state_fast(const SimState* src, SimState* dst) {
         std::memcpy(dst->uy, src->uy, (size_t)nu * sizeof(double));
         std::memcpy(dst->uhx, src->uhx, (size_t)nu * sizeof(double));
         std::memcpy(dst->uhy, src->uhy, (size_t)nu * sizeof(double));
+        std::memcpy(dst->u_px, src->u_px, (size_t)nu * sizeof(double));
+        std::memcpy(dst->u_py, src->u_py, (size_t)nu * sizeof(double));
+        std::memcpy(dst->u_age, src->u_age, (size_t)nu * sizeof(int32_t));
+        std::memcpy(dst->u_uid, src->u_uid, (size_t)nu * sizeof(int32_t));
+        std::memcpy(dst->u_turn_rate, src->u_turn_rate, (size_t)nu * sizeof(double));
+        std::memcpy(dst->u_turn_clock, src->u_turn_clock, (size_t)nu * sizeof(double));
     }
 }
 
@@ -1877,6 +2018,12 @@ int32_t step_physics_cpp(
     double* uy,
     double* uhx,
     double* uhy,
+    double* u_px,
+    double* u_py,
+    int32_t* u_age,
+    int32_t* u_uid,
+    double* u_turn_rate,
+    double* u_turn_clock,
     double tick_dt,
     double fleet_speed,
     int32_t substeps,
@@ -1899,13 +2046,14 @@ int32_t step_physics_cpp(
             n_fleets, fl_owner, fl_target_idx, fl_spu, fl_unit_start, fl_unit_count,
             fl_out_ships, fl_out_cx, fl_out_cy, fl_out_radius,
             total_units, ux, uy, uhx, uhy,
+            u_px, u_py, u_age, u_uid, u_turn_rate, u_turn_clock,
             tick_dt, fleet_speed, substeps, ship_radius,
             sep_stiffness, max_sep_push, sep_mode, prod_divisor, obstacle_escape_eps,
             turn_rate, turn_min_speed_factor,
             s.u_alive, s.fl_alive_cnt, s.tmp_x, s.tmp_y,
             s.arr_buckets, s.dirty_planets, s.near_planets,
             s.p_min_r, s.p_min_r2, s.p_land_r, s.p_land_r2_guard, s.p_prod_sub,
-            s.tgt_head, s.tgt_tail, s.tgt_cnt, s.fl_next, s.grp_uids, s.grp_x, s.grp_y
+            s.tgt_head, s.grp_head, s.grp_tail, s.grp_cnt, s.grp_owner, s.grp_next, s.fl_next, s.grp_uids, s.grp_x, s.grp_y
         );
     }
 
@@ -1926,8 +2074,11 @@ int32_t step_physics_cpp(
     std::vector<double> p_land_r2_guard(sz_p);
     std::vector<double> p_prod_sub(sz_p);
     std::vector<int32_t> tgt_head(sz_p);
-    std::vector<int32_t> tgt_tail(sz_p);
-    std::vector<int32_t> tgt_cnt(sz_p);
+    std::vector<int32_t> grp_head(sz_f);
+    std::vector<int32_t> grp_tail(sz_f);
+    std::vector<int32_t> grp_cnt(sz_f);
+    std::vector<int32_t> grp_owner(sz_f);
+    std::vector<int32_t> grp_next(sz_f);
     std::vector<int32_t> fl_next(sz_f);
     std::vector<int32_t> grp_uids(sz_u);
     std::vector<double> grp_x(sz_u);
@@ -1938,13 +2089,14 @@ int32_t step_physics_cpp(
         n_fleets, fl_owner, fl_target_idx, fl_spu, fl_unit_start, fl_unit_count,
         fl_out_ships, fl_out_cx, fl_out_cy, fl_out_radius,
         total_units, ux, uy, uhx, uhy,
+        u_px, u_py, u_age, u_uid, u_turn_rate, u_turn_clock,
         tick_dt, fleet_speed, substeps, ship_radius,
         sep_stiffness, max_sep_push, sep_mode, prod_divisor, obstacle_escape_eps,
         turn_rate, turn_min_speed_factor,
         u_alive.data(), fl_alive_cnt.data(), tmp_x.data(), tmp_y.data(),
         arr_buckets.data(), dirty_planets.data(), near_planets.data(),
         p_min_r.data(), p_min_r2.data(), p_land_r.data(), p_land_r2_guard.data(), p_prod_sub.data(),
-        tgt_head.data(), tgt_tail.data(), tgt_cnt.data(), fl_next.data(), grp_uids.data(), grp_x.data(), grp_y.data()
+        tgt_head.data(), grp_head.data(), grp_tail.data(), grp_cnt.data(), grp_owner.data(), grp_next.data(), fl_next.data(), grp_uids.data(), grp_x.data(), grp_y.data()
     );
 }
 
@@ -1994,6 +2146,7 @@ SimState* sim_create(
     st->base_item_users = BASE_ITEM_USERS;
     st->tick = 0;
     st->next_fleet_id = 1000;
+    st->next_uid = 0;
     st->done = 0;
     st->winner = 0;
 
@@ -2092,6 +2245,14 @@ int32_t sim_load_fleets(
                     }
                 }
             }
+        }
+        for (int32_t u = 0; u < n_units; ++u) {
+            st->u_px[u] = st->ux[u];
+            st->u_py[u] = st->uy[u];
+            st->u_age[u] = 0;
+            st->u_uid[u] = st->next_uid++;
+            st->u_turn_rate[u] = st->turn_rate;
+            st->u_turn_clock[u] = 0.0;
         }
     }
     return 0;
@@ -2369,6 +2530,7 @@ double sim_eval_heuristic(const SimState* st, int32_t player, int32_t horizon) {
     std::memset(s_my_arr, 0, (size_t)(np * H) * sizeof(float));
     std::memset(s_en_arr, 0, (size_t)(np * H) * sizeof(float));
 
+    double fut_my_ships = 0.0, fut_en_ships = 0.0;
     const int32_t nf = st->n_fleets;
     for (int32_t f = 0; f < nf; ++f) {
         const int32_t fo = st->fl_owner[f];
@@ -2376,7 +2538,11 @@ double sim_eval_heuristic(const SimState* st, int32_t player, int32_t horizon) {
         if (fo == player) my_ships += fs;
         else if (fo == opp) en_ships += fs;
         const int32_t idx_p = st->fl_target_idx[f];
-        if (idx_p < 0 || idx_p >= np) continue;
+        if (idx_p < 0 || idx_p >= np) {
+            if (fo == player) fut_my_ships += fs;
+            else if (fo == opp) fut_en_ships += fs;
+            continue;
+        }
         const double dx = st->p_x[idx_p] - st->fl_cx[f];
         const double dy = st->p_y[idx_p] - st->fl_cy[f];
         const double raw_d = std::sqrt(dx * dx + dy * dy) - st->p_radius[idx_p] - st->ship_radius;
@@ -2388,15 +2554,18 @@ double sim_eval_heuristic(const SimState* st, int32_t player, int32_t horizon) {
             has_inc[idx_p] = 1;
             if (fo == player) s_my_arr[idx_p * H + t_i] += static_cast<float>(fs);
             else s_en_arr[idx_p * H + t_i] += static_cast<float>(fs);
+        } else {
+            if (fo == player) fut_my_ships += fs;
+            else if (fo == opp) fut_en_ships += fs;
         }
     }
 
     double fut_my_prod = 0.0, fut_en_prod = 0.0;
     for (int32_t i = 0; i < np; ++i) {
         int32_t cur_owner = (st->p_owner[i] == player) ? 1 : ((st->p_owner[i] == 0) ? 0 : -1);
+        double cur_ships = st->p_ships[i];
+        const double g_i = (st->p_prod[i] / st->prod_divisor) * st->tick_dt;
         if (has_inc[i]) {
-            double cur_ships = st->p_ships[i];
-            const double g_i = (st->p_prod[i] / st->prod_divisor) * st->tick_dt;
             const int32_t base = i * H;
             for (int32_t t = 0; t < H; ++t) {
                 if (cur_owner != 0) cur_ships += g_i;
@@ -2426,19 +2595,925 @@ double sim_eval_heuristic(const SimState* st, int32_t player, int32_t horizon) {
                     }
                 }
             }
+        } else if (cur_owner != 0) {
+            cur_ships += g_i * static_cast<double>(H);
         }
-        if (cur_owner > 0) fut_my_prod += st->p_prod[i];
-        else if (cur_owner < 0) fut_en_prod += st->p_prod[i];
+        if (cur_owner > 0) {
+            fut_my_prod += st->p_prod[i];
+            fut_my_ships += cur_ships;
+        } else if (cur_owner < 0) {
+            fut_en_prod += st->p_prod[i];
+            fut_en_ships += cur_ships;
+        }
     }
 
     const double ship_denom = (my_ships + en_ships > 30.0) ? (my_ships + en_ships) : 30.0;
+    const double fut_ship_denom = (fut_my_ships + fut_en_ships > 30.0) ? (fut_my_ships + fut_en_ships) : 30.0;
     const double prod_denom = (my_prod + en_prod > 40.0) ? (my_prod + en_prod) : 40.0;
     const double fut_denom = (fut_my_prod + fut_en_prod > 40.0) ? (fut_my_prod + fut_en_prod) : 40.0;
     const double ship_adv = (my_ships - en_ships) / ship_denom;
+    const double fut_ship_adv = (fut_my_ships - fut_en_ships) / fut_ship_denom;
     const double prod_adv = (my_prod - en_prod) / prod_denom;
     const double fut_prod_adv = (fut_my_prod - fut_en_prod) / fut_denom;
-    const double raw = 1.15 * ship_adv + 0.70 * prod_adv + 1.10 * fut_prod_adv;
+    const double raw = 0.45 * ship_adv + 0.90 * fut_ship_adv + 0.50 * prod_adv + 1.10 * fut_prod_adv;
     return std::tanh(raw);
+}
+
+int32_t sim_update_planets(
+    SimState* st,
+    int32_t n_planets,
+    const int32_t* p_id,
+    const int32_t* p_owner,
+    const double* p_ships,
+    const double* p_x,
+    const double* p_y,
+    const double* p_prod,
+    const double* p_radius,
+    double fleet_speed,
+    double tick_dt,
+    int32_t substeps,
+    int32_t clear_fleets
+) {
+    if (!st || n_planets < 0 || n_planets > SIM_MAX_PLANETS) return -1;
+    st->fleet_speed = fleet_speed;
+    st->tick_dt = tick_dt;
+    st->substeps = substeps < 1 ? 1 : substeps;
+    st->n_planets = n_planets;
+    for (int32_t i = 0; i < n_planets; ++i) {
+        st->p_id[i] = p_id[i];
+        st->p_owner[i] = p_owner[i];
+        st->p_ships[i] = p_ships[i];
+        st->p_x[i] = p_x[i];
+        st->p_y[i] = p_y[i];
+        st->p_prod[i] = p_prod[i];
+        st->p_radius[i] = p_radius[i];
+    }
+    if (clear_fleets) {
+        st->n_fleets = 0;
+        st->n_units = 0;
+        st->next_uid = 0;
+        st->tick = 0;
+        st->done = 0;
+        st->winner = 0;
+    }
+    return 0;
+}
+
+int32_t sim_spawn_fleet_exact(
+    SimState* st,
+    int32_t owner,
+    int32_t src_idx,
+    int32_t dst_idx,
+    double ships_to_send,
+    int32_t fleet_id,
+    double* out_cx,
+    double* out_cy,
+    double* out_radius,
+    int32_t* out_num_units
+) {
+    if (!st) return -1;
+    if (src_idx < 0 || src_idx >= st->n_planets || dst_idx < 0 || dst_idx >= st->n_planets) return -1;
+
+    double total_planet_ships = 0.0;
+    for (int32_t i = 0; i < st->n_planets; ++i) {
+        if (st->p_ships[i] > 0.0) {
+            total_planet_ships += st->p_ships[i];
+        }
+    }
+    const int32_t parts = physical_ship_count_cpp(
+        ships_to_send, total_planet_ships, st->item_count(), st->items_max, st->items_reserved
+    );
+    if (parts <= 0) return 1;
+    if (st->n_fleets >= SIM_MAX_FLEETS || st->n_units + parts > SIM_MAX_UNITS) return -1;
+
+    const double rem = st->p_ships[src_idx] - ships_to_send;
+    st->p_ships[src_idx] = rem > 0.0 ? rem : 0.0;
+
+    const double dx = st->p_x[dst_idx] - st->p_x[src_idx];
+    const double dy = st->p_y[dst_idx] - st->p_y[src_idx];
+    const double raw_d = dist2d(dx, dy);
+    const double hx0 = (raw_d > 1e-6) ? (dx / raw_d) : 1.0;
+    const double hy0 = (raw_d > 1e-6) ? (dy / raw_d) : 0.0;
+    const double spawn_r = st->p_radius[src_idx] + st->ship_radius;
+    const double sx = st->p_x[src_idx] + hx0 * spawn_r;
+    const double sy = st->p_y[src_idx] + hy0 * spawn_r;
+
+    const int32_t f = st->n_fleets++;
+    const int32_t u_start = st->n_units;
+    st->fl_id[f] = fleet_id;
+    st->fl_owner[f] = owner;
+    st->fl_source_id[f] = st->p_id[src_idx];
+    st->fl_target_idx[f] = dst_idx;
+    st->fl_spu[f] = ships_to_send / (double)parts;
+    st->fl_unit_start[f] = u_start;
+    st->fl_unit_count[f] = parts;
+    st->fl_ships[f] = ships_to_send;
+
+    if (parts == 1) {
+        st->ux[u_start] = sx;
+        st->uy[u_start] = sy;
+        st->uhx[u_start] = hx0;
+        st->uhy[u_start] = hy0;
+        st->u_px[u_start] = sx;
+        st->u_py[u_start] = sy;
+        st->u_age[u_start] = 0;
+        st->u_uid[u_start] = st->next_uid++;
+        st->u_turn_rate[u_start] = st->turn_rate;
+        st->u_turn_clock[u_start] = 0.0;
+        st->fl_cx[f] = sx;
+        st->fl_cy[f] = sy;
+        st->fl_radius[f] = 0.0;
+    } else {
+        double* const fux = st->ux + u_start;
+        double* const fuy = st->uy + u_start;
+        double* const fuhx = st->uhx + u_start;
+        double* const fuhy = st->uhy + u_start;
+        const double lx = st->p_x[src_idx] + hx0 * st->p_radius[src_idx];
+        const double ly = st->p_y[src_idx] + hy0 * st->p_radius[src_idx];
+        const double two_pi = 2.0 * PI;
+        const uint32_t seed_base = static_cast<uint32_t>(fleet_id) * 1000003u;
+        const double base_ang = two_pi * spawn_hash_u01(seed_base);
+        const double spawn_disc_r = SPAWN_AREA_RADIUS * std::sqrt(static_cast<double>(parts));
+        const double parts_f = static_cast<double>(parts);
+        const double tx = st->p_x[dst_idx];
+        const double ty = st->p_y[dst_idx];
+        double sum_x = 0.0;
+        double sum_y = 0.0;
+        double min_x = 1e300, max_x = -1e300, min_y = 1e300, max_y = -1e300;
+        for (int32_t j = 0; j < parts; ++j) {
+            const double r = spawn_disc_r * std::sqrt((static_cast<double>(j) + 0.5) / parts_f);
+            const double ang = base_ang + GOLDEN_ANGLE * static_cast<double>(j);
+            const double px = lx + r * std::cos(ang);
+            const double py = ly + r * std::sin(ang);
+            const double pdx = tx - px;
+            const double pdy = ty - py;
+            const double pd2 = pdx * pdx + pdy * pdy;
+            double chx = hx0;
+            double chy = hy0;
+            if (pd2 > EPS_DIST2) {
+                const double pd = std::sqrt(pd2);
+                chx = pdx / pd;
+                chy = pdy / pd;
+            }
+            const double xj = px + chx * st->ship_radius;
+            const double yj = py + chy * st->ship_radius;
+            fux[j] = xj;
+            fuy[j] = yj;
+            sum_x += xj;
+            sum_y += yj;
+            if (xj < min_x) min_x = xj;
+            if (xj > max_x) max_x = xj;
+            if (yj < min_y) min_y = yj;
+            if (yj > max_y) max_y = yj;
+            const int32_t ui = u_start + j;
+            st->u_px[ui] = xj;
+            st->u_py[ui] = yj;
+            st->u_age[ui] = 0;
+            st->u_uid[ui] = st->next_uid++;
+            st->u_turn_rate[ui] = st->turn_rate;
+            st->u_turn_clock[ui] = 0.0;
+            const double hdx = tx - xj;
+            const double hdy = ty - yj;
+            const double hd2 = hdx * hdx + hdy * hdy;
+            if (hd2 > EPS_DIST2) {
+                const double hd = std::sqrt(hd2);
+                fuhx[j] = hdx / hd;
+                fuhy[j] = hdy / hd;
+            } else {
+                fuhx[j] = hx0;
+                fuhy[j] = hy0;
+            }
+        }
+        st->fl_cx[f] = sum_x / (double)parts;
+        st->fl_cy[f] = sum_y / (double)parts;
+        st->fl_radius[f] = ((max_x - min_x) + (max_y - min_y)) / 5.0;
+    }
+
+    st->n_units += parts;
+    if (out_cx) *out_cx = st->fl_cx[f];
+    if (out_cy) *out_cy = st->fl_cy[f];
+    if (out_radius) *out_radius = st->fl_radius[f];
+    if (out_num_units) *out_num_units = parts;
+    return 0;
+}
+
+int32_t sim_set_fleet_target_by_id(SimState* st, int32_t fleet_id, int32_t dst_idx) {
+    if (!st || dst_idx < 0 || dst_idx >= st->n_planets) return 0;
+    for (int32_t f = 0; f < st->n_fleets; ++f) {
+        if (st->fl_id[f] == fleet_id) {
+            st->fl_target_idx[f] = dst_idx;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int32_t sim_step_physics_and_read(
+    SimState* st,
+    int32_t* out_p_owner,
+    double* out_p_ships,
+    int32_t* out_fl_id,
+    int32_t* out_fl_cnt,
+    double* out_fl_ships,
+    double* out_fl_cx,
+    double* out_fl_cy,
+    double* out_fl_rad
+) {
+    if (!st || st->n_planets <= 0) return 0;
+
+    for (int32_t f = 0; f < st->n_fleets; ++f) {
+        const int32_t c = st->fl_unit_count[f];
+        st->fl_spu[f] = st->fl_ships[f] / (double)(c > 1 ? c : 1);
+    }
+
+    PhysicsScratch& s = get_physics_scratch();
+    st->n_units = run_physics_substeps(
+        st->n_planets,
+        st->p_owner, st->p_ships, st->p_x, st->p_y, st->p_prod, st->p_radius,
+        st->n_fleets,
+        st->fl_owner, st->fl_target_idx, st->fl_spu, st->fl_unit_start, st->fl_unit_count,
+        st->fl_ships, st->fl_cx, st->fl_cy, st->fl_radius,
+        st->n_units, st->ux, st->uy, st->uhx, st->uhy,
+        st->u_px, st->u_py, st->u_age, st->u_uid, st->u_turn_rate, st->u_turn_clock,
+        st->tick_dt, st->fleet_speed, st->substeps, st->ship_radius,
+        st->sep_stiffness, st->max_sep_push, st->sep_mode, st->prod_divisor, st->obstacle_escape_eps,
+        st->turn_rate, st->turn_min_speed_factor,
+        s.u_alive, s.fl_alive_cnt, s.tmp_x, s.tmp_y,
+        s.arr_buckets, s.dirty_planets, s.near_planets,
+        s.p_min_r, s.p_min_r2, s.p_land_r, s.p_land_r2_guard, s.p_prod_sub,
+        s.tgt_head, s.grp_head, s.grp_tail, s.grp_cnt, s.grp_owner, s.grp_next, s.fl_next, s.grp_uids, s.grp_x, s.grp_y
+    );
+
+    int32_t wf = 0;
+    for (int32_t f = 0; f < st->n_fleets; ++f) {
+        if (st->fl_unit_count[f] > 0) {
+            if (wf != f) {
+                st->fl_id[wf] = st->fl_id[f];
+                st->fl_owner[wf] = st->fl_owner[f];
+                st->fl_source_id[wf] = st->fl_source_id[f];
+                st->fl_target_idx[wf] = st->fl_target_idx[f];
+                st->fl_spu[wf] = st->fl_spu[f];
+                st->fl_unit_start[wf] = st->fl_unit_start[f];
+                st->fl_unit_count[wf] = st->fl_unit_count[f];
+                st->fl_ships[wf] = st->fl_ships[f];
+                st->fl_cx[wf] = st->fl_cx[f];
+                st->fl_cy[wf] = st->fl_cy[f];
+                st->fl_radius[wf] = st->fl_radius[f];
+            }
+            ++wf;
+        }
+    }
+    st->n_fleets = wf;
+
+    const int32_t np = st->n_planets;
+    std::memcpy(out_p_owner, st->p_owner, (size_t)np * sizeof(int32_t));
+    std::memcpy(out_p_ships, st->p_ships, (size_t)np * sizeof(double));
+    if (wf > 0) {
+        std::memcpy(out_fl_id, st->fl_id, (size_t)wf * sizeof(int32_t));
+        std::memcpy(out_fl_cnt, st->fl_unit_count, (size_t)wf * sizeof(int32_t));
+        std::memcpy(out_fl_ships, st->fl_ships, (size_t)wf * sizeof(double));
+        std::memcpy(out_fl_cx, st->fl_cx, (size_t)wf * sizeof(double));
+        std::memcpy(out_fl_cy, st->fl_cy, (size_t)wf * sizeof(double));
+        std::memcpy(out_fl_rad, st->fl_radius, (size_t)wf * sizeof(double));
+    }
+    return wf;
+}
+
+int32_t sim_read_fleet_units_by_id(
+    const SimState* st,
+    int32_t fleet_id,
+    double* out_ux,
+    double* out_uy,
+    double* out_uhx,
+    double* out_uhy,
+    int32_t max_units
+) {
+    if (!st) return -1;
+    for (int32_t f = 0; f < st->n_fleets; ++f) {
+        if (st->fl_id[f] == fleet_id) {
+            const int32_t cnt = st->fl_unit_count[f];
+            if (cnt > max_units) return -1;
+            const int32_t start = st->fl_unit_start[f];
+            if (cnt > 0) {
+                std::memcpy(out_ux, st->ux + start, (size_t)cnt * sizeof(double));
+                std::memcpy(out_uy, st->uy + start, (size_t)cnt * sizeof(double));
+                std::memcpy(out_uhx, st->uhx + start, (size_t)cnt * sizeof(double));
+                std::memcpy(out_uhy, st->uhy + start, (size_t)cnt * sizeof(double));
+            }
+            return cnt;
+        }
+    }
+    return -1;
+}
+
+static inline float clamp01_f32(double v) {
+    if (v <= 0.0) return 0.0f;
+    if (v >= 1.0) return 1.0f;
+    return static_cast<float>(v);
+}
+
+int32_t sim_encode_obs_and_mask(
+    const SimState* st,
+    int32_t cur_player,
+    int32_t grid_width,
+    int32_t grid_height,
+    double grid_max_x,
+    double grid_max_y,
+    double grid_square_size,
+    int32_t fleet_top_k,
+    double max_expected_ships,
+    double max_expected_production,
+    double max_fleet_radius,
+    double max_expected_eta,
+    double send_ratio,
+    double min_send_ships,
+    int32_t enable_fleet_redirection,
+    int32_t n_buckets,
+    const double* bucket_lowers,
+    const double* bucket_uppers,
+    float* out_obs,
+    int8_t* out_mask
+) {
+    constexpr int32_t MAX_GRID_CELLS = 1024;
+    constexpr int32_t MAX_BUCKETS = 16;
+    if (!st) return -1;
+    const int32_t grid_cells = grid_width * grid_height;
+    if (grid_cells <= 0 || grid_cells > MAX_GRID_CELLS) return -1;
+    if (n_buckets < 0 || n_buckets > MAX_BUCKETS) return -1;
+
+    const int32_t np = st->n_planets;
+    const int32_t nf = st->n_fleets;
+    const int32_t pair_action_count = grid_cells * grid_cells;
+    const int32_t total_actions = enable_fleet_redirection ? (2 * pair_action_count + 1) : (pair_action_count + 1);
+
+    const int32_t fleet_slot_per_side = fleet_top_k + 1;
+    const int32_t fleet_ch_cnt = 2 * fleet_slot_per_side * 5;
+    const int32_t total_ch = 8 + fleet_ch_cnt + n_buckets * 4;
+
+    if (out_obs) {
+        std::memset(out_obs, 0, static_cast<size_t>(total_ch) * static_cast<size_t>(grid_cells) * sizeof(float));
+    }
+    if (out_mask) {
+        std::memset(out_mask, 0, static_cast<size_t>(total_actions));
+        out_mask[0] = 1;
+    }
+
+    const int32_t w_m1 = grid_width - 1;
+    const int32_t h_m1 = grid_height - 1;
+    const double span_x = 2.0 * grid_max_x;
+    const double span_y = 2.0 * grid_max_y;
+    const double speed = (st->fleet_speed > 1e-6) ? st->fleet_speed : 1e-6;
+    const double max_rad = (max_fleet_radius > 1e-6) ? max_fleet_radius : 1e-6;
+
+    // Per-planet grid coords & per-cell target/friendly lookup
+    int32_t p_gx[SIM_MAX_PLANETS];
+    int32_t p_gy[SIM_MAX_PLANETS];
+    int32_t cell_tgt_id[MAX_GRID_CELLS];
+    int32_t cell_fr_id[MAX_GRID_CELLS];
+    uint8_t cell_can_send[MAX_GRID_CELLS];
+    int32_t tgt_cells[SIM_MAX_PLANETS];
+    int32_t src_cells[SIM_MAX_PLANETS];
+    int32_t n_tgt = 0;
+    int32_t n_src = 0;
+
+    if (out_mask) {
+        for (int32_t c = 0; c < grid_cells; ++c) {
+            cell_tgt_id[c] = -1;
+            cell_fr_id[c] = -1;
+            cell_can_send[c] = 0;
+        }
+    }
+
+    for (int32_t i = 0; i < np; ++i) {
+        const double px = st->p_x[i];
+        const double py = st->p_y[i];
+        int32_t gx = static_cast<int32_t>(std::floor((px + grid_max_x) / grid_square_size));
+        if (gx < 0) gx = 0;
+        else if (gx > w_m1) gx = w_m1;
+        int32_t gy = static_cast<int32_t>(std::floor((py + grid_max_y) / grid_square_size));
+        if (gy < 0) gy = 0;
+        else if (gy > h_m1) gy = h_m1;
+        p_gx[i] = gx;
+        p_gy[i] = gy;
+        const int32_t cell = gy * grid_width + gx;
+
+        if (out_obs) {
+            const float lx = clamp01_f32((px - (-grid_max_x + static_cast<double>(gx) * grid_square_size)) / grid_square_size);
+            const float ly = clamp01_f32((py - (-grid_max_y + static_cast<double>(gy) * grid_square_size)) / grid_square_size);
+            const float sv = clamp01_f32(st->p_ships[i] / max_expected_ships);
+            const float pv = clamp01_f32(st->p_prod[i] / max_expected_production);
+            out_obs[0 * grid_cells + cell] = lx;
+            out_obs[1 * grid_cells + cell] = ly;
+            const int32_t own = st->p_owner[i];
+            if (own == cur_player) {
+                out_obs[2 * grid_cells + cell] = sv;
+                out_obs[5 * grid_cells + cell] = pv;
+            } else if (own == 0) {
+                out_obs[4 * grid_cells + cell] = sv;
+                out_obs[7 * grid_cells + cell] = pv;
+            } else {
+                out_obs[3 * grid_cells + cell] = sv;
+                out_obs[6 * grid_cells + cell] = pv;
+            }
+        }
+
+        if (out_mask) {
+            const int32_t pid = st->p_id[i];
+            if (cell_tgt_id[cell] < 0) {
+                cell_tgt_id[cell] = pid;
+                tgt_cells[n_tgt++] = cell;
+            }
+            if (st->p_owner[i] == cur_player) {
+                if (cell_fr_id[cell] < 0) {
+                    cell_fr_id[cell] = pid;
+                }
+                const double ships = st->p_ships[i];
+                if (ships > 0.0) {
+                    const double scaled = ships * send_ratio;
+                    const double to_send = std::floor(ships < scaled ? ships : scaled);
+                    if (to_send >= min_send_ships && to_send > 0.0) {
+                        if (!cell_can_send[cell]) {
+                            cell_can_send[cell] = 1;
+                            src_cells[n_src++] = cell;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (out_mask) {
+        for (int32_t si = 0; si < n_src; ++si) {
+            const int32_t sc = src_cells[si];
+            const int32_t src_id = cell_fr_id[sc];
+            const int32_t row_base = sc * grid_cells + 1;
+            for (int32_t ti = 0; ti < n_tgt; ++ti) {
+                const int32_t tc = tgt_cells[ti];
+                if (src_id != cell_tgt_id[tc]) {
+                    out_mask[row_base + tc] = 1;
+                }
+            }
+        }
+    }
+
+    if (nf <= 0) {
+        return 0;
+    }
+
+    // Single pass over fleets:
+    //  - compute ETA once
+    //  - bucket into friendly/enemy per-cell linked lists (preserving insertion order)
+    //  - accumulate redirect mask per-cell target status
+    //  - accumulate landing schedule per target planet & bucket
+    int32_t fr_head[MAX_GRID_CELLS];
+    int32_t fr_tail[MAX_GRID_CELLS];
+    int32_t en_head[MAX_GRID_CELLS];
+    int32_t en_tail[MAX_GRID_CELLS];
+    int32_t fr_occ_cells[SIM_MAX_FLEETS];
+    int32_t en_occ_cells[SIM_MAX_FLEETS];
+    int32_t n_fr_occ = 0;
+    int32_t n_en_occ = 0;
+    int32_t fl_next[SIM_MAX_FLEETS];
+    double fl_eta[SIM_MAX_FLEETS];
+
+    int32_t redir_cell_tgt[MAX_GRID_CELLS];
+    int32_t redir_cells[SIM_MAX_FLEETS];
+    int32_t n_redir_cells = 0;
+
+    float land_fr[SIM_MAX_PLANETS * MAX_BUCKETS];
+    float land_en[SIM_MAX_PLANETS * MAX_BUCKETS];
+    uint8_t tgt_has_land[SIM_MAX_PLANETS];
+
+    if (out_obs) {
+        for (int32_t c = 0; c < grid_cells; ++c) {
+            fr_head[c] = -1;
+            en_head[c] = -1;
+        }
+        std::memset(tgt_has_land, 0, static_cast<size_t>(np));
+    }
+    if (out_mask && enable_fleet_redirection) {
+        for (int32_t c = 0; c < grid_cells; ++c) {
+            redir_cell_tgt[c] = -2; // sentinel: no friendly fleet in cell
+        }
+    }
+
+    const bool default_3_buckets = (
+        n_buckets == 3
+        && bucket_lowers[0] == 0.0 && bucket_uppers[0] == 1.0
+        && bucket_lowers[1] == 1.0 && bucket_uppers[1] == 2.0
+        && bucket_lowers[2] == 2.0 && std::isinf(bucket_uppers[2])
+    );
+
+    for (int32_t f = 0; f < nf; ++f) {
+        int32_t gx = static_cast<int32_t>(std::floor((st->fl_cx[f] + grid_max_x) / grid_square_size));
+        if (gx < 0) gx = 0;
+        else if (gx > w_m1) gx = w_m1;
+        int32_t gy = static_cast<int32_t>(std::floor((st->fl_cy[f] + grid_max_y) / grid_square_size));
+        if (gy < 0) gy = 0;
+        else if (gy > h_m1) gy = h_m1;
+        const int32_t cell = gy * grid_width + gx;
+        const int32_t tidx = st->fl_target_idx[f];
+        const bool is_fr = (st->fl_owner[f] == cur_player);
+
+        if (out_mask && enable_fleet_redirection && is_fr && tidx >= 0 && tidx < np) {
+            const int32_t tid = st->p_id[tidx];
+            const int32_t prev = redir_cell_tgt[cell];
+            if (prev == -2) {
+                redir_cell_tgt[cell] = tid;
+                redir_cells[n_redir_cells++] = cell;
+            } else if (prev != -1 && prev != tid) {
+                redir_cell_tgt[cell] = -1;
+            }
+        }
+
+        if (out_obs) {
+            double eta = 0.0;
+            if (tidx >= 0 && tidx < np) {
+                const double dist_edge = std::hypot(st->fl_cx[f] - st->p_x[tidx], st->fl_cy[f] - st->p_y[tidx]) - st->p_radius[tidx];
+                if (dist_edge > 0.0) {
+                    eta = dist_edge / speed;
+                }
+            }
+            fl_eta[f] = eta;
+            fl_next[f] = -1;
+
+            if (is_fr) {
+                if (fr_head[cell] < 0) {
+                    fr_head[cell] = f;
+                    fr_tail[cell] = f;
+                    fr_occ_cells[n_fr_occ++] = cell;
+                } else {
+                    fl_next[fr_tail[cell]] = f;
+                    fr_tail[cell] = f;
+                }
+            } else {
+                if (en_head[cell] < 0) {
+                    en_head[cell] = f;
+                    en_tail[cell] = f;
+                    en_occ_cells[n_en_occ++] = cell;
+                } else {
+                    fl_next[en_tail[cell]] = f;
+                    en_tail[cell] = f;
+                }
+            }
+
+            if (tidx >= 0 && tidx < np && n_buckets > 0) {
+                if (!tgt_has_land[tidx]) {
+                    tgt_has_land[tidx] = 1;
+                    const int32_t base = tidx * n_buckets;
+                    for (int32_t b = 0; b < n_buckets; ++b) {
+                        land_fr[base + b] = 0.0f;
+                        land_en[base + b] = 0.0f;
+                    }
+                }
+                int32_t b_idx = n_buckets - 1;
+                if (default_3_buckets) {
+                    b_idx = (eta < 1.0) ? 0 : ((eta < 2.0) ? 1 : 2);
+                } else {
+                    for (int32_t b = 0; b < n_buckets; ++b) {
+                        if (eta >= bucket_lowers[b] && eta < bucket_uppers[b]) {
+                            b_idx = b;
+                            break;
+                        }
+                    }
+                }
+                const int32_t idx_lb = tidx * n_buckets + b_idx;
+                if (is_fr) {
+                    land_fr[idx_lb] += static_cast<float>(st->fl_ships[f]);
+                } else {
+                    land_en[idx_lb] += static_cast<float>(st->fl_ships[f]);
+                }
+            }
+        }
+    }
+
+    if (out_mask && enable_fleet_redirection && n_redir_cells > 0) {
+        const int32_t redir_offset = pair_action_count + 1;
+        for (int32_t ri = 0; ri < n_redir_cells; ++ri) {
+            const int32_t sc = redir_cells[ri];
+            const int32_t only_tgt = redir_cell_tgt[sc];
+            const int32_t row_base = sc * grid_cells + redir_offset;
+            if (only_tgt == -1) {
+                for (int32_t ti = 0; ti < n_tgt; ++ti) {
+                    out_mask[row_base + tgt_cells[ti]] = 1;
+                }
+            } else {
+                for (int32_t ti = 0; ti < n_tgt; ++ti) {
+                    const int32_t tc = tgt_cells[ti];
+                    if (cell_tgt_id[tc] != only_tgt) {
+                        out_mask[row_base + tc] = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!out_obs) {
+        return 0;
+    }
+
+    auto encode_side_cells = [&](const int32_t* occ_cells, int32_t n_occ, const int32_t* heads, int32_t base_ch) {
+        int32_t tmp_fl[SIM_MAX_FLEETS];
+        for (int32_t ci = 0; ci < n_occ; ++ci) {
+            const int32_t cell = occ_cells[ci];
+            int32_t cnt = 0;
+            for (int32_t f = heads[cell]; f >= 0; f = fl_next[f]) {
+                tmp_fl[cnt++] = f;
+            }
+            // Stable descending insertion sort by fl_ships (preserves insertion order on ties)
+            for (int32_t a = 1; a < cnt; ++a) {
+                const int32_t key_f = tmp_fl[a];
+                const double key_s = st->fl_ships[key_f];
+                int32_t b = a - 1;
+                while (b >= 0 && st->fl_ships[tmp_fl[b]] < key_s) {
+                    tmp_fl[b + 1] = tmp_fl[b];
+                    --b;
+                }
+                tmp_fl[b + 1] = key_f;
+            }
+            const int32_t n_top = (cnt > fleet_top_k) ? fleet_top_k : cnt;
+            for (int32_t s = 0; s < n_top; ++s) {
+                const int32_t f = tmp_fl[s];
+                const int32_t tidx = st->fl_target_idx[f];
+                const double tx = (tidx >= 0 && tidx < np) ? st->p_x[tidx] : 0.0;
+                const double ty = (tidx >= 0 && tidx < np) ? st->p_y[tidx] : 0.0;
+                const int32_t ch = base_ch + s * 5;
+                out_obs[(ch + 0) * grid_cells + cell] = clamp01_f32((tx + grid_max_x) / span_x);
+                out_obs[(ch + 1) * grid_cells + cell] = clamp01_f32((ty + grid_max_y) / span_y);
+                out_obs[(ch + 2) * grid_cells + cell] = clamp01_f32(st->fl_radius[f] / max_rad);
+                out_obs[(ch + 3) * grid_cells + cell] = clamp01_f32(st->fl_ships[f] / max_expected_ships);
+                out_obs[(ch + 4) * grid_cells + cell] = clamp01_f32(fl_eta[f] / max_expected_eta);
+            }
+            if (cnt > fleet_top_k) {
+                double tot_s = 0.0;
+                for (int32_t s = fleet_top_k; s < cnt; ++s) {
+                    tot_s += st->fl_ships[tmp_fl[s]];
+                }
+                if (tot_s > 0.0) {
+                    double w_tx = 0.0, w_ty = 0.0, w_rad = 0.0, w_eta = 0.0;
+                    for (int32_t s = fleet_top_k; s < cnt; ++s) {
+                        const int32_t f = tmp_fl[s];
+                        const int32_t tidx = st->fl_target_idx[f];
+                        const double tx = (tidx >= 0 && tidx < np) ? st->p_x[tidx] : 0.0;
+                        const double ty = (tidx >= 0 && tidx < np) ? st->p_y[tidx] : 0.0;
+                        const double w = st->fl_ships[f] / tot_s;
+                        w_tx += tx * w;
+                        w_ty += ty * w;
+                        w_rad += st->fl_radius[f] * w;
+                        w_eta += fl_eta[f] * w;
+                    }
+                    const int32_t ch = base_ch + fleet_top_k * 5;
+                    out_obs[(ch + 0) * grid_cells + cell] = clamp01_f32((w_tx + grid_max_x) / span_x);
+                    out_obs[(ch + 1) * grid_cells + cell] = clamp01_f32((w_ty + grid_max_y) / span_y);
+                    out_obs[(ch + 2) * grid_cells + cell] = clamp01_f32(w_rad / max_rad);
+                    out_obs[(ch + 3) * grid_cells + cell] = clamp01_f32(tot_s / max_expected_ships);
+                    out_obs[(ch + 4) * grid_cells + cell] = clamp01_f32(w_eta / max_expected_eta);
+                }
+            }
+        }
+    };
+
+    encode_side_cells(fr_occ_cells, n_fr_occ, fr_head, 8);
+    encode_side_cells(en_occ_cells, n_en_occ, en_head, 8 + fleet_slot_per_side * 5);
+
+    const int32_t land_base_ch = 8 + fleet_ch_cnt;
+    for (int32_t i = 0; i < np; ++i) {
+        if (!tgt_has_land[i]) continue;
+        const int32_t cell = p_gy[i] * grid_width + p_gx[i];
+        const int32_t base = i * n_buckets;
+        for (int32_t b = 0; b < n_buckets; ++b) {
+            const double fr = static_cast<double>(land_fr[base + b]);
+            const double en = static_cast<double>(land_en[base + b]);
+            if (fr == 0.0 && en == 0.0) continue;
+            const int32_t ch = land_base_ch + b * 4;
+            if (fr > 0.0) out_obs[(ch + 0) * grid_cells + cell] = clamp01_f32(fr / max_expected_ships);
+            if (en > 0.0) out_obs[(ch + 1) * grid_cells + cell] = clamp01_f32(en / max_expected_ships);
+            const double diff = fr - en;
+            if (diff > 0.0) {
+                out_obs[(ch + 2) * grid_cells + cell] = clamp01_f32(diff / max_expected_ships);
+            } else if (diff < 0.0) {
+                out_obs[(ch + 3) * grid_cells + cell] = clamp01_f32((-diff) / max_expected_ships);
+            }
+        }
+    }
+
+    return 0;
+}
+
+// Fast native C++ action picker for GalconFixedPolicyBot (mode=0) and GalconRandomBot (mode=1).
+// Returns exact legal action ID (>= 0), or -1 if fallback to Python is needed (e.g. grid > 1024 cells).
+int32_t sim_pick_bot_action(
+    const SimState* st,
+    int32_t current_player,
+    int32_t grid_width,
+    int32_t grid_height,
+    double grid_max_x,
+    double grid_max_y,
+    double grid_square_size,
+    double send_ratio,
+    double min_send_ships,
+    int32_t enable_fleet_redirection,
+    int32_t mode,
+    uint64_t rng_val
+) {
+    if (!st) return -1;
+    const int32_t grid_cells = grid_width * grid_height;
+    if (grid_cells <= 0 || grid_cells > 1024) return -1;
+    const int32_t np = st->n_planets;
+    const int32_t nf = st->n_fleets;
+    const int32_t w_m1 = grid_width - 1;
+    const int32_t h_m1 = grid_height - 1;
+    const int32_t pair_action_count = grid_cells * grid_cells;
+
+    int32_t cell_tgt_id[1024];
+    int32_t cell_fr_id[1024];
+    uint8_t cell_fr_can[1024];
+    int32_t tgt_cells[SIM_MAX_PLANETS];
+    int32_t src_cells[SIM_MAX_PLANETS];
+    int32_t n_tgt = 0;
+    int32_t n_src = 0;
+
+    for (int32_t c = 0; c < grid_cells; ++c) {
+        cell_tgt_id[c] = -1;
+        cell_fr_id[c] = -1;
+        cell_fr_can[c] = 0;
+    }
+
+    auto world_to_cell = [&](double x, double y) -> int32_t {
+        int32_t gx = static_cast<int32_t>(std::floor((x + grid_max_x) / grid_square_size));
+        if (gx < 0) gx = 0;
+        else if (gx > w_m1) gx = w_m1;
+        int32_t gy = static_cast<int32_t>(std::floor((y + grid_max_y) / grid_square_size));
+        if (gy < 0) gy = 0;
+        else if (gy > h_m1) gy = h_m1;
+        return gy * grid_width + gx;
+    };
+
+    auto cell_tuple_key = [&](int32_t cell) -> int32_t {
+        const int32_t gx = cell % grid_width;
+        const int32_t gy = cell / grid_width;
+        return (gx << 16) | gy;
+    };
+
+    for (int32_t i = 0; i < np; ++i) {
+        const int32_t cell = world_to_cell(st->p_x[i], st->p_y[i]);
+        const int32_t pid = st->p_id[i];
+        if (cell_tgt_id[cell] < 0) {
+            cell_tgt_id[cell] = pid;
+            tgt_cells[n_tgt++] = cell;
+        } else if (pid < cell_tgt_id[cell]) {
+            cell_tgt_id[cell] = pid;
+        }
+        if (st->p_owner[i] == current_player) {
+            if (cell_fr_id[cell] < 0 || pid < cell_fr_id[cell]) {
+                cell_fr_id[cell] = pid;
+            }
+            const double ships = st->p_ships[i];
+            if (ships > 0.0) {
+                const double scaled = ships * send_ratio;
+                const double to_send = std::floor(ships < scaled ? ships : scaled);
+                if (to_send >= min_send_ships && to_send > 0.0) {
+                    if (!cell_fr_can[cell]) {
+                        cell_fr_can[cell] = 1;
+                        src_cells[n_src++] = cell;
+                    }
+                }
+            }
+        }
+    }
+
+    if (n_tgt == 0) return 0;
+
+    // Sort helper for (gx, gy) tuple order (only needed for fixed mode)
+    auto sort_cells_xy = [&](int32_t* arr, int32_t cnt) {
+        for (int32_t a = 1; a < cnt; ++a) {
+            const int32_t kc = arr[a];
+            const int32_t kk = cell_tuple_key(kc);
+            int32_t b = a - 1;
+            while (b >= 0 && cell_tuple_key(arr[b]) > kk) {
+                arr[b + 1] = arr[b];
+                --b;
+            }
+            arr[b + 1] = kc;
+        }
+    };
+
+    if (mode == 0) {
+        // Fixed policy: exact first non-pass action in sorted (sx, sy), (tx, ty) order (sends before redirects)
+        sort_cells_xy(tgt_cells, n_tgt);
+        if (n_src > 0) {
+            sort_cells_xy(src_cells, n_src);
+            for (int32_t si = 0; si < n_src; ++si) {
+                const int32_t sc = src_cells[si];
+                const int32_t src_id = cell_fr_id[sc];
+                for (int32_t ti = 0; ti < n_tgt; ++ti) {
+                    const int32_t tc = tgt_cells[ti];
+                    if (src_id != cell_tgt_id[tc]) {
+                        return sc * grid_cells + tc + 1;
+                    }
+                }
+            }
+        }
+        if (enable_fleet_redirection && nf > 0) {
+            int32_t redir_cell_tgt[1024];
+            int32_t redir_cells[SIM_MAX_FLEETS];
+            int32_t n_redir = 0;
+            for (int32_t c = 0; c < grid_cells; ++c) redir_cell_tgt[c] = -2;
+            for (int32_t f = 0; f < nf; ++f) {
+                if (st->fl_owner[f] != current_player) continue;
+                const int32_t tidx = st->fl_target_idx[f];
+                const int32_t ftgt_id = (tidx >= 0 && tidx < np) ? st->p_id[tidx] : -1;
+                const int32_t cell = world_to_cell(st->fl_cx[f], st->fl_cy[f]);
+                if (redir_cell_tgt[cell] == -2) {
+                    redir_cell_tgt[cell] = ftgt_id;
+                    redir_cells[n_redir++] = cell;
+                } else if (redir_cell_tgt[cell] != -1 && redir_cell_tgt[cell] != ftgt_id) {
+                    redir_cell_tgt[cell] = -1;
+                }
+            }
+            if (n_redir > 0) {
+                sort_cells_xy(redir_cells, n_redir);
+                const int32_t redir_offset = pair_action_count + 1;
+                for (int32_t ri = 0; ri < n_redir; ++ri) {
+                    const int32_t sc = redir_cells[ri];
+                    const int32_t only_tgt = redir_cell_tgt[sc];
+                    for (int32_t ti = 0; ti < n_tgt; ++ti) {
+                        const int32_t tc = tgt_cells[ti];
+                        if (only_tgt == -1 || cell_tgt_id[tc] != only_tgt) {
+                            return sc * grid_cells + tc + redir_offset;
+                        }
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    // mode == 1: Uniform random legal non-pass action
+    int32_t redir_cell_tgt[1024];
+    int32_t redir_cells[SIM_MAX_FLEETS];
+    int32_t n_redir = 0;
+    if (enable_fleet_redirection && nf > 0) {
+        for (int32_t c = 0; c < grid_cells; ++c) redir_cell_tgt[c] = -2;
+        for (int32_t f = 0; f < nf; ++f) {
+            if (st->fl_owner[f] != current_player) continue;
+            const int32_t tidx = st->fl_target_idx[f];
+            const int32_t ftgt_id = (tidx >= 0 && tidx < np) ? st->p_id[tidx] : -1;
+            const int32_t cell = world_to_cell(st->fl_cx[f], st->fl_cy[f]);
+            if (redir_cell_tgt[cell] == -2) {
+                redir_cell_tgt[cell] = ftgt_id;
+                redir_cells[n_redir++] = cell;
+            } else if (redir_cell_tgt[cell] != -1 && redir_cell_tgt[cell] != ftgt_id) {
+                redir_cell_tgt[cell] = -1;
+            }
+        }
+    }
+
+    int32_t total = 0;
+    for (int32_t si = 0; si < n_src; ++si) {
+        const int32_t src_id = cell_fr_id[src_cells[si]];
+        for (int32_t ti = 0; ti < n_tgt; ++ti) {
+            if (src_id != cell_tgt_id[tgt_cells[ti]]) ++total;
+        }
+    }
+    for (int32_t ri = 0; ri < n_redir; ++ri) {
+        const int32_t only_tgt = redir_cell_tgt[redir_cells[ri]];
+        if (only_tgt == -1) {
+            total += n_tgt;
+        } else {
+            for (int32_t ti = 0; ti < n_tgt; ++ti) {
+                if (cell_tgt_id[tgt_cells[ti]] != only_tgt) ++total;
+            }
+        }
+    }
+
+    if (total <= 0) return 0;
+
+    int32_t pick = static_cast<int32_t>(rng_val % static_cast<uint64_t>(total));
+    for (int32_t si = 0; si < n_src; ++si) {
+        const int32_t sc = src_cells[si];
+        const int32_t src_id = cell_fr_id[sc];
+        for (int32_t ti = 0; ti < n_tgt; ++ti) {
+            const int32_t tc = tgt_cells[ti];
+            if (src_id != cell_tgt_id[tc]) {
+                if (pick == 0) return sc * grid_cells + tc + 1;
+                --pick;
+            }
+        }
+    }
+    const int32_t redir_offset = pair_action_count + 1;
+    for (int32_t ri = 0; ri < n_redir; ++ri) {
+        const int32_t sc = redir_cells[ri];
+        const int32_t only_tgt = redir_cell_tgt[sc];
+        for (int32_t ti = 0; ti < n_tgt; ++ti) {
+            const int32_t tc = tgt_cells[ti];
+            if (only_tgt == -1 || cell_tgt_id[tc] != only_tgt) {
+                if (pick == 0) return sc * grid_cells + tc + redir_offset;
+                --pick;
+            }
+        }
+    }
+    return 0;
 }
 
 } // extern "C"

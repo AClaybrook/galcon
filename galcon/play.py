@@ -30,7 +30,9 @@ from galcon.sim import GalconSim, Order, RedirOrder, SendOrder
 
 ARENA_PRESETS: Dict[str, Dict[str, Any]] = {
     "compact6": {"num_planets": 6, "width": 220.0, "height": 220.0, "symmetric": False, "max_ticks": 160},
+    "standard16": {"num_planets": 16, "width": 480.0, "height": 320.0, "symmetric": True, "max_ticks": 240},
     "standard18": {"num_planets": 18, "width": 400.0, "height": 240.0, "symmetric": True, "max_ticks": 260},
+    "standard26": {"num_planets": 26, "width": 618.0, "height": 412.0, "symmetric": True, "max_ticks": 240},
     "large24": {"num_planets": 24, "width": 560.0, "height": 340.0, "symmetric": False, "max_ticks": 320},
 }
 
@@ -493,7 +495,9 @@ _HTML_PAGE = r"""<!DOCTYPE html>
       <label style="font-size:12px;color:var(--muted)">Map
         <select id="arenaSel">
           <option value="compact6">Compact (6 planets)</option>
-          <option value="standard18" selected>Standard (18 planets)</option>
+          <option value="standard16">Standard G2 (16p · 480×320)</option>
+          <option value="standard18" selected>Standard (18p · 400×240)</option>
+          <option value="standard26">Standard G2 (26p · 618×412)</option>
           <option value="large24">Large (24 planets)</option>
         </select>
       </label>

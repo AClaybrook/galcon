@@ -226,6 +226,15 @@ def build_bot(spec: str):
 
 
 def _arena_params(arena: str, pair_seed_idx: int) -> Dict[str, Any]:
+    if arena == "standard16":
+        return {
+            "num_planets": 16,
+            "width": 480.0,
+            "height": 320.0,
+            "symmetric": True,
+            "act_every": 1,
+            "max_ticks": 240,
+        }
     if arena == "standard18":
         return {
             "num_planets": 18,
@@ -234,6 +243,15 @@ def _arena_params(arena: str, pair_seed_idx: int) -> Dict[str, Any]:
             "symmetric": True,
             "act_every": 1,
             "max_ticks": 200,
+        }
+    if arena == "standard26":
+        return {
+            "num_planets": 26,
+            "width": 618.0,
+            "height": 412.0,
+            "symmetric": True,
+            "act_every": 1,
+            "max_ticks": 240,
         }
     if arena == "large24":
         return {
@@ -1103,7 +1121,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--arena",
-        choices=("compact6", "standard18", "large24", "mixed"),
+        choices=("compact6", "standard16", "standard18", "standard26", "large24", "mixed"),
         default="standard18",
         help="Real-C++ map arena preset.",
     )

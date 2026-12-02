@@ -23,31 +23,71 @@ DEFAULT_FLEET_SPEED = 40.0
 DEFAULT_TICK_DT = 0.25
 DEFAULT_MAX_TICKS = 240  # 60 seconds at 4 ticks/sec
 SHIP_RADIUS = 6.0
-PLANET_SETTLE_DELTA = 0.5
-MIN_PLANET_GAP = 2.0 * SHIP_RADIUS + PLANET_SETTLE_DELTA  # 12.5
-DEFAULT_MAP_WIDTH = 480.0
-DEFAULT_MAP_HEIGHT = 320.0
-DEFAULT_NUM_PLAYERS = 2
-DEFAULT_NUM_PLANETS = 22
-NEUTRAL_SHIPS_MIN = 0
-NEUTRAL_SHIPS_MAX = 45
-NEUTRAL_PROD_MIN = 15
-NEUTRAL_PROD_MAX = 100
+PLANET_SETTLE_PADDING = 8.0 + math.sqrt(0.5)  # Real G2 planets_settle per-planet padding (~8.707)
+PLANET_SETTLE_DELTA = 2.0 * PLANET_SETTLE_PADDING - 2.0 * SHIP_RADIUS  # 4 + sqrt(2) ~= 5.4142
+MIN_PLANET_GAP = 2.0 * SHIP_RADIUS + PLANET_SETTLE_DELTA  # 16 + sqrt(2) ~= 17.4142
+DEFAULT_MAP_WIDTH = 480.0   # Reasonable range: 300..1400 u (classic G2: 480, 600, 640, 840, 977, 1200)
+DEFAULT_MAP_HEIGHT = 320.0  # Reasonable range: 200..900 u (classic G2: 320, 400, 480, 560, 652, 800)
+DEFAULT_MAP_ASPECT_RATIO = 1.5  # Reasonable range: 1.0..2.0 (classic G2: 1.5 [3:2] or 4/3 [1.33]; wide 1v1: ~2.09)
+MIN_MAP_ASPECT_RATIO = 0.5      # Hard validation lower bound for aspect_ratio
+MAX_MAP_ASPECT_RATIO = 4.0      # Hard validation upper bound for aspect_ratio
+DEFAULT_MIN_AUTO_WIDTH = 300.0  # Small-map floor (matches esparano fair_4-20; prevents N <= 8 collapse)
+DEFAULT_MIN_AUTO_HEIGHT = 200.0
+# Area-per-planet density bounds (world u^2 per planet; settled disc radius ~= r + 8.71 u,
+# random-jammed packing cliff ~= 4,144 u^2/planet, fleet speed = 40 u/s):
+#   - Hard lower floor:      4,500 u^2/planet (below ~4,500 symmetric placement drops planets)
+#   - Tactical sweet spot:   6,000..15,000 u^2/planet (covers virtually all official & community G2 presets)
+#   - Reasonable upper end:  ~20,000 u^2/planet (beyond this, inter-planet travel exceeds ~3.5s/hop)
+MIN_AREA_PER_PLANET = 4500.0
+RECOMMENDED_AREA_PER_PLANET_MIN = 6000.0
+RECOMMENDED_AREA_PER_PLANET_MAX = 15000.0
+DEFAULT_AREA_PER_PLANET = 9800.0  # Official G2 mod_botwar standard/large constant density
+
+# Named planet-density presets -> target area per planet (u^2 / planet).
+# Lower area_per_planet = denser map; higher = more open/sparse.
+MAP_DENSITY_PRESETS: Dict[str, float] = {
+    "dense": 6000.0,     # Tight/crowded (~G2 mod_server 480x320 25p = 6,144; mod_practice inner = 6,000)
+    "tight": 7000.0,     # Competitive 1v1 (~G2 mod_botwar small = 6,678; waffle3z 1v1 = 6,900; sim.py 22p = 6,982)
+    "standard": 9800.0,  # Official G2 standard/large (mod_botwar 840x560 48p & 977x652 65p = 9,800; SimArena 16p = 9,600)
+    "open": 12000.0,     # Open tactical (~G2 mod_classic outer = 12,288; esparano fair_4-20 outer = 12,000)
+    "sparse": 15000.0,   # Spacious/large FFA (~waffleServer /large = 14,545; server++ huge = 14,629)
+}
+
+# Named auto-size presets -> (area_per_planet, aspect_ratio, min_width, min_height).
+# Automatically computes W = max(min_w, round(sqrt(A * N * ar))), H = max(min_h, round(sqrt(A * N / ar))).
+MAP_AUTO_SIZE_PRESETS: Dict[str, Tuple[float, float, float, float]] = {
+    "g2_botwar": (9800.0, 1.5, 300.0, 200.0),              # Official G2 mod_botwar: 48p -> 840x560, 65p -> 977x652
+    "g2_1v1": (7000.0, 1.5, 300.0, 200.0),                 # Tight competitive 1v1 (3:2): 22p -> 481x320, 24p -> 502x335
+    "g2_classic": (12000.0, 4.0 / 3.0, 320.0, 240.0),      # Classic G2 4:3 open layout: 25p -> 632x474
+    "g2_wide_1v1": (6900.0, 480.0 / 230.0, 320.0, 160.0),  # Waffle3z wide 1v1 (~2.09:1): 26p -> 612x293
+    "g2_large": (14500.0, 1.5, 360.0, 240.0),              # Spacious large/FFA layout (3:2): 66p -> 1198x799
+}
+
+DEFAULT_NUM_PLAYERS = 2     # Reasonable range: 2..12 (arena currently runs 2-player 1v1 matches)
+DEFAULT_NUM_PLANETS = 22    # Reasonable range: 8..80 (1v1 competitive: 14..32; standard/large FFA: 36..65)
+NEUTRAL_SHIPS_MIN = 0       # Reasonable range: 0..20 (standard G2/G3: 0)
+NEUTRAL_SHIPS_MAX = 45      # Reasonable range: 20..100 (standard G2: 45..50; G3: 50)
+NEUTRAL_PROD_MIN = 15       # Reasonable range: 5..50 (standard G2/G3: 15; fair 1v1: 20)
+NEUTRAL_PROD_MAX = 100      # Reasonable range: 50..150 (standard G2/G3: 100)
 TIE_EPS = 1e-9
 ARRIVAL_EPS = 1e-9
 ITEMS_MAX = 4096
 ITEMS_RESERVED = 16
 BASE_ITEM_USERS = 3  # neutral + P1 + P2
 DEFAULT_PHYSICS_SUBSTEPS = 5  # 20 Hz physics at tick_dt=0.25s (sub_dt=0.05s, sub_step_dist=2.0u)
+SHIP_SEP_DIST = 12.5  # ship-to-ship separation buffer (real G2 collide_do @0x43db40 uses 2*SHIP_RADIUS=12.0 at 40 Hz; 12.5 calibrated at 20 Hz)
 SHIP_SEP_STIFFNESS = 1.0
-SHIP_SEP_MAX_DISP = 6.0  # per-ship displacement cap (launch-tick settle + 20 Hz substep separation)
-SPAWN_AREA_RADIUS = 12.0  # random disc radius around (sx, sy) for multi-ship fleet spawns
-SPAWN_SETTLE_ITERS = 16  # rapid launch-tick separation + planet pushout iterations
-SPAWN_SETTLE_TOL = 0.05  # early-exit tolerance on max overlap & planet pushout during launch settle
+SHIP_SEP_MAX_DISP = 6.0  # per-ship displacement cap (20 Hz substep separation)
+SPAWN_AREA_RADIUS = 6.0  # exact G2 _fleet_init @0x442330 area-conserving disc: SPAWN_AREA_RADIUS * sqrt(parts)
+SPAWN_SETTLE_ITERS = 0  # real G2 settles ship overlaps organically in collide_loop (verified via 60 Hz spawn probe)
+SPAWN_SETTLE_TOL = 0.05  # early-exit tolerance if launch-tick settling is enabled
 ANTIPODE_DOT_THRESHOLD = -0.995
-ANTIPODE_ESCAPE_TANGENT = 0.05
-SHIP_TURN_RATE = 4.0 * math.pi  # ~12.56637 rad/s (360 deg in 0.50s, 180 deg U-turn in 0.25s = 5 substeps at 20 Hz)
-SHIP_TURN_MIN_SPEED_FACTOR = 0.5  # 50% speed during sharp >=90 deg turns -> ~1.59u turning radius at 40 u/s
+ANTIPODE_ESCAPE_TANGENT = 0.0  # Replaced by G2 stuck-unit jitter rule (unit_move @0x453ac0)
+SHIP_TURN_RATE = math.pi * 40.0 / 32.0  # Real G2 (unit_move @0x453ac0): 3.92699 rad/s (225 deg/s)
+TURN_ESCALATE_PER_SEC = math.pi * 40.0 / 32.0  # Escalation per second after >1.0s sustained turning
+SHIP_TURN_MIN_SPEED_FACTOR = 1.0  # real G2 ships maintain full 40 u/s speed through turns
+STUCK_DIST_DIVISOR = 15.0  # Real G2 (unit_move @0x453ac0): |x-px|+|y-py| < travel / 15
+STUCK_JITTER_MOD = 24  # Real G2 (unit_move @0x453ac0): 48 frames at 40 Hz = 1.20s => 24 substeps at 20 Hz
 _GOLDEN_ANGLE = 2.399963229728653  # pi * (3 - sqrt(5))
 _SPAWN_SPIRAL_STEP = 0.05
 _EPS_DIST2 = 1e-12
@@ -131,6 +171,185 @@ def _materialize_unit_headings(
     return headings
 
 
+def spawn_fleet_units(
+    fid: int,
+    parts: int,
+    src_x: float,
+    src_y: float,
+    src_radius: float,
+    dst_x: float,
+    dst_y: float,
+    *,
+    non_target_planets: Optional[Sequence[Tuple[float, float, float, float]]] = None,
+) -> Tuple[List[List[float]], List[List[float]], float, float, float]:
+    """Spawn ``parts >= 1`` multi-unit fleet coordinates, headings, centroid, and spread radius.
+
+    Matches real Galcon 2 launch geometry (``fleet_init @0x4425e0`` surface anchor at ``src_radius``,
+    ``_fleet_init @0x442330`` area-conserving ``SPAWN_AREA_RADIUS * sqrt(parts)`` disc populated with
+    a low-variance deterministic Vogel spiral rotated per fleet ID via ``_spawn_hash_u01``, followed by
+    ``unit_init @0x454109``'s ``6.0u`` free pre-step along each unit's bearing toward ``dst``), and
+    optionally runs launch-tick settling when ``SPAWN_SETTLE_ITERS > 0``.
+    """
+    _sqrt = math.sqrt
+    _cos = math.cos
+    _sin = math.sin
+    dx = float(dst_x) - float(src_x)
+    dy = float(dst_y) - float(src_y)
+    raw_d = _sqrt(dx * dx + dy * dy)
+    hx0 = (dx / raw_d) if raw_d > 1e-6 else 1.0
+    hy0 = (dy / raw_d) if raw_d > 1e-6 else 0.0
+
+    if parts <= 1:
+        spawn_r = float(src_radius) + SHIP_RADIUS
+        sx = float(src_x) + hx0 * spawn_r
+        sy = float(src_y) + hy0 * spawn_r
+        return [[sx, sy]], [[hx0, hy0]], sx, sy, 0.0
+
+    lx = float(src_x) + hx0 * float(src_radius)
+    ly = float(src_y) + hy0 * float(src_radius)
+    tx = float(dst_x)
+    ty = float(dst_y)
+    eps_dist2 = _EPS_DIST2
+    two_pi = 2.0 * math.pi
+    seed_base = (int(fid) * 1000003) & 0xFFFFFFFF
+    base_ang = two_pi * _spawn_hash_u01(seed_base)
+    golden_angle = _GOLDEN_ANGLE
+    ux = [0.0] * parts
+    uy = [0.0] * parts
+    spawn_disc_r = SPAWN_AREA_RADIUS * _sqrt(float(parts))
+    parts_f = float(parts)
+    for j in range(parts):
+        r = spawn_disc_r * _sqrt((float(j) + 0.5) / parts_f)
+        ang = base_ang + golden_angle * float(j)
+        px = lx + r * _cos(ang)
+        py = ly + r * _sin(ang)
+        hdx = tx - px
+        hdy = ty - py
+        hd2 = hdx * hdx + hdy * hdy
+        if hd2 > eps_dist2:
+            hd = _sqrt(hd2)
+            chx = hdx / hd
+            chy = hdy / hd
+        else:
+            chx = hx0
+            chy = hy0
+        ux[j] = px + chx * SHIP_RADIUS
+        uy[j] = py + chy * SHIP_RADIUS
+
+    if SPAWN_SETTLE_ITERS > 0:
+        min_sep = SHIP_SEP_DIST
+        min_sep2 = min_sep * min_sep
+        sep_k = SHIP_SEP_STIFFNESS
+        half_k = 0.5 * sep_k
+        max_sep_push = SHIP_SEP_MAX_DISP
+        cap2 = max_sep_push * max_sep_push
+        golden_angle = _GOLDEN_ANGLE
+        obstacles = non_target_planets or ()
+
+        for _it in range(SPAWN_SETTLE_ITERS):
+            max_ov = 0.0
+            if sep_k > 0.0:
+                if max_sep_push > 0.0:
+                    ox = ux[:]
+                    oy = uy[:]
+                for a in range(parts):
+                    ax = ux[a]
+                    ay = uy[a]
+                    for b in range(a + 1, parts):
+                        ddx = ux[b] - ax
+                        ddy = uy[b] - ay
+                        d2 = ddx * ddx + ddy * ddy
+                        if d2 < min_sep2:
+                            if d2 > eps_dist2:
+                                dist = _sqrt(d2)
+                                nx = ddx / dist
+                                ny = ddy / dist
+                            else:
+                                dist = 0.0
+                                ang = golden_angle * float(a * 31 + b + 1)
+                                nx = _cos(ang)
+                                ny = _sin(ang)
+                            ov = min_sep - dist
+                            if ov > max_ov:
+                                max_ov = ov
+                            push = half_k * ov
+                            px_d = nx * push
+                            py_d = ny * push
+                            ax -= px_d
+                            ay -= py_d
+                            ux[b] += px_d
+                            uy[b] += py_d
+                    ux[a] = ax
+                    uy[a] = ay
+                if max_sep_push > 0.0:
+                    for u in range(parts):
+                        ddx = ux[u] - ox[u]
+                        ddy = uy[u] - oy[u]
+                        d2 = ddx * ddx + ddy * ddy
+                        if d2 > cap2:
+                            sc = max_sep_push / _sqrt(d2)
+                            ux[u] = ox[u] + ddx * sc
+                            uy[u] = oy[u] + ddy * sc
+
+            max_pp = 0.0
+            for u in range(parts):
+                x = ux[u]
+                y = uy[u]
+                for px_i, py_i, mr, mr2 in obstacles:
+                    ddx = x - px_i
+                    ddy = y - py_i
+                    d2 = ddx * ddx + ddy * ddy
+                    if d2 < mr2:
+                        if d2 > eps_dist2:
+                            dist = _sqrt(d2)
+                            pp = mr - dist
+                            if pp > max_pp:
+                                max_pp = pp
+                            x = px_i + (ddx / dist) * mr
+                            y = py_i + (ddy / dist) * mr
+                        else:
+                            if mr > max_pp:
+                                max_pp = mr
+                            tdx = tx - px_i
+                            tdy = ty - py_i
+                            td2 = tdx * tdx + tdy * tdy
+                            if td2 > eps_dist2:
+                                td = _sqrt(td2)
+                                x = px_i + (tdx / td) * mr
+                                y = py_i + (tdy / td) * mr
+                            else:
+                                x = px_i + mr
+                                y = py_i
+                ux[u] = x
+                uy[u] = y
+
+            if max_ov <= SPAWN_SETTLE_TOL and max_pp <= SPAWN_SETTLE_TOL:
+                break
+
+    sum_x = 0.0
+    sum_y = 0.0
+    units: List[List[float]] = []
+    unit_headings: List[List[float]] = []
+    for j in range(parts):
+        xj = ux[j]
+        yj = uy[j]
+        units.append([xj, yj])
+        sum_x += xj
+        sum_y += yj
+        hdx = tx - xj
+        hdy = ty - yj
+        hd2 = hdx * hdx + hdy * hdy
+        if hd2 > eps_dist2:
+            hd = _sqrt(hd2)
+            unit_headings.append([hdx / hd, hdy / hd])
+        else:
+            unit_headings.append([hx0, hy0])
+    cx = sum_x / float(parts)
+    cy = sum_y / float(parts)
+    fl_radius = (((max(ux) - min(ux)) + (max(uy) - min(uy))) / 5.0) if parts > 1 else 0.0
+    return units, unit_headings, cx, cy, fl_radius
+
+
 def physical_ship_count(
     ships: float,
     total_planet_ships: float,
@@ -188,7 +407,7 @@ def planet_radius_from_production(production: float) -> float:
 
 def _axis_bounds(radius: float, span: float) -> Tuple[float, float]:
     """Legal symmetric ``[lo, hi]`` planet-center bounds along one map axis."""
-    margin = float(radius) + SHIP_RADIUS
+    margin = float(radius) + PLANET_SETTLE_PADDING
     if span - 2.0 * margin >= 0.0:
         return margin, span - margin
     fallback = float(radius) + 2.0
@@ -405,26 +624,175 @@ def symmetric_planet_count(num_planets: int, num_players: int = DEFAULT_NUM_PLAY
     return max(n_players, req - (req % n_players))
 
 
+def resolve_map_dimensions(
+    *,
+    num_planets: int = DEFAULT_NUM_PLANETS,      # Reasonable range: 8..80 (1v1: 14..32; FFA/large: 36..65)
+    num_players: int = DEFAULT_NUM_PLAYERS,      # Reasonable range: 2..12 (default: 2)
+    symmetric: bool = True,                      # True for 180-deg fair 1v1, False for asymmetric maps
+    width: Optional[float] = None,               # Reasonable range: 300..1400 u (default: 480 when not auto-sizing)
+    height: Optional[float] = None,              # Reasonable range: 200..900 u (default: 320 when not auto-sizing)
+    density: Optional[Union[str, float]] = None, # Preset ('dense','tight','standard','open','sparse') or u^2/planet (reasonable: 6,000..15,000; hard floor: >= 4,500)
+    auto_size: Optional[Union[bool, str]] = None,# None/False (fixed WxH), True (default 9800 u^2/p, 3:2), or preset ('g2_botwar','g2_1v1','g2_classic','g2_wide_1v1','g2_large')
+    aspect_ratio: Optional[float] = None,        # Reasonable range: 1.0..2.0 (classic G2: 1.5 [3:2] or 4/3 [1.33]; hard bounds: 0.5..4.0)
+) -> Tuple[float, float]:
+    """Resolve concrete ``(width, height)`` from explicit dimensions, ``density``, and/or ``auto_size`` presets.
+
+    Auto-sizing scales map dimensions with ``sqrt(N)`` to hold area-per-planet constant::
+
+        width  = max(min_width,  round(sqrt(area_per_planet * N * aspect_ratio)))
+        height = max(min_height, round(sqrt(area_per_planet * N / aspect_ratio)))
+
+    When neither ``density`` nor ``auto_size`` is set, missing ``width``/``height`` fall back to
+    ``DEFAULT_MAP_WIDTH`` (480) and ``DEFAULT_MAP_HEIGHT`` (320) for full backwards compatibility.
+    """
+    use_auto = bool(auto_size) or (density is not None)
+    if use_auto and (width is not None or height is not None):
+        raise ValueError(
+            "Cannot specify explicit width/height together with density or auto_size; "
+            "omit width and height to let density/auto_size compute map dimensions."
+        )
+
+    if aspect_ratio is not None:
+        ar_val = float(aspect_ratio)
+        if not math.isfinite(ar_val) or ar_val < MIN_MAP_ASPECT_RATIO or ar_val > MAX_MAP_ASPECT_RATIO:
+            raise ValueError(
+                f"Invalid aspect_ratio={aspect_ratio!r} "
+                f"(must be in [{MIN_MAP_ASPECT_RATIO:g}, {MAX_MAP_ASPECT_RATIO:g}]; "
+                f"reasonable range: 1.0..2.0, classic G2: 1.5)."
+            )
+    else:
+        ar_val = None
+
+    if not use_auto:
+        if width is not None:
+            w = float(width)
+            if not math.isfinite(w) or w <= 0.0:
+                raise ValueError(f"Invalid map width={width!r} (must be positive; reasonable range: 300..1400).")
+        else:
+            w = None
+        if height is not None:
+            h = float(height)
+            if not math.isfinite(h) or h <= 0.0:
+                raise ValueError(f"Invalid map height={height!r} (must be positive; reasonable range: 200..900).")
+        else:
+            h = None
+
+        if w is not None and h is not None:
+            return w, h
+        if w is not None:
+            return w, float(round(w / ar_val)) if ar_val is not None else float(DEFAULT_MAP_HEIGHT)
+        if h is not None:
+            return float(round(h * ar_val)) if ar_val is not None else float(DEFAULT_MAP_WIDTH), h
+        if ar_val is not None:
+            base_area = float(DEFAULT_MAP_WIDTH) * float(DEFAULT_MAP_HEIGHT)
+            return float(round(math.sqrt(base_area * ar_val))), float(round(math.sqrt(base_area / ar_val)))
+        return float(DEFAULT_MAP_WIDTH), float(DEFAULT_MAP_HEIGHT)
+
+    # Start from auto_size preset (if named) or standard defaults.
+    area_per_planet = float(DEFAULT_AREA_PER_PLANET)
+    resolved_ar = float(DEFAULT_MAP_ASPECT_RATIO)
+    min_w = float(DEFAULT_MIN_AUTO_WIDTH)
+    min_h = float(DEFAULT_MIN_AUTO_HEIGHT)
+
+    if isinstance(auto_size, str):
+        preset_key = auto_size.strip().lower()
+        if preset_key not in MAP_AUTO_SIZE_PRESETS:
+            valid = ", ".join(MAP_AUTO_SIZE_PRESETS.keys())
+            raise ValueError(f"Unknown auto_size preset {auto_size!r} (valid presets: {valid}).")
+        area_per_planet, resolved_ar, min_w, min_h = MAP_AUTO_SIZE_PRESETS[preset_key]
+    elif auto_size is not None and not isinstance(auto_size, bool):
+        raise ValueError(
+            f"Invalid auto_size={auto_size!r} "
+            f"(expected bool or preset name: {', '.join(MAP_AUTO_SIZE_PRESETS.keys())})."
+        )
+
+    # Explicit density overrides auto_size's default density.
+    if density is not None:
+        if isinstance(density, str):
+            dens_key = density.strip().lower()
+            if dens_key not in MAP_DENSITY_PRESETS:
+                valid = ", ".join(MAP_DENSITY_PRESETS.keys())
+                raise ValueError(
+                    f"Unknown density preset {density!r} "
+                    f"(valid presets: {valid}, or pass area-per-planet in u^2/planet, e.g. 7000 or 9800)."
+                )
+            area_per_planet = float(MAP_DENSITY_PRESETS[dens_key])
+        else:
+            area_per_planet = float(density)
+            if not math.isfinite(area_per_planet) or area_per_planet < MIN_AREA_PER_PLANET:
+                valid = ", ".join(MAP_DENSITY_PRESETS.keys())
+                raise ValueError(
+                    f"Invalid density={density!r} u^2/planet "
+                    f"(must be >= {MIN_AREA_PER_PLANET:g}; reasonable tactical range: "
+                    f"{RECOMMENDED_AREA_PER_PLANET_MIN:g}..{RECOMMENDED_AREA_PER_PLANET_MAX:g}, "
+                    f"or use a preset: {valid})."
+                )
+
+    if ar_val is not None:
+        resolved_ar = ar_val
+
+    n_players = max(1, int(num_players))
+    if symmetric:
+        eff_n = symmetric_planet_count(num_planets, n_players)
+        if eff_n % 2 == 1 and eff_n - n_players >= 2:
+            eff_n -= n_players
+    else:
+        eff_n = max(n_players, int(num_planets))
+
+    total_area = area_per_planet * float(eff_n)
+    w = max(min_w, float(round(math.sqrt(total_area * resolved_ar))))
+    h = max(min_h, float(round(math.sqrt(total_area / resolved_ar))))
+    return w, h
+
+
 def generate_galcon_map(
     *,
     seed: int = 42,
-    num_planets: int = DEFAULT_NUM_PLANETS,
-    num_players: int = DEFAULT_NUM_PLAYERS,
-    width: float = DEFAULT_MAP_WIDTH,
-    height: float = DEFAULT_MAP_HEIGHT,
-    home_ships: float = 100.0,
-    home_prod: float = 100.0,
-    symmetric: bool = True,
+    num_planets: int = DEFAULT_NUM_PLANETS,      # Reasonable range: 8..80 (1v1 competitive: 14..32; FFA/large: 36..65)
+    num_players: int = DEFAULT_NUM_PLAYERS,      # Reasonable range: 2..12 (currently 2P default)
+    width: Optional[float] = None,               # Reasonable range: 300..1400 u (default: 480 when not auto-sizing)
+    height: Optional[float] = None,              # Reasonable range: 200..900 u (default: 320 when not auto-sizing)
+    density: Optional[Union[str, float]] = None, # Preset ('dense','tight','standard','open','sparse') or u^2/planet (reasonable: 6,000..15,000; floor >= 4,500)
+    auto_size: Optional[Union[bool, str]] = None,# None/False, True, or preset ('g2_botwar','g2_1v1','g2_classic','g2_wide_1v1','g2_large')
+    aspect_ratio: Optional[float] = None,        # Reasonable range: 1.0..2.0 (classic G2: 1.5 [3:2] or 4/3 [1.33])
+    home_ships: float = 100.0,                   # Reasonable range: 50..200 (standard G2/G3: 100)
+    home_prod: float = 100.0,                    # Reasonable range: 50..150 (standard G2/G3: 100; mod_botwar large: 125)
+    neutral_ships_min: int = NEUTRAL_SHIPS_MIN,  # Reasonable range: 0..20 (standard G2/G3: 0)
+    neutral_ships_max: int = NEUTRAL_SHIPS_MAX,  # Reasonable range: 20..100 (standard G2: 45..50; G3: 50)
+    neutral_prod_min: int = NEUTRAL_PROD_MIN,    # Reasonable range: 5..50 (standard G2/G3: 15; fair 1v1: 20)
+    neutral_prod_max: int = NEUTRAL_PROD_MAX,    # Reasonable range: 50..150 (standard G2/G3: 100)
+    symmetric: bool = True,                      # True for 180-deg rotational symmetry (fair 1v1), False for asymmetric
 ) -> List[Planet]:
     """Generate a balanced 2P Galcon map (180-degree rotationally symmetric by default).
 
     When ``symmetric=True``, extra remainder planets modulo ``num_players`` are dropped so
     symmetric 1v1 maps always have strictly even planet counts with no central odd planet at
     ``(width / 2, height / 2)``.
+
+    Pass ``density`` (preset name or u^2/planet) and/or ``auto_size`` (``True`` or preset name)
+    instead of explicit ``width``/``height`` to derive dimensions automatically from ``num_planets``.
     """
+    n_ships_lo = int(neutral_ships_min)
+    n_ships_hi = int(neutral_ships_max)
+    n_prod_lo = int(neutral_prod_min)
+    n_prod_hi = int(neutral_prod_max)
+    if n_ships_lo < 0 or n_ships_hi < n_ships_lo:
+        raise ValueError(f"Invalid neutral ship range: [{n_ships_lo}, {n_ships_hi}]")
+    if n_prod_lo < 0 or n_prod_hi < n_prod_lo:
+        raise ValueError(f"Invalid neutral production range: [{n_prod_lo}, {n_prod_hi}]")
+
+    width, height = resolve_map_dimensions(
+        num_planets=num_planets,
+        num_players=num_players,
+        symmetric=symmetric,
+        width=width,
+        height=height,
+        density=density,
+        auto_size=auto_size,
+        aspect_ratio=aspect_ratio,
+    )
+
     rng = random.Random(seed)
-    width = float(width)
-    height = float(height)
     cx, cy = width * 0.5, height * 0.5
     min_gap = MIN_PLANET_GAP
     home_r = planet_radius_from_production(home_prod)
@@ -485,9 +853,9 @@ def generate_galcon_map(
         pair_planets: List[Planet] = [home1, home2]
 
         for _ in range(pairs):
-            prod = float(rng.randint(NEUTRAL_PROD_MIN, NEUTRAL_PROD_MAX))
+            prod = float(rng.randint(n_prod_lo, n_prod_hi))
             r = planet_radius_from_production(prod)
-            ships = float(rng.randint(NEUTRAL_SHIPS_MIN, NEUTRAL_SHIPS_MAX))
+            ships = float(rng.randint(n_ships_lo, n_ships_hi))
             lo_x, hi_x = _axis_bounds(r, width)
             lo_y, hi_y = _axis_bounds(r, height)
             placed = False
@@ -538,9 +906,9 @@ def generate_galcon_map(
         target_neutrals = max(2, int(num_planets) - 2)
         planets = [home1, home2]
         for _ in range(target_neutrals):
-            prod = float(rng.randint(NEUTRAL_PROD_MIN, NEUTRAL_PROD_MAX))
+            prod = float(rng.randint(n_prod_lo, n_prod_hi))
             r = planet_radius_from_production(prod)
-            ships = float(rng.randint(NEUTRAL_SHIPS_MIN, NEUTRAL_SHIPS_MAX))
+            ships = float(rng.randint(n_ships_lo, n_ships_hi))
             lo_x, hi_x = _axis_bounds(r, width)
             lo_y, hi_y = _axis_bounds(r, height)
             placed = False
@@ -661,10 +1029,13 @@ class GalconSim:
         cls,
         *,
         seed: int = 42,
-        num_planets: int = DEFAULT_NUM_PLANETS,
-        num_players: int = DEFAULT_NUM_PLAYERS,
-        width: float = DEFAULT_MAP_WIDTH,
-        height: float = DEFAULT_MAP_HEIGHT,
+        num_planets: int = DEFAULT_NUM_PLANETS,      # Reasonable range: 8..80 (1v1: 14..32; FFA/large: 36..65)
+        num_players: int = DEFAULT_NUM_PLAYERS,      # Reasonable range: 2..12 (default: 2)
+        width: Optional[float] = None,               # Reasonable range: 300..1400 u (default: 480 when not auto-sizing)
+        height: Optional[float] = None,              # Reasonable range: 200..900 u (default: 320 when not auto-sizing)
+        density: Optional[Union[str, float]] = None, # Preset ('dense','tight','standard','open','sparse') or u^2/planet (reasonable: 6,000..15,000)
+        auto_size: Optional[Union[bool, str]] = None,# None/False, True, or preset ('g2_botwar','g2_1v1','g2_classic','g2_wide_1v1','g2_large')
+        aspect_ratio: Optional[float] = None,        # Reasonable range: 1.0..2.0 (classic G2: 1.5 [3:2] or 4/3 [1.33])
         fleet_speed: float = DEFAULT_FLEET_SPEED,
         tick_dt: float = DEFAULT_TICK_DT,
         max_ticks: int = DEFAULT_MAX_TICKS,
@@ -673,18 +1044,28 @@ class GalconSim:
         physics_substeps: int = DEFAULT_PHYSICS_SUBSTEPS,
         use_cpp: Optional[bool] = None,
     ) -> "GalconSim":
+        resolved_w, resolved_h = resolve_map_dimensions(
+            num_planets=num_planets,
+            num_players=num_players,
+            symmetric=symmetric,
+            width=width,
+            height=height,
+            density=density,
+            auto_size=auto_size,
+            aspect_ratio=aspect_ratio,
+        )
         planets = generate_galcon_map(
             seed=seed,
             num_planets=num_planets,
             num_players=num_players,
-            width=width,
-            height=height,
+            width=resolved_w,
+            height=resolved_h,
             symmetric=symmetric,
         )
         return cls(
             planets,
-            width=width,
-            height=height,
+            width=resolved_w,
+            height=resolved_h,
             fleet_speed=fleet_speed,
             tick_dt=tick_dt,
             max_ticks=max_ticks,
@@ -749,7 +1130,7 @@ class GalconSim:
         sub_dt = self.tick_dt / float(substeps)
         sub_step_dist = self.fleet_speed * sub_dt
         ship_radius = SHIP_RADIUS
-        min_sep = 2.0 * ship_radius
+        min_sep = SHIP_SEP_DIST
         min_sep2 = min_sep * min_sep
         sep_k = SHIP_SEP_STIFFNESS
         half_k = 0.5 * sep_k
@@ -801,12 +1182,19 @@ class GalconSim:
         fl_uy: List[List[float]] = []
         fl_uhx: List[List[float]] = []
         fl_uhy: List[List[float]] = []
+        fl_upx: List[List[float]] = []
+        fl_upy: List[List[float]] = []
+        fl_uage: List[List[int]] = []
+        fl_uuid: List[List[int]] = []
+        fl_utr: List[List[float]] = []
+        fl_utc: List[List[float]] = []
         fl_alive: List[List[bool]] = []
         fl_alive_cnt: List[int] = []
         fl_tgt_idx: List[int] = []
         fl_spu: List[float] = []
         fl_owner: List[int] = []
 
+        next_uid = int(getattr(self, "_next_uid", 0))
         for fl in fleets:
             if not fl.units:
                 fl.units = _materialize_fleet_units(fl.x, fl.y, fl.num_units)
@@ -814,20 +1202,53 @@ class GalconSim:
             fl.num_units = m
             if fl.unit_headings is None or len(fl.unit_headings) != m:
                 fl.unit_headings = _materialize_unit_headings(fl.units, self.planets.get(fl.target))
-            fl_ux.append([u[0] for u in fl.units])
-            fl_uy.append([u[1] for u in fl.units])
+            ux_l = [u[0] for u in fl.units]
+            uy_l = [u[1] for u in fl.units]
+            fl_ux.append(ux_l)
+            fl_uy.append(uy_l)
             fl_uhx.append([h[0] for h in fl.unit_headings])
             fl_uhy.append([h[1] for h in fl.unit_headings])
+            f_px = getattr(fl, "_u_px", None)
+            f_py = getattr(fl, "_u_py", None)
+            f_age = getattr(fl, "_u_age", None)
+            f_uid = getattr(fl, "_u_uid", None)
+            f_tr = getattr(fl, "_u_tr", None)
+            f_tc = getattr(fl, "_u_tc", None)
+            if (
+                f_px is not None
+                and f_py is not None
+                and f_age is not None
+                and f_uid is not None
+                and f_tr is not None
+                and f_tc is not None
+                and len(f_px) == m
+            ):
+                fl_upx.append(list(f_px))
+                fl_upy.append(list(f_py))
+                fl_uage.append(list(f_age))
+                fl_uuid.append(list(f_uid))
+                fl_utr.append(list(f_tr))
+                fl_utc.append(list(f_tc))
+            else:
+                fl_upx.append(list(ux_l))
+                fl_upy.append(list(uy_l))
+                fl_uage.append([0] * m)
+                uids = list(range(next_uid, next_uid + m))
+                next_uid += m
+                fl_uuid.append(uids)
+                fl_utr.append([turn_rate] * m)
+                fl_utc.append([0.0] * m)
             fl_alive.append([True] * m)
             fl_alive_cnt.append(m)
             fl_tgt_idx.append(id_to_idx.get(fl.target, -1))
             fl_spu.append(fl.ships_per_unit)
             fl_owner.append(fl.owner)
+        self._next_uid = next_uid
 
-        tgt_fleets: List[List[int]] = [[] for _ in range(n_planets)]
+        owner_tgt_fleets: Dict[Tuple[int, int], List[int]] = {}
         for fi, ti in enumerate(fl_tgt_idx):
             if 0 <= ti < n_planets:
-                tgt_fleets[ti].append(fi)
+                owner_tgt_fleets.setdefault((fl_owner[fi], ti), []).append(fi)
 
         for _s in range(substeps):
             # 1. Production on owned planets
@@ -836,10 +1257,261 @@ class GalconSim:
                 if p.owner > 0:
                     p.ships += p_prod_sub[i]
 
-            # 2. Same-target ship-ship circle separation (Gauss-Seidel + per-ship substep cap)
+            # 2. Exact Galcon 2 sys_loop (@0x442e40) order:
+            #    unit_loop (move -> touch-to-land) then collide_loop (planet pushout -> ship separation).
+            arrivals: Dict[int, Dict[int, float]] = {}
+            for fi in range(n_fleets):
+                alive_c = fl_alive_cnt[fi]
+                if alive_c <= 0:
+                    continue
+                tgt = fl_tgt_idx[fi]
+                if tgt < 0:
+                    fl_alive_cnt[fi] = 0
+                    continue
+                dst = planets[tgt]
+                tx = p_x[tgt]
+                ty = p_y[tgt]
+                ux = fl_ux[fi]
+                uy = fl_uy[fi]
+                uhx = fl_uhx[fi]
+                uhy = fl_uhy[fi]
+                upx = fl_upx[fi]
+                upy = fl_upy[fi]
+                uage = fl_uage[fi]
+                uuid = fl_uuid[fi]
+                utr = fl_utr[fi]
+                utc = fl_utc[fi]
+                alive = fl_alive[fi]
+                m = len(ux)
+                all_alive = alive_c == m
+
+                # 2a. G2 stuck-unit jitter + move toward target with heading turn limit + track exact fleet AABB
+                min_x = 1e300
+                max_x = -1e300
+                min_y = 1e300
+                max_y = -1e300
+                stuck_thresh = sub_step_dist / STUCK_DIST_DIVISOR
+                for u in range(m):
+                    if not all_alive and not alive[u]:
+                        continue
+                    x = ux[u]
+                    y = uy[u]
+                    age_u = uage[u]
+                    if age_u > 0:
+                        if (abs(x - upx[u]) + abs(y - upy[u]) < stuck_thresh) and ((uuid[u] + age_u) % STUCK_JITTER_MOD == 0):
+                            hseed = ((uuid[u] * 1000003) & 0xFFFFFFFF) ^ ((age_u * 2654435761) & 0xFFFFFFFF)
+                            x += (_spawn_hash_u01((hseed + 1) & 0xFFFFFFFF) * 2.0 - 1.0) * sub_step_dist
+                            y += (_spawn_hash_u01((hseed + 2) & 0xFFFFFFFF) * 2.0 - 1.0) * sub_step_dist
+                    upx[u] = x
+                    upy[u] = y
+                    dx = tx - x
+                    dy = ty - y
+                    dist = _sqrt(dx * dx + dy * dy)
+                    if dist > 0.0:
+                        des_x = dx / dist
+                        des_y = dy / dist
+                        hx = uhx[u]
+                        hy = uhy[u]
+                        dot = hx * des_x + hy * des_y
+                        u_tr = utr[u]
+                        if u_tr == turn_rate:
+                            u_cos = cos_max
+                            u_sin = sin_max
+                            u_instant = instant_turn
+                        else:
+                            u_max_turn = u_tr * sub_dt
+                            u_instant = u_tr <= 0.0 or u_max_turn >= math.pi
+                            if u_instant:
+                                u_cos = -2.0
+                                u_sin = 0.0
+                            else:
+                                u_cos = _cos(u_max_turn)
+                                u_sin = _sin(u_max_turn)
+                        if u_instant or dot >= u_cos:
+                            hx = des_x
+                            hy = des_y
+                            utc[u] = 0.0
+                            if dist <= sub_step_dist:
+                                x = tx
+                                y = ty
+                            else:
+                                x += hx * sub_step_dist
+                                y += hy * sub_step_dist
+                        else:
+                            cross = hx * des_y - hy * des_x
+                            turn_sign = 1.0 if cross >= 0.0 else -1.0
+                            s_rot = turn_sign * u_sin
+                            nhx = hx * u_cos - hy * s_rot
+                            nhy = hx * s_rot + hy * u_cos
+                            hn = _sqrt(nhx * nhx + nhy * nhy)
+                            if hn > 0.0:
+                                hx = nhx / hn
+                                hy = nhy / hn
+                            else:
+                                hx = des_x
+                                hy = des_y
+                            tc = utc[u] + sub_dt
+                            utc[u] = tc
+                            if tc > 1.0:
+                                utr[u] = u_tr + sub_dt * TURN_ESCALATE_PER_SEC
+                            align = hx * des_x + hy * des_y
+                            speed_scale = min_speed_factor + (1.0 - min_speed_factor) * (
+                                align if align > 0.0 else 0.0
+                            )
+                            step = sub_step_dist * speed_scale
+                            x += hx * step
+                            y += hy * step
+                        uhx[u] = hx
+                        uhy[u] = hy
+                        ux[u] = x
+                        uy[u] = y
+                    uage[u] = age_u + 1
+                    if x < min_x:
+                        min_x = x
+                    if x > max_x:
+                        max_x = x
+                    if y < min_y:
+                        min_y = y
+                    if y > max_y:
+                        max_y = y
+
+                # 2b. Touch-to-land check (before collide_loop, matching real G2 unit_loop @0x453e50)
+                lr = p_land_r[tgt]
+                lr2_g = p_land_r2_guard[tgt]
+                spu = fl_spu[fi]
+                own = fl_owner[fi]
+                alive_left = alive_c
+                for u in range(m):
+                    if not all_alive and not alive[u]:
+                        continue
+                    dx = tx - ux[u]
+                    dy = ty - uy[u]
+                    d2 = dx * dx + dy * dy
+                    if d2 <= lr2_g and _sqrt(d2) <= lr:
+                        alive[u] = False
+                        alive_left -= 1
+                        forces = arrivals.get(tgt)
+                        if forces is None:
+                            forces = {}
+                            if dst.ships > 0.0:
+                                forces[dst.owner] = dst.ships
+                            arrivals[tgt] = forces
+                        forces[own] = forces.get(own, 0.0) + spu
+                fl_alive_cnt[fi] = alive_left
+                if alive_left <= 0:
+                    continue
+                all_alive_after = alive_left == m
+
+                # 3. collide_loop phase 1: Planet collider radial pushout (zero-margin AABB broadphase)
+                any_exact_hit = False
+                for pi in range(n_planets):
+                    if pi == tgt:
+                        continue
+                    mr = p_min_r[pi]
+                    px_i = p_x[pi]
+                    py_i = p_y[pi]
+                    if px_i + mr >= min_x and px_i - mr <= max_x and py_i + mr >= min_y and py_i - mr <= max_y:
+                        any_exact_hit = True
+                        break
+
+                if any_exact_hit:
+                    near_planets: List[int] = []
+                    pad_min_x = min_x - max_mr
+                    pad_max_x = max_x + max_mr
+                    pad_min_y = min_y - max_mr
+                    pad_max_y = max_y + max_mr
+                    for pi in range(n_planets):
+                        if pi == tgt:
+                            continue
+                        mr = p_min_r[pi]
+                        px_i = p_x[pi]
+                        py_i = p_y[pi]
+                        if (
+                            px_i + mr >= pad_min_x
+                            and px_i - mr <= pad_max_x
+                            and py_i + mr >= pad_min_y
+                            and py_i - mr <= pad_max_y
+                        ):
+                            near_planets.append(pi)
+                    for u in range(m):
+                        if not all_alive_after and not alive[u]:
+                            continue
+                        x = ux[u]
+                        y = uy[u]
+                        for pi in near_planets:
+                            px_i = p_x[pi]
+                            py_i = p_y[pi]
+                            dx = x - px_i
+                            dy = y - py_i
+                            d2 = dx * dx + dy * dy
+                            if d2 < p_min_r2[pi]:
+                                mr = p_min_r[pi]
+                                if d2 > eps_dist2:
+                                    dist = _sqrt(d2)
+                                    nx = dx / dist
+                                    ny = dy / dist
+                                    if esc_eps > 0.0:
+                                        tdx = tx - px_i
+                                        tdy = ty - py_i
+                                        td = _sqrt(tdx * tdx + tdy * tdy)
+                                        if td > 1e-6:
+                                            tnx = tdx / td
+                                            tny = tdy / td
+                                            if nx * tnx + ny * tny < antipode_dot:
+                                                cross = tnx * ny - tny * nx
+                                                if abs(cross) > 1e-9:
+                                                    sign = 1.0 if cross > 0.0 else -1.0
+                                                else:
+                                                    sign = 1.0 if (u & 1) == 0 else -1.0
+                                                nx += (-tny) * sign * esc_eps
+                                                ny += tnx * sign * esc_eps
+                                                nn = _sqrt(nx * nx + ny * ny)
+                                                nx /= nn
+                                                ny /= nn
+                                    x = px_i + nx * mr
+                                    y = py_i + ny * mr
+                                else:
+                                    tdx = tx - px_i
+                                    tdy = ty - py_i
+                                    td2 = tdx * tdx + tdy * tdy
+                                    if td2 > eps_dist2:
+                                        td = _sqrt(td2)
+                                        x = px_i + (tdx / td) * mr
+                                        y = py_i + (tdy / td) * mr
+                                    else:
+                                        x = px_i + mr
+                                        y = py_i
+                        ux[u] = x
+                        uy[u] = y
+
+            # 2c. Resolve gradual combat on planets with arrivals
+            for pi, forces in arrivals.items():
+                p = planets[pi]
+                n_forces = len(forces)
+                if n_forces == 1:
+                    only_o, only_v = next(iter(forces.items()))
+                    p.owner = only_o
+                    p.ships = only_v
+                elif n_forces >= 2:
+                    top_v = -1.0
+                    sec_v = -1.0
+                    top_o = p.owner
+                    for o, v in forces.items():
+                        if v > top_v:
+                            sec_v = top_v
+                            top_v = v
+                            top_o = o
+                        elif v > sec_v:
+                            sec_v = v
+                    if abs(top_v - sec_v) <= tie_eps:
+                        p.ships = 0.0
+                    else:
+                        p.owner = top_o
+                        p.ships = top_v - sec_v
+
+            # 4. collide_loop phase 2: Same-owner same-target ship-ship circle separation
             if sep_k > 0.0:
-                for tgt_i in range(n_planets):
-                    grp = tgt_fleets[tgt_i]
+                for grp in owner_tgt_fleets.values():
                     n_grp = len(grp)
                     if n_grp == 0:
                         continue
@@ -1003,220 +1675,6 @@ class GalconSim:
                             fl_ux[fi_r][u_r] = gx[idx_g]
                             fl_uy[fi_r][u_r] = gy[idx_g]
 
-            # 3. Move toward target + 4. Planet collider pushout + 5a. Touch-to-land
-            arrivals: Dict[int, Dict[int, float]] = {}
-            for fi in range(n_fleets):
-                alive_c = fl_alive_cnt[fi]
-                if alive_c <= 0:
-                    continue
-                tgt = fl_tgt_idx[fi]
-                if tgt < 0:
-                    fl_alive_cnt[fi] = 0
-                    continue
-                dst = planets[tgt]
-                tx = p_x[tgt]
-                ty = p_y[tgt]
-                ux = fl_ux[fi]
-                uy = fl_uy[fi]
-                uhx = fl_uhx[fi]
-                uhy = fl_uhy[fi]
-                alive = fl_alive[fi]
-                m = len(ux)
-                all_alive = alive_c == m
-
-                # 3. Move toward target with heading turn limit + track exact fleet AABB
-                min_x = 1e300
-                max_x = -1e300
-                min_y = 1e300
-                max_y = -1e300
-                for u in range(m):
-                    if not all_alive and not alive[u]:
-                        continue
-                    x = ux[u]
-                    y = uy[u]
-                    dx = tx - x
-                    dy = ty - y
-                    dist = _sqrt(dx * dx + dy * dy)
-                    if dist > 0.0:
-                        des_x = dx / dist
-                        des_y = dy / dist
-                        hx = uhx[u]
-                        hy = uhy[u]
-                        dot = hx * des_x + hy * des_y
-                        if instant_turn or dot >= cos_max:
-                            hx = des_x
-                            hy = des_y
-                            if dist <= sub_step_dist:
-                                x = tx
-                                y = ty
-                            else:
-                                x += hx * sub_step_dist
-                                y += hy * sub_step_dist
-                        else:
-                            cross = hx * des_y - hy * des_x
-                            turn_sign = 1.0 if cross >= 0.0 else -1.0
-                            s_rot = turn_sign * sin_max
-                            nhx = hx * cos_max - hy * s_rot
-                            nhy = hx * s_rot + hy * cos_max
-                            hn = _sqrt(nhx * nhx + nhy * nhy)
-                            if hn > 0.0:
-                                hx = nhx / hn
-                                hy = nhy / hn
-                            else:
-                                hx = des_x
-                                hy = des_y
-                            align = hx * des_x + hy * des_y
-                            speed_scale = min_speed_factor + (1.0 - min_speed_factor) * (
-                                align if align > 0.0 else 0.0
-                            )
-                            step = sub_step_dist * speed_scale
-                            x += hx * step
-                            y += hy * step
-                        uhx[u] = hx
-                        uhy[u] = hy
-                        ux[u] = x
-                        uy[u] = y
-                    if x < min_x:
-                        min_x = x
-                    if x > max_x:
-                        max_x = x
-                    if y < min_y:
-                        min_y = y
-                    if y > max_y:
-                        max_y = y
-
-                # Zero-margin AABB broadphase for planet obstacle colliders
-                any_exact_hit = False
-                for pi in range(n_planets):
-                    if pi == tgt:
-                        continue
-                    mr = p_min_r[pi]
-                    px_i = p_x[pi]
-                    py_i = p_y[pi]
-                    if px_i + mr >= min_x and px_i - mr <= max_x and py_i + mr >= min_y and py_i - mr <= max_y:
-                        any_exact_hit = True
-                        break
-
-                # 4. Planet collider radial pushout (padded candidate list preserves exactness)
-                if any_exact_hit:
-                    near_planets: List[int] = []
-                    pad_min_x = min_x - max_mr
-                    pad_max_x = max_x + max_mr
-                    pad_min_y = min_y - max_mr
-                    pad_max_y = max_y + max_mr
-                    for pi in range(n_planets):
-                        if pi == tgt:
-                            continue
-                        mr = p_min_r[pi]
-                        px_i = p_x[pi]
-                        py_i = p_y[pi]
-                        if (
-                            px_i + mr >= pad_min_x
-                            and px_i - mr <= pad_max_x
-                            and py_i + mr >= pad_min_y
-                            and py_i - mr <= pad_max_y
-                        ):
-                            near_planets.append(pi)
-                    for u in range(m):
-                        if not all_alive and not alive[u]:
-                            continue
-                        x = ux[u]
-                        y = uy[u]
-                        for pi in near_planets:
-                            px_i = p_x[pi]
-                            py_i = p_y[pi]
-                            dx = x - px_i
-                            dy = y - py_i
-                            d2 = dx * dx + dy * dy
-                            if d2 < p_min_r2[pi]:
-                                mr = p_min_r[pi]
-                                if d2 > eps_dist2:
-                                    dist = _sqrt(d2)
-                                    nx = dx / dist
-                                    ny = dy / dist
-                                    if esc_eps > 0.0:
-                                        tdx = tx - px_i
-                                        tdy = ty - py_i
-                                        td = _sqrt(tdx * tdx + tdy * tdy)
-                                        if td > 1e-6:
-                                            tnx = tdx / td
-                                            tny = tdy / td
-                                            if nx * tnx + ny * tny < antipode_dot:
-                                                cross = tnx * ny - tny * nx
-                                                if abs(cross) > 1e-9:
-                                                    sign = 1.0 if cross > 0.0 else -1.0
-                                                else:
-                                                    sign = 1.0 if (u & 1) == 0 else -1.0
-                                                nx += (-tny) * sign * esc_eps
-                                                ny += tnx * sign * esc_eps
-                                                nn = _sqrt(nx * nx + ny * ny)
-                                                nx /= nn
-                                                ny /= nn
-                                    x = px_i + nx * mr
-                                    y = py_i + ny * mr
-                                else:
-                                    tdx = tx - px_i
-                                    tdy = ty - py_i
-                                    td2 = tdx * tdx + tdy * tdy
-                                    if td2 > eps_dist2:
-                                        td = _sqrt(td2)
-                                        x = px_i + (tdx / td) * mr
-                                        y = py_i + (tdy / td) * mr
-                                    else:
-                                        x = px_i + mr
-                                        y = py_i
-                        ux[u] = x
-                        uy[u] = y
-
-                # 5a. Touch-to-land check
-                lr = p_land_r[tgt]
-                lr2_g = p_land_r2_guard[tgt]
-                spu = fl_spu[fi]
-                own = fl_owner[fi]
-                alive_left = alive_c
-                for u in range(m):
-                    if not all_alive and not alive[u]:
-                        continue
-                    dx = tx - ux[u]
-                    dy = ty - uy[u]
-                    d2 = dx * dx + dy * dy
-                    if d2 <= lr2_g and _sqrt(d2) <= lr:
-                        alive[u] = False
-                        alive_left -= 1
-                        forces = arrivals.get(tgt)
-                        if forces is None:
-                            forces = {}
-                            if dst.ships > 0.0:
-                                forces[dst.owner] = dst.ships
-                            arrivals[tgt] = forces
-                        forces[own] = forces.get(own, 0.0) + spu
-                fl_alive_cnt[fi] = alive_left
-
-            # 5b. Resolve gradual combat on planets with arrivals
-            for pi, forces in arrivals.items():
-                p = planets[pi]
-                n_forces = len(forces)
-                if n_forces == 1:
-                    only_o, only_v = next(iter(forces.items()))
-                    p.owner = only_o
-                    p.ships = only_v
-                elif n_forces >= 2:
-                    top_v = -1.0
-                    sec_v = -1.0
-                    top_o = p.owner
-                    for o, v in forces.items():
-                        if v > top_v:
-                            sec_v = top_v
-                            top_v = v
-                            top_o = o
-                        elif v > sec_v:
-                            sec_v = v
-                    if abs(top_v - sec_v) <= tie_eps:
-                        p.ships = 0.0
-                    else:
-                        p.owner = top_o
-                        p.ships = top_v - sec_v
-
         # 6. Compact surviving units & update fleet summaries
         for fi in range(n_fleets):
             fl = fleets[fi]
@@ -1228,203 +1686,83 @@ class GalconSim:
             uy = fl_uy[fi]
             uhx = fl_uhx[fi]
             uhy = fl_uhy[fi]
+            upx = fl_upx[fi]
+            upy = fl_upy[fi]
+            uage = fl_uage[fi]
+            uuid = fl_uuid[fi]
+            utr = fl_utr[fi]
+            utc = fl_utc[fi]
             m = len(ux)
             if alive_c == m:
                 new_ux = ux
                 new_uy = uy
                 new_uhx = uhx
                 new_uhy = uhy
+                new_upx = upx
+                new_upy = upy
+                new_uage = uage
+                new_uuid = uuid
+                new_utr = utr
+                new_utc = utc
             else:
                 alive = fl_alive[fi]
                 new_ux = [ux[u] for u in range(m) if alive[u]]
                 new_uy = [uy[u] for u in range(m) if alive[u]]
                 new_uhx = [uhx[u] for u in range(m) if alive[u]]
                 new_uhy = [uhy[u] for u in range(m) if alive[u]]
+                new_upx = [upx[u] for u in range(m) if alive[u]]
+                new_upy = [upy[u] for u in range(m) if alive[u]]
+                new_uage = [uage[u] for u in range(m) if alive[u]]
+                new_uuid = [uuid[u] for u in range(m) if alive[u]]
+                new_utr = [utr[u] for u in range(m) if alive[u]]
+                new_utc = [utc[u] for u in range(m) if alive[u]]
             kept = len(new_ux)
             sum_x = 0.0
             sum_y = 0.0
+            min_x = 1e300
+            max_x = -1e300
+            min_y = 1e300
+            max_y = -1e300
             for u in range(kept):
-                sum_x += new_ux[u]
-                sum_y += new_uy[u]
-            cx = sum_x / float(kept)
-            cy = sum_y / float(kept)
-            max_d2 = 0.0
-            for u in range(kept):
-                ddx = new_ux[u] - cx
-                ddy = new_uy[u] - cy
-                dd2 = ddx * ddx + ddy * ddy
-                if dd2 > max_d2:
-                    max_d2 = dd2
+                xu = new_ux[u]
+                yu = new_uy[u]
+                sum_x += xu
+                sum_y += yu
+                if xu < min_x:
+                    min_x = xu
+                if xu > max_x:
+                    max_x = xu
+                if yu < min_y:
+                    min_y = yu
+                if yu > max_y:
+                    max_y = yu
             fl.units = [[new_ux[u], new_uy[u]] for u in range(kept)]
             fl.unit_headings = [[new_uhx[u], new_uhy[u]] for u in range(kept)]
+            if hasattr(fl, "__dict__"):
+                fl._u_px = new_upx
+                fl._u_py = new_upy
+                fl._u_age = new_uage
+                fl._u_uid = new_uuid
+                fl._u_tr = new_utr
+                fl._u_tc = new_utc
             fl.num_units = kept
             fl.ships = float(kept) * fl_spu[fi]
-            fl.x = cx
-            fl.y = cy
-            fl.radius = _sqrt(max_d2) + ship_radius
+            fl.x = sum_x / float(kept)
+            fl.y = sum_y / float(kept)
+            fl.radius = (((max_x - min_x) + (max_y - min_y)) / 5.0) if kept > 1 else 0.0
 
-    def _spawn_and_settle_flock(
-        self,
-        fid: int,
-        parts: int,
-        sx: float,
-        sy: float,
-        dst: Planet,
-        hx0: float,
-        hy0: float,
-    ) -> Tuple[List[List[float]], List[List[float]], float, float, float]:
-        """Spawn ``parts > 1`` units in a deterministic 12u disc and rapidly settle overlaps & planet clearance."""
-        _sqrt = math.sqrt
-        _cos = math.cos
-        _sin = math.sin
-        two_pi = 2.0 * math.pi
-        seed_base = (fid * 1000003) & 0xFFFFFFFF
-        ux = [0.0] * parts
-        uy = [0.0] * parts
-        for j in range(parts):
-            u1 = _spawn_hash_u01((seed_base + j * 2 + 1) & 0xFFFFFFFF)
-            u2 = _spawn_hash_u01((seed_base + j * 2 + 2) & 0xFFFFFFFF)
-            r = SPAWN_AREA_RADIUS * _sqrt(u1)
-            ang = two_pi * u2
-            ux[j] = sx + r * _cos(ang)
-            uy[j] = sy + r * _sin(ang)
-
-        tx = dst.x
-        ty = dst.y
-        ship_radius = SHIP_RADIUS
-        min_sep = 2.0 * ship_radius
-        min_sep2 = min_sep * min_sep
-        sep_k = SHIP_SEP_STIFFNESS
-        half_k = 0.5 * sep_k
-        max_sep_push = SHIP_SEP_MAX_DISP
-        cap2 = max_sep_push * max_sep_push
-        eps_dist2 = _EPS_DIST2
-        golden_angle = _GOLDEN_ANGLE
-
-        non_target_planets: List[Tuple[float, float, float, float]] = []
+    def _non_target_planet_obstacles(self, dst_id: int) -> List[Tuple[float, float, float, float]]:
+        obstacles: List[Tuple[float, float, float, float]] = []
         for pid_p in sorted(self.planets.keys()):
-            if pid_p == dst.id:
+            if pid_p == dst_id:
                 continue
             pl = self.planets[pid_p]
-            mr = pl.radius + ship_radius
-            non_target_planets.append((pl.x, pl.y, mr, mr * mr))
+            mr = pl.radius + SHIP_RADIUS
+            obstacles.append((pl.x, pl.y, mr, mr * mr))
+        return obstacles
 
-        for _it in range(SPAWN_SETTLE_ITERS):
-            max_ov = 0.0
-            if sep_k > 0.0:
-                if max_sep_push > 0.0:
-                    ox = ux[:]
-                    oy = uy[:]
-                for a in range(parts):
-                    ax = ux[a]
-                    ay = uy[a]
-                    for b in range(a + 1, parts):
-                        ddx = ux[b] - ax
-                        ddy = uy[b] - ay
-                        d2 = ddx * ddx + ddy * ddy
-                        if d2 < min_sep2:
-                            if d2 > eps_dist2:
-                                dist = _sqrt(d2)
-                                nx = ddx / dist
-                                ny = ddy / dist
-                            else:
-                                dist = 0.0
-                                ang = golden_angle * float(a * 31 + b + 1)
-                                nx = _cos(ang)
-                                ny = _sin(ang)
-                            ov = min_sep - dist
-                            if ov > max_ov:
-                                max_ov = ov
-                            push = half_k * ov
-                            px_d = nx * push
-                            py_d = ny * push
-                            ax -= px_d
-                            ay -= py_d
-                            ux[b] += px_d
-                            uy[b] += py_d
-                    ux[a] = ax
-                    uy[a] = ay
-                if max_sep_push > 0.0:
-                    for u in range(parts):
-                        ddx = ux[u] - ox[u]
-                        ddy = uy[u] - oy[u]
-                        d2 = ddx * ddx + ddy * ddy
-                        if d2 > cap2:
-                            sc = max_sep_push / _sqrt(d2)
-                            ux[u] = ox[u] + ddx * sc
-                            uy[u] = oy[u] + ddy * sc
-
-            max_pp = 0.0
-            for u in range(parts):
-                x = ux[u]
-                y = uy[u]
-                for px_i, py_i, mr, mr2 in non_target_planets:
-                    ddx = x - px_i
-                    ddy = y - py_i
-                    d2 = ddx * ddx + ddy * ddy
-                    if d2 < mr2:
-                        if d2 > eps_dist2:
-                            dist = _sqrt(d2)
-                            pp = mr - dist
-                            if pp > max_pp:
-                                max_pp = pp
-                            x = px_i + (ddx / dist) * mr
-                            y = py_i + (ddy / dist) * mr
-                        else:
-                            if mr > max_pp:
-                                max_pp = mr
-                            tdx = tx - px_i
-                            tdy = ty - py_i
-                            td2 = tdx * tdx + tdy * tdy
-                            if td2 > eps_dist2:
-                                td = _sqrt(td2)
-                                x = px_i + (tdx / td) * mr
-                                y = py_i + (tdy / td) * mr
-                            else:
-                                x = px_i + mr
-                                y = py_i
-                ux[u] = x
-                uy[u] = y
-
-            if max_ov <= SPAWN_SETTLE_TOL and max_pp <= SPAWN_SETTLE_TOL:
-                break
-
-        sum_x = 0.0
-        sum_y = 0.0
-        units: List[List[float]] = []
-        unit_headings: List[List[float]] = []
-        for j in range(parts):
-            xj = ux[j]
-            yj = uy[j]
-            units.append([xj, yj])
-            sum_x += xj
-            sum_y += yj
-            hdx = tx - xj
-            hdy = ty - yj
-            hd2 = hdx * hdx + hdy * hdy
-            if hd2 > eps_dist2:
-                hd = _sqrt(hd2)
-                unit_headings.append([hdx / hd, hdy / hd])
-            else:
-                unit_headings.append([hx0, hy0])
-        cx = sum_x / float(parts)
-        cy = sum_y / float(parts)
-        max_d2 = 0.0
-        for j in range(parts):
-            ddx = ux[j] - cx
-            ddy = uy[j] - cy
-            dd2 = ddx * ddx + ddy * ddy
-            if dd2 > max_d2:
-                max_d2 = dd2
-        fl_radius = _sqrt(max_d2) + ship_radius
-        return units, unit_headings, cx, cy, fl_radius
-
-    def step(self, orders_by_player: Dict[int, Sequence[Order]]) -> None:
-        """Advance the Galcon world by one tick (orders -> 20 Hz substeps of production, movement, collisions, combat)."""
-        if self.done:
-            return
-
-        # 1. Execute player orders simultaneously (deterministic by player ID)
+    def apply_orders(self, orders_by_player: Dict[int, Sequence[Order]]) -> None:
+        """Execute player orders simultaneously (deterministic by player ID) without advancing physics."""
         for pid in sorted(orders_by_player.keys()):
             for order in orders_by_player[pid]:
                 if isinstance(order, SendOrder):
@@ -1435,31 +1773,27 @@ class GalconSim:
                     if src.ships < 1.0 - TIE_EPS:
                         continue
                     pct = max(1, min(100, int(order.percent)))
-                    send_ships = min(src.ships, src.ships * (pct / 100.0))
+                    # Exact Galcon 2 send formula (verified via send_rounding_edges + prod_and_rounding):
+                    # min(src.ships, floor(src.ships * pct / 100 + 0.5))
+                    send_ships = min(src.ships, float(int(math.floor(src.ships * (pct / 100.0) + 0.5))))
                     if send_ships < 1.0 - TIE_EPS:
                         continue
                     total_planet_ships = sum(max(0.0, p.ships) for p in self.planets.values())
                     parts = physical_ship_count(send_ships, total_planet_ships, self.item_count())
                     src.ships = max(0.0, src.ships - send_ships)
-                    dx = dst.x - src.x
-                    dy = dst.y - src.y
-                    raw_d = math.sqrt(dx * dx + dy * dy)
-                    d = raw_d if raw_d > 1e-6 else 1e-6
-                    spawn_r = src.radius + SHIP_RADIUS
-                    sx = src.x + (dx / d) * spawn_r
-                    sy = src.y + (dy / d) * spawn_r
-                    hx0 = (dx / d) if raw_d > 1e-6 else 1.0
-                    hy0 = (dy / d) if raw_d > 1e-6 else 0.0
                     fid = self.next_fleet_id
                     self.next_fleet_id += 1
-                    if parts == 1:
-                        units = [[sx, sy]]
-                        unit_headings = [[hx0, hy0]]
-                        cx, cy, fl_radius = sx, sy, SHIP_RADIUS
-                    else:
-                        units, unit_headings, cx, cy, fl_radius = self._spawn_and_settle_flock(
-                            fid, parts, sx, sy, dst, hx0, hy0
-                        )
+                    obstacles = self._non_target_planet_obstacles(dst.id) if SPAWN_SETTLE_ITERS > 0 else None
+                    units, unit_headings, cx, cy, fl_radius = spawn_fleet_units(
+                        fid,
+                        parts,
+                        src.x,
+                        src.y,
+                        src.radius,
+                        dst.x,
+                        dst.y,
+                        non_target_planets=obstacles,
+                    )
                     self.fleets[fid] = Fleet(
                         id=fid,
                         owner=pid,
@@ -1478,6 +1812,14 @@ class GalconSim:
                     dst = self.planets.get(order.dst_id)
                     if fl is not None and dst is not None and fl.owner == pid and fl.target != dst.id:
                         fl.target = dst.id
+
+    def step(self, orders_by_player: Dict[int, Sequence[Order]]) -> None:
+        """Advance the Galcon world by one tick (orders -> 20 Hz substeps of production, movement, collisions, combat)."""
+        if self.done:
+            return
+
+        # 1. Execute player orders simultaneously (deterministic by player ID)
+        self.apply_orders(orders_by_player)
 
         # 2. Advance physical ship & planet dynamics across physics_substeps
         if self.use_cpp and HAS_FAST_SIM_CPP:
@@ -1671,11 +2013,12 @@ def project_all_planet_futures(
     return my_arrs, en_arrs, proj_owner, proj_ships
 
 
-def evaluate_galcon_state(sim: GalconSim, player: int, *, horizon: int = 24) -> float:
-    """Fast tactical value estimate in ``[-1, +1]`` for lookahead & RL shaping."""
+def evaluate_galcon_state(sim: GalconSim, player: int, horizon: int = 24) -> float:
+    """Fast tactical value estimate in ``[-1, +1]`` (matches C++ ``sim_eval_heuristic``)."""
     if sim.done:
         w = sim.winner()
         return 1.0 if w == player else (0.0 if w == 0 else -1.0)
+    H = horizon if (0 < horizon <= 64) else 24
     opp = 2 if player == 1 else 1
     my_ships = sim.total_ships(player)
     en_ships = sim.total_ships(opp)
@@ -1683,13 +2026,32 @@ def evaluate_galcon_state(sim: GalconSim, player: int, *, horizon: int = 24) -> 
     en_prod = sim.total_production(opp)
     ship_adv = (my_ships - en_ships) / max(30.0, my_ships + en_ships)
     prod_adv = (my_prod - en_prod) / max(40.0, my_prod + en_prod)
-    # Also value future projected ownership after current fleets land
+    # Also value future projected ownership & post-landing ships after in-flight fleets land
     planets = list(sim.planets.values())
-    _, _, po_all, _ = project_all_planet_futures(sim, planets, player, horizon=int(horizon))
+    _, _, po_all, ps_all = project_all_planet_futures(sim, planets, player, horizon=H)
     prods = np.array([p.production for p in planets], dtype=np.float64)
     po_end = po_all[:, -1]
+    ps_end = ps_all[:, -1].astype(np.float64)
     fut_my_prod = float(prods[po_end > 0].sum())
     fut_en_prod = float(prods[po_end < 0].sum())
+    fut_my_ships = float(ps_end[po_end > 0].sum())
+    fut_en_ships = float(ps_end[po_end < 0].sum())
+    # Include fleets still in flight beyond horizon H
+    id_to_planet = {p.id: p for p in planets}
+    step_dist = max(1e-6, sim.fleet_speed * sim.tick_dt)
+    for fl in sim.fleets.values():
+        dst = id_to_planet.get(fl.target)
+        in_horizon = False
+        if dst is not None:
+            dist = max(0.0, math.hypot(dst.x - fl.x, dst.y - fl.y) - dst.radius - SHIP_RADIUS)
+            eta = max(1, int(math.ceil((dist - ARRIVAL_EPS) / step_dist)))
+            in_horizon = (0 <= (eta - 1) < H)
+        if not in_horizon:
+            if fl.owner == player:
+                fut_my_ships += float(fl.ships)
+            elif fl.owner == opp:
+                fut_en_ships += float(fl.ships)
+    fut_ship_adv = (fut_my_ships - fut_en_ships) / max(30.0, fut_my_ships + fut_en_ships)
     fut_prod_adv = (fut_my_prod - fut_en_prod) / max(40.0, fut_my_prod + fut_en_prod)
-    raw = 1.15 * ship_adv + 0.70 * prod_adv + 1.10 * fut_prod_adv
+    raw = 0.45 * ship_adv + 0.90 * fut_ship_adv + 0.50 * prod_adv + 1.10 * fut_prod_adv
     return float(math.tanh(raw))
