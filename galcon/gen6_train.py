@@ -1471,6 +1471,8 @@ def train_ppo(
     ppo_epochs: int = 1,
     batch_size: int = 64,
     kl_coef: float = 0.12,
+    target_kl: float = 0.15,
+    max_kl: float = 0.40,
     temperature: float = 0.60,
     noredir_frac: float = 0.15,
     s16_frac: float = 0.15,
@@ -1536,6 +1538,7 @@ def train_ppo(
     )
     print(
         f"[gen6 ppo  0/{iters}] device={dev} open_lr_scale={open_lr_scale:.2f} ppo_ep={ppo_epochs} "
+        f"kl_c={kl_coef:.2f} tgt_kl={target_kl:.2f} max_kl={max_kl:.2f} "
         f"| INIT greedy_eval={eval0_str} ({time.perf_counter()-t_e0:.1f}s)",
         flush=True,
     )
@@ -1548,6 +1551,8 @@ def train_ppo(
         meta={**meta, "stage": "ppo_init", "greedy_eval": round(best_eval, 4)},
     )
 
+    cur_kl_coef = float(kl_coef)
+    high_kl_streak = 0
     ext_cursor = 0
     for it in range(1, int(iters) + 1):
         t0 = time.perf_counter()
@@ -1645,7 +1650,7 @@ def train_ppo(
             main_tr,
             ppo_epochs=ppo_epochs,
             batch_size=batch_size,
-            kl_coef=kl_coef,
+            kl_coef=cur_kl_coef,
             temperature=temperature,
             device=dev,
         )
@@ -1657,7 +1662,7 @@ def train_ppo(
                 open_tr,
                 ppo_epochs=ppo_epochs,
                 batch_size=batch_size,
-                kl_coef=kl_coef * 1.5,
+                kl_coef=cur_kl_coef * 1.5,
                 temperature=temperature,
                 device=dev,
             )
@@ -1708,10 +1713,34 @@ def train_ppo(
         print(
             f"[gen6 ppo {it:2d}/{iters}] roll={tot_w:2d}-{tot_d:2d}-{tot_l:2d} (ext={ext_sc*100:4.1f}%) "
             f"snd={tot_s/tot_g:5.1f} rdr={tot_r/tot_g:5.1f} | "
-            f"main(kl={um['kl']:.3f},cl={um['clip']:.2f}) open(kl={uo['kl']:.3f}) | "
+            f"main(kl={um['kl']:.3f},cl={um['clip']:.2f},kl_c={cur_kl_coef:.2f}) open(kl={uo['kl']:.3f}) | "
             f"eval={ev_str}{promoted} ({dt:.1f}s)",
             flush=True,
         )
+
+        kl_val = float(um["kl"])
+        if float(target_kl) > 0.0:
+            if kl_val > float(target_kl) * 1.5:
+                cur_kl_coef = min(2.0, cur_kl_coef * 1.5)
+            elif kl_val < float(target_kl) * 0.5:
+                cur_kl_coef = max(0.05, cur_kl_coef / 1.3)
+        if float(max_kl) > 0.0:
+            if kl_val > float(max_kl) * 1.5:
+                print(
+                    f"[gen6 ppo] Early-stopping round at iter {it}: kl={kl_val:.3f} > 1.5*max_kl ({max_kl:.2f})",
+                    flush=True,
+                )
+                break
+            if kl_val > float(max_kl):
+                high_kl_streak += 1
+                if high_kl_streak >= 2:
+                    print(
+                        f"[gen6 ppo] Early-stopping round at iter {it}: kl={kl_val:.3f} > max_kl ({max_kl:.2f}) for 2 iters",
+                        flush=True,
+                    )
+                    break
+            else:
+                high_kl_streak = 0
 
     print(f"[gen6 ppo] Finished -> {out_p} (best greedy eval: {best_eval*100:.1f}%)", flush=True)
     return out_p
@@ -1759,6 +1788,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c_ppo.add_argument("--ppo-epochs", type=int, default=1)
     c_ppo.add_argument("--batch-size", type=int, default=64)
     c_ppo.add_argument("--kl-coef", type=float, default=0.12)
+    c_ppo.add_argument("--target-kl", type=float, default=0.15, help="Adaptive KL target (0 disables).")
+    c_ppo.add_argument("--max-kl", type=float, default=0.40, help="Early-stop round when KL exceeds threshold (0 disables).")
     c_ppo.add_argument("--temperature", type=float, default=0.60)
     c_ppo.add_argument("--noredir-frac", type=float, default=0.15)
     c_ppo.add_argument("--s16-frac", type=float, default=0.15)
@@ -1811,6 +1842,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ppo_epochs=args.ppo_epochs,
             batch_size=args.batch_size,
             kl_coef=args.kl_coef,
+            target_kl=args.target_kl,
+            max_kl=args.max_kl,
             temperature=args.temperature,
             noredir_frac=args.noredir_frac,
             s16_frac=args.s16_frac,
