@@ -1221,7 +1221,9 @@ def _ppo_update_model(
     if dev.type == "cpu":
         torch.set_num_threads(max(1, os.cpu_count() or 2))
     non_block = dev.type == "cuda"
-    model.train()
+    # Keep dropout off during PPO updates to match eval-mode rollouts (LayerNorm-only net;
+    # dropout noise amplified by 1/temp otherwise causes ~18% ratio clipping before weights move).
+    model.eval()
     ref_model.eval()
 
     # Opponent-stratified advantage centering prevents strong opponents (e.g. wafflenn_main) from
