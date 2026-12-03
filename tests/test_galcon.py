@@ -4943,22 +4943,29 @@ def test_galcon_gen6_fleet_transformer_pipeline(tmp_path):
     loss.backward()
     assert all(p.grad is not None for p in model.parameters())
 
-    # 4. Atomic dual opening+main checkpoint save/load, tick-continuous mirror lock, and tournament spec
+    # 4. Atomic dual/triple opening+main+noredir checkpoint save/load, tick-continuous mirror lock, and tournament spec
     open_model = build_galcon_gen6_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64)
+    noredir_model = build_galcon_gen6_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64)
     ckpt_p = tmp_path / "gen6_dual.pt"
-    save_gen6_checkpoint(ckpt_p, model, opening_model=open_model, opening_swap_t=10.0, meta={"test": True})
+    save_gen6_checkpoint(
+        ckpt_p, model, opening_model=open_model, noredir_model=noredir_model, opening_swap_t=10.0, meta={"test": True}
+    )
     m_ld, o_ld, swap_t, meta = load_gen6_checkpoint(ckpt_p)
     assert o_ld is not None and swap_t == 10.0 and meta.get("test") is True
 
     agent = GalconGen6Agent(ckpt_p)
-    sim_t0 = GalconSim(p26, [], width=618.0, height=412.0, max_ticks=240, use_cpp=True)
+    assert agent.noredir_model is not None
+    sim_t0 = GalconSim(p26, [], width=618.0, height=412.0, max_ticks=240, allow_redirect=True, use_cpp=True)
     assert agent.active_model(sim_t0) is agent.opening_model
     m0 = agent._get_mirror(sim_t0, 1)
     # Passing a brand-new GalconSim object at tick=50 must keep the locked tick-0 orientation
-    sim_t50 = GalconSim(p26, [], width=618.0, height=412.0, max_ticks=240, tick=50, use_cpp=True)
+    sim_t50 = GalconSim(p26, [], width=618.0, height=412.0, max_ticks=240, tick=50, allow_redirect=True, use_cpp=True)
     assert agent.active_model(sim_t50) is agent.main_model
     assert agent._get_mirror(sim_t50, 1) == m0
+    sim_nr = GalconSim(p26, [], width=618.0, height=412.0, max_ticks=240, allow_redirect=False, use_cpp=True)
+    assert agent.active_model(sim_nr) is agent.noredir_model
     _ = agent.act(sim_t0, 1)
+    _ = agent.act(sim_nr, 1)
 
     spec = f"gen6:{ckpt_p}"
     validate_spec(spec)

@@ -1041,6 +1041,7 @@ def save_gen6_checkpoint(
     main_model: GalconGen6Transformer,
     *,
     opening_model: Optional[GalconGen6Transformer] = None,
+    noredir_model: Optional[GalconGen6Transformer] = None,
     opening_swap_t: float = GEN6_OPENING_SWAP_T,
     meta: Optional[Dict[str, Any]] = None,
 ) -> Path:
@@ -1056,17 +1057,27 @@ def save_gen6_checkpoint(
     if opening_model is not None:
         payload["opening_model_config"] = dict(opening_model.config)
         payload["opening_state_dict"] = {k: v.detach().cpu() for k, v in opening_model.state_dict().items()}
+    if noredir_model is not None:
+        payload["noredir_model_config"] = dict(noredir_model.config)
+        payload["noredir_state_dict"] = {k: v.detach().cpu() for k, v in noredir_model.state_dict().items()}
     tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
     torch.save(payload, str(tmp))
     tmp.replace(p)
     return p
 
 
-def load_gen6_checkpoint(
+def load_gen6_bundle(
     path: str | Path,
     *,
     device: str | torch.device = "cpu",
-) -> Tuple[GalconGen6Transformer, Optional[GalconGen6Transformer], float, Dict[str, Any]]:
+) -> Tuple[
+    GalconGen6Transformer,
+    Optional[GalconGen6Transformer],
+    Optional[GalconGen6Transformer],
+    float,
+    Dict[str, Any],
+]:
+    """Load ``(main_model, opening_model, noredir_model, opening_swap_t, meta)`` from a Gen 6 checkpoint."""
     ck = torch.load(str(path), map_location=device, weights_only=False)
     cfg = dict(ck["model_config"])
     cfg.pop("model_class", None)
@@ -1081,8 +1092,26 @@ def load_gen6_checkpoint(
         opening_model = GalconGen6Transformer(**ocfg).to(device)
         opening_model.load_state_dict(ck["opening_state_dict"])
         opening_model.eval()
+
+    noredir_model: Optional[GalconGen6Transformer] = None
+    if ck.get("noredir_state_dict") is not None:
+        ncfg = dict(ck.get("noredir_model_config", ck["model_config"]))
+        ncfg.pop("model_class", None)
+        noredir_model = GalconGen6Transformer(**ncfg).to(device)
+        noredir_model.load_state_dict(ck["noredir_state_dict"])
+        noredir_model.eval()
+
     swap_t = float(ck.get("opening_swap_t", GEN6_OPENING_SWAP_T))
-    return main_model, opening_model, swap_t, dict(ck.get("meta", {}))
+    return main_model, opening_model, noredir_model, swap_t, dict(ck.get("meta", {}))
+
+
+def load_gen6_checkpoint(
+    path: str | Path,
+    *,
+    device: str | torch.device = "cpu",
+) -> Tuple[GalconGen6Transformer, Optional[GalconGen6Transformer], float, Dict[str, Any]]:
+    main_model, opening_model, _, swap_t, meta = load_gen6_bundle(path, device=device)
+    return main_model, opening_model, swap_t, meta
 
 
 def decode_gen6_orders(
@@ -1117,7 +1146,7 @@ def decode_gen6_orders(
 
 
 class GalconGen6Agent:
-    """Fast CPU inference wrapper for ``GalconGen6Transformer`` (single or dual opening+main)."""
+    """Fast CPU inference wrapper for ``GalconGen6Transformer`` (single, dual opening+main, or +noredir specialist)."""
 
     def __init__(
         self,
@@ -1125,6 +1154,7 @@ class GalconGen6Agent:
         *,
         main_model: Optional[GalconGen6Transformer] = None,
         opening_model: Optional[GalconGen6Transformer] = None,
+        noredir_model: Optional[GalconGen6Transformer] = None,
         opening_swap_t: float = GEN6_OPENING_SWAP_T,
         hold_bias: float = 0.0,
         sel_threshold: float = 0.5,
@@ -1138,9 +1168,10 @@ class GalconGen6Agent:
         if main_model is not None:
             self.main_model = main_model.to(self.device).eval()
             self.opening_model = opening_model.to(self.device).eval() if opening_model is not None else None
+            self.noredir_model = noredir_model.to(self.device).eval() if noredir_model is not None else None
             self.opening_swap_t = float(opening_swap_t)
         elif checkpoint_path is not None:
-            self.main_model, self.opening_model, self.opening_swap_t, _ = load_gen6_checkpoint(
+            self.main_model, self.opening_model, self.noredir_model, self.opening_swap_t, _ = load_gen6_bundle(
                 checkpoint_path, device=self.device
             )
         else:
@@ -1171,6 +1202,8 @@ class GalconGen6Agent:
         return prev[1], prev[2]
 
     def active_model(self, sim: GalconSim) -> GalconGen6Transformer:
+        if not sim.allow_redirect and self.noredir_model is not None:
+            return self.noredir_model
         match_t = float(sim.tick) * float(sim.tick_dt)
         if self.opening_model is not None and match_t < self.opening_swap_t:
             return self.opening_model

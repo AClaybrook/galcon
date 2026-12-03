@@ -47,6 +47,7 @@ from galcon.gen6_model import (
     compute_sel_extra,
     decode_gen6_orders,
     extract_gen6_state,
+    load_gen6_bundle,
     load_gen6_checkpoint,
     save_gen6_checkpoint,
 )
@@ -401,11 +402,14 @@ def collect_bc_dataset(
     out_path: str | Path = "outputs/gen6_bc_data.npz",
     oracle: str = "arena:waffleopt",
     student: Optional[str] = None,
-    noredir_frac: float = 0.25,
+    noredir_frac: float = 0.20,
+    s16_frac: float = 0.20,
     arena_root: Path = DEFAULT_ARENA_ROOT,
 ) -> Path:
     """Collect coherent single-oracle BC or live-rollout DAgger demonstrations on calibrated G2 physics.
 
+    Partitions games cleanly into ``(1 - noredir_frac - s16_frac)`` standard26 Redir-ON,
+    ``noredir_frac`` standard26 Redir-OFF, and ``s16_frac`` standard16 Redir-ON.
     When ``student`` is provided (e.g. ``gen6:checkpoints/galcon_gen6_bc.pt``), the student plays
     live games against diverse arena opponents while ``oracle`` (default ``arena:waffleopt``, an open
     algorithmic C++17 bot) labels every visited student state (DAgger).
@@ -425,20 +429,26 @@ def collect_bc_dataset(
         ]
         if student:
             opps_on = ["arena:waffleopt", "arena:waffle", "arena:sparkyn", "arena:counter", "arena:sparky", "arena:hivemind"]
+        opps_16 = ["arena:waffleopt", "arena:waffle", "arena:sparkyn", "arena:counter", "ours:w30_pure", "arena:hivemind"] if student else ["arena:waffle", "arena:sparkyn", "arena:counter", "ours:w30_pure", "arena:hivemind"]
         opps_off = ["arena:sparkyn", "arena:waffle", "arena:waffleopt", "ours:w30_pure"] if student else ["arena:sparkyn", "arena:waffle", "ours:w30_pure"]
     else:
         opps_on = ["ours:w24_pure", "ours:easy"]
+        opps_16 = ["ours:w24_pure", "ours:easy"]
         opps_off = ["ours:w24_pure"]
 
     rng = random.Random(seed_base)
     game_specs: List[Dict[str, Any]] = []
     actor_spec = student if student else oracle_spec
-    n_noredir = int(round(int(num_games) * max(0.0, min(1.0, float(noredir_frac)))))
-    for i in range(int(num_games)):
-        # 85% standard26 (618x412, 26p), 15% standard16 (480x320, 16p)
-        is_26 = (i % 7) != 6
-        allow_redir = i >= n_noredir
-        pool = opps_on if allow_redir else opps_off
+    n_tot = int(num_games)
+    n_noredir = int(round(n_tot * max(0.0, min(1.0, float(noredir_frac)))))
+    n_s16 = int(round(n_tot * max(0.0, min(1.0 - float(noredir_frac), float(s16_frac)))))
+    for i in range(n_tot):
+        if i < n_noredir:
+            is_26, allow_redir, pool = True, False, opps_off
+        elif i < n_noredir + n_s16:
+            is_26, allow_redir, pool = False, True, opps_16
+        else:
+            is_26, allow_redir, pool = True, True, opps_on
         opp_spec = pool[i % len(pool)]
         seat_a = 1 if (i % 2 == 0) else 2
         b1, b2 = (actor_spec, opp_spec) if seat_a == 1 else (opp_spec, actor_spec)
@@ -1273,24 +1283,154 @@ def _ppo_update_model(
     }
 
 
+def _ppo_greedy_eval_worker(task: Dict[str, Any]) -> Dict[str, Any]:
+    """Run deterministic greedy mini-eval episodes for stable PPO checkpoint gating."""
+    torch.set_num_threads(1)
+    arena_root = Path(task["arena_root"])
+    agent = GalconGen6Agent(task["ckpt_path"], device="cpu")
+    w = d = l = 0
+    by_opp: Dict[str, List[int]] = {}
+    for ep in task["episodes"]:
+        opp_spec = str(ep["opp_spec"])
+        opp_bot = _load_sparring_bot(opp_spec, arena_root)
+        agent.reset()
+        opp_bot.reset()
+        seat = int(ep["seat"])
+        opp_seat = 2 if seat == 1 else 1
+        p_raw = generate_galcon_map(
+            seed=int(ep["seed"]),
+            num_planets=int(ep["num_planets"]),
+            width=float(ep["width"]),
+            height=float(ep["height"]),
+            symmetric=True,
+        )
+        sim = GalconSim(
+            p_raw,
+            [],
+            width=float(ep["width"]),
+            height=float(ep["height"]),
+            max_ticks=int(ep["max_ticks"]),
+            allow_redirect=bool(ep["allow_redirect"]),
+            use_cpp=True,
+        )
+        while not sim.done and sim.tick < sim.max_ticks:
+            o1 = agent.act(sim, 1) if seat == 1 else opp_bot.act(sim, 1)
+            o2 = opp_bot.act(sim, 2) if seat == 1 else agent.act(sim, 2)
+            sim.step({1: o1, 2: o2})
+        win = sim.winner()
+        tag = str(ep["tag"])
+        bo = by_opp.setdefault(tag, [0, 0, 0])
+        if win == seat:
+            w += 1; bo[0] += 1
+        elif win == 0:
+            d += 1; bo[1] += 1
+        else:
+            l += 1; bo[2] += 1
+    return {"w": w, "d": d, "l": l, "by_opp": by_opp}
+
+
+def _run_ppo_greedy_eval(
+    ckpt_path: Path,
+    *,
+    workers: int,
+    has_arena: bool,
+    arena_root: Path,
+    eval_seed_base: int = 35000,
+    noredir_only: bool = False,
+) -> Tuple[float, str]:
+    """Evaluate a PPO checkpoint deterministically on a fixed 24-game validation panel."""
+    eps: List[Dict[str, Any]] = []
+    if has_arena and noredir_only:
+        specs = [
+            ("arena:sparky", 26, 618.0, 412.0, False, "spky", [0, 1, 2]),
+            ("arena:waffle", 26, 618.0, 412.0, False, "waf", [0, 1, 2]),
+            ("arena:waffleopt", 26, 618.0, 412.0, False, "wopt", [0, 1, 2]),
+            ("arena:sparkyn", 26, 618.0, 412.0, False, "spkn", [0, 1, 2]),
+        ]
+    elif has_arena:
+        # 20 standard26 Redir-ON (sparkyn, waffle, waffleopt, counter x 2-3 seeds) + 2 Redir-OFF + 2 standard16
+        specs = [
+            ("arena:sparkyn", 26, 618.0, 412.0, True, "spk26", [0, 1]),
+            ("arena:waffle", 26, 618.0, 412.0, True, "waf26", [0, 1, 2]),
+            ("arena:waffleopt", 26, 618.0, 412.0, True, "opt26", [0, 1, 2]),
+            ("arena:counter", 26, 618.0, 412.0, True, "cnt26", [0, 1]),
+            ("arena:waffleopt", 26, 618.0, 412.0, False, "nr26", [10]),
+            ("arena:waffle", 16, 480.0, 320.0, True, "s16", [20]),
+        ]
+    else:
+        specs = [("ours:w30_pure_std", 26, 618.0, 412.0, not noredir_only, "w30", [0, 1, 2])]
+
+    for opp_spec, np_n, w_m, h_m, rdr, tag, offs in specs:
+        for off in offs:
+            for seat in (1, 2):
+                eps.append(
+                    {
+                        "seed": eval_seed_base + off,
+                        "seat": seat,
+                        "opp_spec": opp_spec,
+                        "num_planets": np_n,
+                        "width": w_m,
+                        "height": h_m,
+                        "max_ticks": 240,
+                        "allow_redirect": rdr,
+                        "tag": tag,
+                    }
+                )
+    n_w = max(1, int(workers))
+    chunks = [eps[c::n_w] for c in range(n_w) if eps[c::n_w]]
+    tasks = [{"ckpt_path": str(ckpt_path), "episodes": ch, "arena_root": str(arena_root)} for ch in chunks]
+    tw = td = tl = 0
+    by: Dict[str, List[int]] = {}
+    if n_w <= 1:
+        outs = [_ppo_greedy_eval_worker(tk) for tk in tasks]
+    else:
+        with ProcessPoolExecutor(max_workers=n_w) as ex:
+            outs = [f.result() for f in as_completed([ex.submit(_ppo_greedy_eval_worker, tk) for tk in tasks])]
+    for r in outs:
+        tw += r["w"]; td += r["d"]; tl += r["l"]
+        for k, v in r["by_opp"].items():
+            acc = by.setdefault(k, [0, 0, 0])
+            acc[0] += v[0]; acc[1] += v[1]; acc[2] += v[2]
+    sc = (tw + 0.5 * td) / max(1, tw + td + tl)
+    detail = " ".join(f"{k}:{v[0]}-{v[2]}" for k, v in sorted(by.items()))
+    return sc, f"{tw}-{td}-{tl} ({sc*100:4.1f}%) [{detail}]"
+
+
 def train_ppo(
     *,
     init_ckpt: str | Path,
     out_path: str | Path = "checkpoints/galcon_gen6_pure.pt",
+    ref_ckpt: Optional[str | Path] = None,
     iters: int = 8,
     episodes_per_iter: int = 32,
     workers: int = 2,
-    lr: float = 1.5e-4,
-    kl_coef: float = 0.03,
-    temperature: float = 0.75,
+    lr: float = 5.0e-5,
+    kl_coef: float = 0.08,
+    temperature: float = 0.60,
+    noredir_frac: float = 0.15,
+    s16_frac: float = 0.10,
     opponents: Optional[Sequence[str]] = None,
     seed_base: int = 70000,
+    eval_seed_base: int = 35000,
     arena_root: Path = DEFAULT_ARENA_ROOT,
 ) -> Path:
-    """Run Stage 2 Teacher-Free League Self-Play + Arena Sparring PPO on calibrated standard26."""
-    main_model, open_model, swap_t, meta = load_gen6_checkpoint(init_ckpt, device="cpu")
-    ref_main = copy.deepcopy(main_model).eval()
-    ref_open = copy.deepcopy(open_model).eval() if open_model is not None else None
+    """Run Stage 2 Teacher-Free League Self-Play + Arena Sparring PPO with deterministic greedy eval gating."""
+    main_model, open_model, noredir_model, swap_t, meta = load_gen6_bundle(init_ckpt, device="cpu")
+    noredir_only = float(noredir_frac) >= 0.90
+    if noredir_only:
+        # Train a unified Redir-OFF specialist cleanly without Redir-ON opening swap
+        open_model = None
+        noredir_model = None
+    if ref_ckpt:
+        ref_main, ref_open, _, _, _ = load_gen6_bundle(ref_ckpt, device="cpu")
+        ref_main.eval()
+        if ref_open is not None and not noredir_only:
+            ref_open.eval()
+        else:
+            ref_open = None
+    else:
+        ref_main = copy.deepcopy(main_model).eval()
+        ref_open = copy.deepcopy(open_model).eval() if open_model is not None else None
 
     opt_main = torch.optim.AdamW(main_model.parameters(), lr=lr, weight_decay=1e-4)
     opt_open = torch.optim.AdamW(open_model.parameters(), lr=lr, weight_decay=1e-4) if open_model is not None else None
@@ -1298,38 +1438,63 @@ def train_ppo(
     work_dir = Path("outputs/gen6_ppo_tmp")
     work_dir.mkdir(parents=True, exist_ok=True)
     cur_ckpt = work_dir / "cur.pt"
+    latest_ckpt = work_dir / "latest.pt"
     snap_pool: List[str] = []
     has_arena = arena_root.is_dir()
 
     if opponents:
         arena_opps = [o if ":" in o else f"arena:{o}" for o in opponents]
     elif has_arena:
-        arena_opps = ["arena:sparky", "arena:counter", "arena:sparkyn", "arena:waffle", "arena:waffleopt"]
+        arena_opps = ["arena:sparkyn", "arena:waffle", "arena:waffleopt", "arena:hivemind", "arena:wafflenn_main"]
     else:
         arena_opps = ["ours:w30_pure_std", "ours:w24_pure"]
 
-    best_score = -1.0
     out_p = Path(out_path)
-    save_gen6_checkpoint(out_p, main_model, opening_model=open_model, opening_swap_t=swap_t, meta={**meta, "stage": "ppo_init"})
+    save_gen6_checkpoint(cur_ckpt, main_model, opening_model=open_model, noredir_model=noredir_model, opening_swap_t=swap_t)
+    t_e0 = time.perf_counter()
+    best_eval, eval0_str = _run_ppo_greedy_eval(
+        cur_ckpt, workers=workers, has_arena=has_arena, arena_root=arena_root, eval_seed_base=eval_seed_base, noredir_only=noredir_only
+    )
+    print(f"[gen6 ppo  0/{iters}] INIT greedy_eval={eval0_str} ({time.perf_counter()-t_e0:.1f}s)", flush=True)
+    save_gen6_checkpoint(
+        out_p,
+        main_model,
+        opening_model=open_model,
+        noredir_model=noredir_model,
+        opening_swap_t=swap_t,
+        meta={**meta, "stage": "ppo_init", "greedy_eval": round(best_eval, 4)},
+    )
 
+    ext_cursor = 0
     for it in range(1, int(iters) + 1):
         t0 = time.perf_counter()
-        save_gen6_checkpoint(cur_ckpt, main_model, opening_model=open_model, opening_swap_t=swap_t)
+        save_gen6_checkpoint(cur_ckpt, main_model, opening_model=open_model, noredir_model=noredir_model, opening_swap_t=swap_t)
         if it == 1 or it % 3 == 0:
             snap_p = work_dir / f"snap_{it}.pt"
-            save_gen6_checkpoint(snap_p, main_model, opening_model=open_model, opening_swap_t=swap_t)
+            save_gen6_checkpoint(snap_p, main_model, opening_model=open_model, noredir_model=noredir_model, opening_swap_t=swap_t)
             snap_pool.append(f"gen6:{snap_p}")
             if len(snap_pool) > 4:
                 snap_pool.pop(0)
 
-        # Paired-seat schedule: 25% self-play snapshots + 75% curriculum arena opponents (85% Redir-ON / 15% Redir-OFF)
+        # Paired-seat schedule: 25% self-play snapshots + 75% evenly cycled arena opponents across modes
         ep_list: List[Dict[str, Any]] = []
         rng = random.Random(seed_base + it * 1009)
         n_pairs = max(1, (int(episodes_per_iter) + 1) // 2)
+        n_nr_p = int(round(n_pairs * max(0.0, min(1.0, float(noredir_frac)))))
+        n_16_p = int(round(n_pairs * max(0.0, min(1.0 - float(noredir_frac), float(s16_frac)))))
         for pair_i in range(n_pairs):
             use_self = (pair_i % 4 == 0) and len(snap_pool) > 0
-            opp_spec = rng.choice(snap_pool) if use_self else arena_opps[pair_i % len(arena_opps)]
-            allow_redir = (pair_i % 6) != 5
+            if use_self:
+                opp_spec = rng.choice(snap_pool)
+            else:
+                opp_spec = arena_opps[ext_cursor % len(arena_opps)]
+                ext_cursor += 1
+            if pair_i < n_nr_p:
+                np_n, w_m, h_m, allow_redir = 26, 618.0, 412.0, False
+            elif pair_i < n_nr_p + n_16_p:
+                np_n, w_m, h_m, allow_redir = 16, 480.0, 320.0, True
+            else:
+                np_n, w_m, h_m, allow_redir = 26, 618.0, 412.0, True
             sd = seed_base + it * 1000 + pair_i
             for seat in (1, 2):
                 if len(ep_list) >= int(episodes_per_iter):
@@ -1339,9 +1504,9 @@ def train_ppo(
                         "seed": sd,
                         "seat": seat,
                         "opp_spec": opp_spec,
-                        "num_planets": 26,
-                        "width": 618.0,
-                        "height": 412.0,
+                        "num_planets": np_n,
+                        "width": w_m,
+                        "height": h_m,
                         "max_ticks": 240,
                         "allow_redirect": allow_redir,
                     }
@@ -1397,44 +1562,55 @@ def train_ppo(
             else {"n": 0, "kl": 0.0, "clip": 0.0}
         )
 
+        iter_p = work_dir / f"iter_{it}.pt"
+        save_gen6_checkpoint(
+            iter_p,
+            main_model,
+            opening_model=open_model,
+            noredir_model=noredir_model,
+            opening_swap_t=swap_t,
+            meta={"stage": "ppo", "iter": it},
+        )
+        save_gen6_checkpoint(
+            latest_ckpt,
+            main_model,
+            opening_model=open_model,
+            noredir_model=noredir_model,
+            opening_swap_t=swap_t,
+            meta={"stage": "ppo", "iter": it},
+        )
+        ev_sc, ev_str = _run_ppo_greedy_eval(
+            iter_p, workers=workers, has_arena=has_arena, arena_root=arena_root, eval_seed_base=eval_seed_base, noredir_only=noredir_only
+        )
+
         tot_g = max(1, tot_w + tot_d + tot_l)
         sc = (tot_w + 0.5 * tot_d) / tot_g
         ext_w = sum(v[0] for k_o, v in by_opp.items() if not k_o.startswith("gen6:"))
         ext_d = sum(v[1] for k_o, v in by_opp.items() if not k_o.startswith("gen6:"))
         ext_l = sum(v[2] for k_o, v in by_opp.items() if not k_o.startswith("gen6:"))
         ext_sc = (ext_w + 0.5 * ext_d) / max(1, ext_w + ext_d + ext_l)
-        opp_str = " ".join(
-            f"{k_o.split(':', 1)[-1][:7]}:{v_o[0]}-{v_o[2]}"
-            for k_o, v_o in sorted(by_opp.items())
-            if not k_o.startswith("gen6:")
-        )
-        dt = time.perf_counter() - t0
-        print(
-            f"[gen6 ppo {it:2d}/{iters}] {tot_w:2d}-{tot_d:2d}-{tot_l:2d} (all={sc*100:4.1f}% ext={ext_sc*100:4.1f}%) "
-            f"snd={tot_s/tot_g:5.1f} rdr={tot_r/tot_g:5.1f} | "
-            f"main(n={um['n']},kl={um['kl']:.3f},cl={um['clip']:.2f}) "
-            f"open(n={uo['n']},kl={uo['kl']:.3f},cl={uo['clip']:.2f}) ({dt:.1f}s) | {opp_str}",
-            flush=True,
-        )
-        # Always save latest AND track best external score
-        save_gen6_checkpoint(
-            work_dir / f"iter_{it}.pt",
-            main_model,
-            opening_model=open_model,
-            opening_swap_t=swap_t,
-            meta={"stage": "ppo", "iter": it, "ext_score": round(ext_sc, 4)},
-        )
-        if ext_sc >= best_score:
-            best_score = ext_sc
+        promoted = ""
+        if ev_sc > best_eval:
+            best_eval = ev_sc
+            promoted = " *BEST*"
             save_gen6_checkpoint(
                 out_p,
                 main_model,
                 opening_model=open_model,
+                noredir_model=noredir_model,
                 opening_swap_t=swap_t,
-                meta={"stage": "ppo", "iter": it, "best_ext_score": round(best_score, 4)},
+                meta={"stage": "ppo", "iter": it, "best_greedy_eval": round(best_eval, 4), "rollout_ext": round(ext_sc, 4)},
             )
+        dt = time.perf_counter() - t0
+        print(
+            f"[gen6 ppo {it:2d}/{iters}] roll={tot_w:2d}-{tot_d:2d}-{tot_l:2d} (ext={ext_sc*100:4.1f}%) "
+            f"snd={tot_s/tot_g:5.1f} rdr={tot_r/tot_g:5.1f} | "
+            f"main(kl={um['kl']:.3f},cl={um['clip']:.2f}) open(kl={uo['kl']:.3f}) | "
+            f"eval={ev_str}{promoted} ({dt:.1f}s)",
+            flush=True,
+        )
 
-    print(f"[gen6 ppo] Finished -> {out_p} (best ext score: {best_score*100:.1f}%)", flush=True)
+    print(f"[gen6 ppo] Finished -> {out_p} (best greedy eval: {best_eval*100:.1f}%)", flush=True)
     return out_p
 
 
@@ -1449,34 +1625,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c_col.add_argument("--out", default="outputs/gen6_bc_data.npz")
     c_col.add_argument("--oracle", default="arena:waffleopt")
     c_col.add_argument("--student", default="")
-    c_col.add_argument("--noredir-frac", type=float, default=0.25)
+    c_col.add_argument("--noredir-frac", type=float, default=0.20)
+    c_col.add_argument("--s16-frac", type=float, default=0.20)
     c_col.add_argument("--arena-root", default=str(DEFAULT_ARENA_ROOT))
 
     c_bc = sub.add_parser("train_bc", help="Train or DAgger fine-tune main + opening specialist nets.")
     c_bc.add_argument("--data", required=True, help="Path or comma-separated paths of .npz datasets.")
     c_bc.add_argument("--out", default="checkpoints/galcon_gen6_bc.pt")
     c_bc.add_argument("--init", default="", help="Optional existing Gen 6 checkpoint to warm-start from.")
-    c_bc.add_argument("--d-model", type=int, default=96)
+    c_bc.add_argument("--d-model", type=int, default=128)
     c_bc.add_argument("--n-heads", type=int, default=4)
-    c_bc.add_argument("--n-layers", type=int, default=2)
-    c_bc.add_argument("--dim-ff", type=int, default=192)
+    c_bc.add_argument("--n-layers", type=int, default=3)
+    c_bc.add_argument("--dim-ff", type=int, default=256)
     c_bc.add_argument("--epochs", type=int, default=12)
-    c_bc.add_argument("--open-epochs", type=int, default=8)
-    c_bc.add_argument("--batch-size", type=int, default=64)
+    c_bc.add_argument("--open-epochs", type=int, default=6)
+    c_bc.add_argument("--batch-size", type=int, default=128)
     c_bc.add_argument("--lr", type=float, default=1.5e-3)
     c_bc.add_argument("--seed", type=int, default=42)
 
     c_ppo = sub.add_parser("train_ppo", help="Run Stage 2 League Self-Play + Arena Sparring PPO.")
     c_ppo.add_argument("--init", required=True)
+    c_ppo.add_argument("--ref-ckpt", default="", help="Optional KL reference checkpoint (defaults to --init).")
     c_ppo.add_argument("--out", default="checkpoints/galcon_gen6_pure.pt")
     c_ppo.add_argument("--iters", type=int, default=8)
-    c_ppo.add_argument("--episodes", type=int, default=32)
+    c_ppo.add_argument("--episodes", type=int, default=28)
     c_ppo.add_argument("--workers", type=int, default=2)
-    c_ppo.add_argument("--lr", type=float, default=1.5e-4)
-    c_ppo.add_argument("--kl-coef", type=float, default=0.03)
-    c_ppo.add_argument("--temperature", type=float, default=0.75)
-    c_ppo.add_argument("--opponents", default="", help="Comma-separated sparring opponents (e.g. sparky,counter,sparkyn,waffle,waffleopt).")
+    c_ppo.add_argument("--lr", type=float, default=5.0e-5)
+    c_ppo.add_argument("--kl-coef", type=float, default=0.08)
+    c_ppo.add_argument("--temperature", type=float, default=0.60)
+    c_ppo.add_argument("--noredir-frac", type=float, default=0.15)
+    c_ppo.add_argument("--s16-frac", type=float, default=0.10)
+    c_ppo.add_argument("--opponents", default="", help="Comma-separated sparring opponents (e.g. sparkyn,waffle,waffleopt,hivemind,wafflenn_main).")
     c_ppo.add_argument("--seed-base", type=int, default=70000)
+    c_ppo.add_argument("--eval-seed-base", type=int, default=35000)
     c_ppo.add_argument("--arena-root", default=str(DEFAULT_ARENA_ROOT))
 
     args = ap.parse_args(argv)
@@ -1489,6 +1670,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             oracle=args.oracle,
             student=args.student or None,
             noredir_frac=args.noredir_frac,
+            s16_frac=args.s16_frac,
             arena_root=Path(args.arena_root),
         )
     elif args.cmd == "train_bc":
@@ -1510,6 +1692,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         opps = [o.strip() for o in args.opponents.split(",") if o.strip()] if args.opponents else None
         train_ppo(
             init_ckpt=args.init,
+            ref_ckpt=args.ref_ckpt or None,
             out_path=args.out,
             iters=args.iters,
             episodes_per_iter=args.episodes,
@@ -1517,8 +1700,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             lr=args.lr,
             kl_coef=args.kl_coef,
             temperature=args.temperature,
+            noredir_frac=args.noredir_frac,
+            s16_frac=args.s16_frac,
             opponents=opps,
             seed_base=args.seed_base,
+            eval_seed_base=args.eval_seed_base,
             arena_root=Path(args.arena_root),
         )
     return 0
