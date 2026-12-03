@@ -1044,22 +1044,32 @@ def save_gen6_checkpoint(
     noredir_model: Optional[GalconGen6Transformer] = None,
     opening_swap_t: float = GEN6_OPENING_SWAP_T,
     meta: Optional[Dict[str, Any]] = None,
+    fp16: bool = False,
 ) -> Path:
+    def _pack_sd(m: GalconGen6Transformer) -> Dict[str, torch.Tensor]:
+        out: Dict[str, torch.Tensor] = {}
+        for k, v in m.state_dict().items():
+            t = v.detach().cpu()
+            if fp16 and t.is_floating_point():
+                t = t.half()
+            out[k] = t
+        return out
+
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     payload: Dict[str, Any] = {
         "format": "galcon_gen6_v1",
         "model_config": dict(main_model.config),
-        "model_state_dict": {k: v.detach().cpu() for k, v in main_model.state_dict().items()},
+        "model_state_dict": _pack_sd(main_model),
         "opening_swap_t": float(opening_swap_t),
         "meta": dict(meta or {}),
     }
     if opening_model is not None:
         payload["opening_model_config"] = dict(opening_model.config)
-        payload["opening_state_dict"] = {k: v.detach().cpu() for k, v in opening_model.state_dict().items()}
+        payload["opening_state_dict"] = _pack_sd(opening_model)
     if noredir_model is not None:
         payload["noredir_model_config"] = dict(noredir_model.config)
-        payload["noredir_state_dict"] = {k: v.detach().cpu() for k, v in noredir_model.state_dict().items()}
+        payload["noredir_state_dict"] = _pack_sd(noredir_model)
     tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
     torch.save(payload, str(tmp))
     tmp.replace(p)
