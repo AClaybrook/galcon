@@ -696,6 +696,32 @@ def _make_length_bucketed_batches(
     return batches
 
 
+_GEN6_MIDGAME_HOLD_BIAS = 0.50
+_GEN6_REDIR_LOGIT_BIAS = -math.log(3.0)  # sigmoid(z - ln(3)) >= 0.50 <=> sigmoid(z) >= 0.75
+
+
+def _apply_gen6_act_calib(act_logits: torch.Tensor, glob: torch.Tensor) -> torch.Tensor:
+    """Match GalconGen6Agent midgame_hold_bias (+0.50 on Redir-ON ticks >= opening_swap_t)."""
+    mid_rdr = (glob[:, 2] > 0.5) & (glob[:, 1] < 0.5)
+    if not mid_rdr.any():
+        return act_logits
+    out = act_logits.clone()
+    out[mid_rdr, 0] = out[mid_rdr, 0] + _GEN6_MIDGAME_HOLD_BIAS
+    return out
+
+
+def _apply_gen6_sel_calib(sel_logits: torch.Tensor, glob: torch.Tensor, max_p: int) -> torch.Tensor:
+    """Match GalconGen6Agent redir_threshold=0.75 (-ln(3) logit shift on fleet tokens)."""
+    if sel_logits.shape[1] <= max_p:
+        return sel_logits
+    rdr = glob[:, 2] > 0.5
+    if not rdr.any():
+        return sel_logits
+    out = sel_logits.clone()
+    out[rdr, max_p:] = out[rdr, max_p:] + _GEN6_REDIR_LOGIT_BIAS
+    return out
+
+
 def _train_bc_phase(
     model: GalconGen6Transformer,
     ds: _PackedGen6Dataset,
@@ -747,6 +773,7 @@ def _train_bc_phase(
             b = {k: v.to(dev, non_blocking=non_block) for k, v in ds.collate(b_idxs).items()}
             h, g = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
             act_logits, wdl_logits, _ = model.decode_target_and_value(h, g, b["tok_mask"], b["planet_mask"])
+            act_logits = _apply_gen6_act_calib(act_logits, b["glob"])
 
             loss_wdl = F.cross_entropy(wdl_logits, b["wdl"], weight=wdl_weight)
             pol_m = b["has_policy"]
@@ -758,6 +785,7 @@ def _train_bc_phase(
                     pct_logits, sel_logits = model.decode_pct_and_sources(
                         h[active_m], g[active_m], tslot, b["sel_ex"][active_m], b["legal_s"][active_m]
                     )
+                    sel_logits = _apply_gen6_sel_calib(sel_logits, b["glob"][active_m], int(b["planet_mask"].shape[1]))
                     pct_m = b["has_pct"][active_m]
                     loss_pct = F.cross_entropy(pct_logits[pct_m], b["pct_bucket"][active_m][pct_m]) if pct_m.any() else zero
                     lm = b["legal_s"][active_m]
@@ -795,6 +823,7 @@ def _train_bc_phase(
                 b = {k: v.to(dev, non_blocking=non_block) for k, v in ds.collate(b_idxs).items()}
                 h, g = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
                 act_logits, wdl_logits, _ = model.decode_target_and_value(h, g, b["tok_mask"], b["planet_mask"])
+                act_logits = _apply_gen6_act_calib(act_logits, b["glob"])
                 lw = F.cross_entropy(wdl_logits, b["wdl"], weight=wdl_weight)
                 pm = b["has_policy"]
                 if pm.any():
@@ -806,6 +835,7 @@ def _train_bc_phase(
                     if am.any():
                         tslot = (b["act_idx"][am] - 1).clamp(min=0)
                         _, sl = model.decode_pct_and_sources(h[am], g[am], tslot, b["sel_ex"][am], b["legal_s"][am])
+                        sl = _apply_gen6_sel_calib(sl, b["glob"][am], int(b["planet_mask"].shape[1]))
                         lm = b["legal_s"][am]
                         ls = F.binary_cross_entropy_with_logits(sl[lm], b["sel_t"][am][lm]) if lm.any() else zero
                         val_sel_sum += float(ls.item())
@@ -1030,6 +1060,7 @@ def _ppo_rollout_worker(task: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dic
 
                 h, g = net.encode(tok_t, coords_t, ftgt_t, glob_t, tmask)
                 act_logits, _, val_t = net.decode_target_and_value(h, g, tmask, pmask)
+                act_logits = _apply_gen6_act_calib(act_logits, glob_t)
                 act_dist = torch.distributions.Categorical(logits=act_logits[0] / temp)
                 act_idx = int(act_dist.sample().item())
                 old_lp_act = float(act_dist.log_prob(torch.tensor(act_idx)).item())
@@ -1061,6 +1092,7 @@ def _ppo_rollout_worker(task: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dic
                             torch.from_numpy(sel_ex).unsqueeze(0),
                             torch.from_numpy(legal_sel).unsqueeze(0),
                         )
+                        sel_logits = _apply_gen6_sel_calib(sel_logits, glob_t, p_cnt)
                         pct_dist = torch.distributions.Categorical(logits=pct_logits[0] / temp)
                         pct_b = int(pct_dist.sample().item())
                         sel_probs = torch.sigmoid(sel_logits[0] / temp)
@@ -1261,9 +1293,11 @@ def _ppo_update_model(
             b = {k: v.to(dev, non_blocking=non_block) for k, v in _collate_ppo_batch(chunk).items()}
             h, g = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
             act_logits, wdl_logits, _ = model.decode_target_and_value(h, g, b["tok_mask"], b["planet_mask"])
+            act_logits = _apply_gen6_act_calib(act_logits, b["glob"])
             with torch.inference_mode():
                 rh, rg = ref_model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
                 ref_act_logits, _, _ = ref_model.decode_target_and_value(rh, rg, b["tok_mask"], b["planet_mask"])
+                ref_act_logits = _apply_gen6_act_calib(ref_act_logits, b["glob"])
 
             adv = b["adv"]
             logp_act_all = F.log_softmax(act_logits * inv_t, dim=-1)
@@ -1281,12 +1315,15 @@ def _ppo_update_model(
 
             am = b["act_idx"] > 0
             if am.any():
+                max_p = int(b["planet_mask"].shape[1])
                 tslot = (b["act_idx"][am] - 1).clamp(min=0)
                 pct_logits, sel_logits = model.decode_pct_and_sources(h[am], g[am], tslot, b["sel_ex"][am], b["legal_s"][am])
+                sel_logits = _apply_gen6_sel_calib(sel_logits, b["glob"][am], max_p)
                 with torch.inference_mode():
                     ref_pct_logits, ref_sel_logits = ref_model.decode_pct_and_sources(
                         rh[am], rg[am], tslot, b["sel_ex"][am], b["legal_s"][am]
                     )
+                    ref_sel_logits = _apply_gen6_sel_calib(ref_sel_logits, b["glob"][am], max_p)
 
                 adv_am = adv[am]
                 hp_am = b["has_pct"][am]
@@ -1411,15 +1448,15 @@ def _run_ppo_greedy_eval(
             ("arena:sparkyn", 26, 618.0, 412.0, False, "spkn", [0, 1, 2]),
         ]
     elif has_arena:
-        # 40 balanced games: 32 standard26 Redir-ON (waffleopt/waffle/sparkyn/counter/hivemind) + 8 standard16 Redir-ON
+        # 80 balanced games: 64 standard26 Redir-ON (waffleopt/waffle/sparkyn/counter/hivemind) + 16 standard16 Redir-ON
         specs = [
-            ("arena:waffleopt", 26, 618.0, 412.0, True, "opt26", [0, 1, 2, 3]),
-            ("arena:waffle", 26, 618.0, 412.0, True, "waf26", [0, 1, 2, 3]),
-            ("arena:sparkyn", 26, 618.0, 412.0, True, "spk26", [0, 1, 2]),
-            ("arena:counter", 26, 618.0, 412.0, True, "cnt26", [0, 1, 2]),
-            ("arena:hivemind", 26, 618.0, 412.0, True, "hiv26", [0, 1]),
-            ("arena:waffle", 16, 480.0, 320.0, True, "waf16", [20, 21]),
-            ("arena:waffleopt", 16, 480.0, 320.0, True, "opt16", [20, 21]),
+            ("arena:waffleopt", 26, 618.0, 412.0, True, "opt26", list(range(8))),
+            ("arena:waffle", 26, 618.0, 412.0, True, "waf26", list(range(8))),
+            ("arena:sparkyn", 26, 618.0, 412.0, True, "spk26", list(range(6))),
+            ("arena:counter", 26, 618.0, 412.0, True, "cnt26", list(range(6))),
+            ("arena:hivemind", 26, 618.0, 412.0, True, "hiv26", list(range(4))),
+            ("arena:waffle", 16, 480.0, 320.0, True, "waf16", [20, 21, 22, 23]),
+            ("arena:waffleopt", 16, 480.0, 320.0, True, "opt16", [20, 21, 22, 23]),
         ]
     else:
         specs = [("ours:w30_pure_std", 26, 618.0, 412.0, not noredir_only, "w30", [0, 1, 2])]
@@ -1515,6 +1552,12 @@ def train_ppo(
     opt_open = (
         torch.optim.AdamW(open_model.parameters(), lr=lr * float(open_lr_scale), weight_decay=1e-4)
         if (train_open and open_model is not None)
+        else None
+    )
+    sched_main = torch.optim.lr_scheduler.CosineAnnealingLR(opt_main, T_max=max(1, int(iters)), eta_min=lr * 0.25)
+    sched_open = (
+        torch.optim.lr_scheduler.CosineAnnealingLR(opt_open, T_max=max(1, int(iters)), eta_min=lr * float(open_lr_scale) * 0.25)
+        if opt_open is not None
         else None
     )
 
@@ -1712,13 +1755,17 @@ def train_ppo(
                 meta={"stage": "ppo", "iter": it, "best_greedy_eval": round(best_eval, 4), "rollout_ext": round(ext_sc, 4)},
             )
         dt = time.perf_counter() - t0
+        cur_lr = float(opt_main.param_groups[0]["lr"])
         print(
             f"[gen6 ppo {it:2d}/{iters}] roll={tot_w:2d}-{tot_d:2d}-{tot_l:2d} (ext={ext_sc*100:4.1f}%) "
             f"snd={tot_s/tot_g:5.1f} rdr={tot_r/tot_g:5.1f} | "
-            f"main(kl={um['kl']:.3f},cl={um['clip']:.2f},kl_c={cur_kl_coef:.2f}) open(kl={uo['kl']:.3f}) | "
+            f"main(kl={um['kl']:.3f},cl={um['clip']:.2f},kl_c={cur_kl_coef:.2f},lr={cur_lr:.1e}) open(kl={uo['kl']:.3f}) | "
             f"eval={ev_str}{promoted} ({dt:.1f}s)",
             flush=True,
         )
+        sched_main.step()
+        if sched_open is not None:
+            sched_open.step()
 
         kl_val = float(um["kl"])
         if float(target_kl) > 0.0:
