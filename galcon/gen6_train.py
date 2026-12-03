@@ -178,10 +178,15 @@ def _load_sparring_bot(spec: str, arena_root: Path = DEFAULT_ARENA_ROOT):
         bot = _FnWrap()
     elif spec.startswith("gen6:"):
         bot = GalconGen6Agent(spec[5:])
-    elif spec.startswith("gen6_search:"):
+    elif spec.startswith("gen6_search:") or spec.startswith("gen6_search@"):
         from galcon.gen6_model import GalconGen6SearchAgent
 
-        bot = GalconGen6SearchAgent(spec[12:])
+        if spec.startswith("gen6_search@"):
+            head, ckpt_s = spec[12:].split(":", 1)
+            st = float(head)
+            bot = GalconGen6SearchAgent(ckpt_s, search_start_t=st, val_weight_open=0.55 if st < 10.0 else 0.75)
+        else:
+            bot = GalconGen6SearchAgent(spec[12:])
     else:
         raise ValueError(f"Unknown sparring bot spec: {spec!r}")
     _BOT_POOL_CACHE[spec] = bot
@@ -955,8 +960,12 @@ def train_bc(
     opening_model: Optional[GalconGen6Transformer] = prev_open
     m_open: Dict[str, float] = {}
     if open_epochs > 0 and len(tr_open) >= 64 and len(va_open) >= 16:
-        opening_model = copy.deepcopy(main_model)
-        print(f"[gen6 train_bc] Fine-tuning opening net (tick < 40): {len(tr_open):,} train / {len(va_open):,} val", flush=True)
+        opening_model = copy.deepcopy(prev_open) if prev_open is not None else copy.deepcopy(main_model)
+        print(
+            f"[gen6 train_bc] Fine-tuning opening net (tick < 40, warm_open={prev_open is not None}): "
+            f"{len(tr_open):,} train / {len(va_open):,} val",
+            flush=True,
+        )
 
         def _save_open_cb(om: GalconGen6Transformer, met: Dict[str, float]) -> None:
             save_gen6_checkpoint(
