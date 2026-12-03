@@ -4972,10 +4972,85 @@ def test_galcon_gen6_fleet_transformer_pipeline(tmp_path):
     bot = build_bot(spec)
     assert isinstance(bot, GalconGen6Agent)
 
+    # 5. Device resolver, train_bc noredir_model preservation, and opponent-stratified PPO update
+    from galcon.gen6_model import load_gen6_bundle
+    from galcon.gen6_train import _ppo_update_model, _resolve_device, train_bc
 
+    assert _resolve_device("cpu").type == "cpu"
+    assert _resolve_device("auto").type in {"cpu", "cuda"}
 
+    bc_out = tmp_path / "gen6_bc_preserve.pt"
+    train_bc(
+        data_path=npz_path,
+        out_path=bc_out,
+        init_ckpt=ckpt_p,
+        epochs=1,
+        open_epochs=0,
+        batch_size=2,
+        lr=1e-4,
+        device="cpu",
+    )
+    _, _, nr_preserved, _, _ = load_gen6_bundle(bc_out, device="cpu")
+    assert nr_preserved is not None
 
+    ref_m = build_galcon_gen6_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64).eval()
+    opt_m = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    ppo_samples = []
+    for i in range(68):
+        opp_name = "arena:wafflenn_main" if i < 34 else "arena:sparkyn"
+        base_adv = -1.0 if i < 34 else 1.0
+        ppo_samples.append(
+            {
+                "p_cnt": len(enc_c.planet_ids),
+                "f_cnt": len(enc_c.fleet_ids),
+                "tok": enc_c.tok.astype(np.float16),
+                "coords": enc_c.coords.astype(np.float16),
+                "ftgt": enc_c.ftgt.astype(np.int16),
+                "glob": enc_c.glob.astype(np.float32),
+                "act_idx": int(act_idx),
+                "pct_bucket": int(pct_b),
+                "has_pct": int(has_pct),
+                "sel_t": (sel_t > 0.5).astype(np.uint8),
+                "sel_ex": sel_ex.astype(np.float16),
+                "legal_s": legal_s.astype(np.uint8),
+                "old_lp_act": -1.0,
+                "old_lp_pct": -1.0,
+                "old_lp_sel": np.zeros(enc_c.tok.shape[0], dtype=np.float16),
+                "val": 0.0,
+                "reward": 0.0,
+                "is_open": 0,
+                "opp_spec": opp_name,
+                "adv": base_adv + (0.25 if i % 2 == 0 else -0.25),
+                "ret": base_adv,
+                "wdl": 0 if i < 34 else 2,
+            }
+        )
+    upd = _ppo_update_model(model, ref_m, opt_m, ppo_samples, ppo_epochs=1, batch_size=16, device="cpu")
+    assert upd["n"] == 68 and np.isfinite(upd["kl"]) and np.isfinite(upd["pol"])
+    # Opponent-stratified centering should zero each >=32-sample opponent group's mean advantage
+    mean_wn = float(np.mean([s["adv"] for s in ppo_samples[:34]]))
+    mean_sp = float(np.mean([s["adv"] for s in ppo_samples[34:]]))
+    assert abs(mean_wn) < 1e-4 and abs(mean_sp) < 1e-4
 
+    # 6. Wave 3 GalconGen6SearchAgent (both C++ FastGalconCppSim and pure-Python fallback), tournament spec, & load_bot alias
+    from galcon.gbots_client import list_bots, load_bot
+    from galcon.gen6_model import GalconGen6SearchAgent
 
+    assert "gen6_search" in list_bots()
+    search_agent = GalconGen6SearchAgent(ckpt_p, search_start_t=0.0, rollout_horizon=4, max_candidates=4)
+    orders_cpp = search_agent.act(sim26, 1)
+    assert isinstance(orders_cpp, list)
+    sim26_py = sim26.clone(use_cpp=False)
+    orders_py = search_agent.act(sim26_py, 1)
+    assert isinstance(orders_py, list)
+    orders_nr = search_agent.act(sim_nr, 1)
+    assert isinstance(orders_nr, list)
 
+    search_spec = f"gen6_search:{ckpt_p}"
+    validate_spec(search_spec)
+    search_bot = build_bot(search_spec)
+    assert isinstance(search_bot, GalconGen6SearchAgent)
+
+    bot_fn = load_bot("gen6_search", checkpoint=str(ckpt_p))
+    assert isinstance(bot_fn(sim26, 1), list)
 

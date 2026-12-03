@@ -162,7 +162,7 @@ def validate_spec(spec: str) -> None:
             raise ValueError(f"Ensemble spec {spec!r} requires at least one checkpoint")
         for ck in parts:
             _resolve_repo_path(ck)
-    elif kind == "gen6":
+    elif kind in {"gen6", "gen6_search"}:
         raw, _ = _split_spec_kwargs(rest)
         _resolve_repo_path(raw)
     elif kind == "py":
@@ -174,7 +174,7 @@ def validate_spec(spec: str) -> None:
 
 def _infer_kind(spec: str) -> str:
     kind = spec.split(":", 1)[0]
-    return "checkpoint" if kind in {"search", "pure", "ens", "gen6"} else "bot"
+    return "checkpoint" if kind in {"search", "pure", "ens", "gen6", "gen6_search"} else "bot"
 
 
 def build_bot(spec: str):
@@ -217,6 +217,11 @@ def build_bot(spec: str):
 
         raw, kw = _split_spec_kwargs(rest)
         bot = GalconGen6Agent(_resolve_repo_path(raw), **kw)
+    elif kind == "gen6_search":
+        from galcon.gen6_model import GalconGen6SearchAgent
+
+        raw, kw = _split_spec_kwargs(rest)
+        bot = GalconGen6SearchAgent(_resolve_repo_path(raw), **kw)
     elif kind == "ens":
         raw_ens, kw = _split_spec_kwargs(rest)
         ckpts = [_resolve_repo_path(p.strip()) for p in raw_ens.split("+") if p.strip()]

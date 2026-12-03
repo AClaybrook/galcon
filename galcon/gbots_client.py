@@ -243,8 +243,9 @@ BOT_ALIASES: Dict[str, tuple[str, Optional[str], str]] = {
     "w29_pure_c6": ("transformer", "checkpoints/galcon_gen5_w29_pure_c6.pt", "Compact <=10pl Pure specialist (v3)"),
     "w30_pure_std": ("transformer", "checkpoints/galcon_gen5_w30_pure.pt", "Standard 11-21pl Pure specialist (v4 + ms_coord)"),
     "w28_pure_lg": ("transformer", "checkpoints/galcon_gen5_w28_pure_lg.pt", "Large >=22pl Pure specialist"),
-    "gen6_pure": ("gen6", "checkpoints/galcon_gen6_pure.pt", "Gen 6 Joint Planet+Fleet Relational Transformer (dual opening+main, ~4ms/t)"),
+    "gen6_pure": ("gen6", "checkpoints/galcon_gen6_pure.pt", "Gen 6 Joint Planet+Fleet Relational Transformer (dual opening+main+noredir, ~6ms/t)"),
     "gen6": ("gen6", None, "Alias for Gen 6 Joint Planet+Fleet Relational Transformer (gen6_pure)"),
+    "gen6_search": ("gen6_search", "checkpoints/galcon_gen6_pure.pt", "Gen 6 value-guided 1-ply C++ lookahead search (<=40ms/t)"),
     "gen3_pure": ("transformer", "checkpoints/galcon_gen3_champion.pt", "Gen 3 Pure baseline (1513 Overall BT)"),
     "gen4_pure": ("transformer", "checkpoints/galcon_gen4_ppo_s2.pt", "Gen 4 Pure baseline (1493 Overall BT)"),
     # Classic heuristic / generic engine names
@@ -299,6 +300,13 @@ def _build_bot(
         if not ckpt_g6 or not Path(ckpt_g6).is_file():
             raise FileNotFoundError(f"Galcon Gen 6 checkpoint not found: {checkpoint or 'checkpoints/galcon_gen6_pure.pt'}")
         return GalconGen6Agent(ckpt_g6).act
+    if bot_kind == "gen6_search":
+        from galcon.gen6_model import GalconGen6SearchAgent
+
+        ckpt_g6 = _find_ckpt(str(checkpoint)) if checkpoint else _find_ckpt("checkpoints/galcon_gen6_pure.pt")
+        if not ckpt_g6 or not Path(ckpt_g6).is_file():
+            raise FileNotFoundError(f"Galcon Gen 6 checkpoint not found: {checkpoint or 'checkpoints/galcon_gen6_pure.pt'}")
+        return GalconGen6SearchAgent(ckpt_g6).act
     if bot_kind in ("transformer", "search", "ensemble"):
         from galcon.transformer_bot import (
             EnsembleGalconSearchAgent,

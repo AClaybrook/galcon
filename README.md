@@ -45,13 +45,37 @@ Across 33 training and search waves (full wave-by-wave log, 3,976-game tables, a
    - **Value recalibration (`galcon/val_recal.py`, 77,777 `v4` states):** Training value heads toward Monte-Carlo game outcomes cut offline `MSE` by `-11.6%` to `-55.1%` yet regressed live Search (`-0.7` to `-6.2 pts`) by compressing opening value contrast (`std(v)` `-8%`) and shifting `p_draw`; pure teacher distillation recovered `+4.2 pts` while remaining flat vs. `w24.pt`.
    - **Large 24pl Search (`96`-game paired gates):** `54–57%` of Large 24pl states contain `ETA > 20` fleets invisible to `v2` (`H=20`) `w24.pt`. Every CPU-only intervention (`large_guard_v3 + large_adv_search`, `w19.pt`, and `ens:w24+w19`) gained `+8.3` to `+12.5 pts` vs. Large Sparky while losing `-12.5` to `-16.7 pts` vs. `w28_pure_lg`, netting `+0.0` to `-2.1 pts` overall.
 
-## Roadmap for Gen 6 (GPU-Scale)
+## Gen 6 (Joint Planet+Fleet Transformer) & Google Colab GPU Training
 
-When GPU compute is available, three architectural changes address the confirmed Gen 5 bottlenecks:
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/AClaybrook/galcon/blob/main/notebooks/train_gen6_colab.ipynb)
 
-1. **End-to-end `H=32 + v4` trunk from scratch:** Eliminates Large-map `ETA > 20` fleet blindness without frozen-layer distribution shock.
-2. **Short-step PUCT / MCTS (`2–4` tick steps) with batched GPU leaf evaluation:** Replaces 10-tick self-mirror rollouts that drift from 1-tick streaming Lua bosses.
-3. **Autoregressive or recurrent multi-send decoding:** Replaces independent per-edge Bernoulli sampling to coordinate multi-planet allocations and mid-game timing without Search.
+Gen 6 (`galcon/gen6_model.py`, `galcon/gen6_train.py`) introduces joint Planet+Fleet relational self-attention (`L=3, D=128, H=4, ff=256`, ~821k params/net) with C99 reverse-Dijkstra multi-hop reachability, coordinated target-first `/SEND` + `/REDIR` decoding, a dedicated Redir-OFF specialist slot, and a lightweight `FastGalconCppSim` 1-ply value-guided lookahead wrapper (`gen6_search`).
+
+Held-out calibrated Elo benchmarks (`scripts/eval_arena_elo.py` vs. `esparano/galcon-bot-arena`, `seed_base=40000` / `50000`):
+
+| Mode | `standard26` Redir-ON | `standard26` Redir-OFF | `standard16` Redir-ON | CPU Latency |
+|---|---:|---:|---:|---:|
+| **`gen6_pure`** (`checkpoints/galcon_gen6_pure.pt`) | **`1592.6 ± 51.5`** *(320g: `1593.6` 40k / `1591.6` 50k)* | **`1640.0 ± 72.7`** *(Rank #3/14)* | **`1163.9 ± 47.6`** *(Rank #6/26)* | `5.1–6.8 ms/t` |
+| **`gen6_search`** (`GalconGen6SearchAgent`) | **`1660.7 ± 73.6`** *(Rank #4/14, `89–71`)* | — | — | `13.7–24.9 ms/t` |
+
+### Moving to Google Colab for GPU Training
+
+1. Click **Open in Colab** above (or open `notebooks/train_gen6_colab.ipynb` in Colab) and select `Runtime -> Change runtime type -> L4 GPU` (or `A100` / `T4`).
+2. Run all cells — the notebook mounts Google Drive (`/content/drive/MyDrive/galcon_gen6`) for automatic checkpoint/dataset persistence and resume, clones `AClaybrook/galcon` + `esparano/galcon-bot-arena`, runs optional `gen6_search` Expert Iteration + multi-round CUDA Factored-PPO (`--device auto` + TF32 + `spawn` CPU rollout workers), and evaluates on held-out `40000`/`50000` seeds.
+3. CLI equivalent on any CUDA machine:
+
+```bash
+# Optional AlphaZero Expert Iteration (our own gen6_search -> gen6_pure; zero wafflenn cloning)
+python3 -m galcon.gen6_train collect --games 240 --workers 8 --oracle gen6_search:checkpoints/galcon_gen6_pure.pt --noredir-frac 0.0 --s16-frac 0.15 --out outputs/ei_search.npz
+python3 -m galcon.gen6_train train_bc --data outputs/ei_search.npz --init checkpoints/galcon_gen6_pure.pt --out checkpoints/gen6_ei.pt --epochs 6 --open-epochs 3 --batch-size 256 --lr 3e-4 --device auto
+
+# Teacher-free Factored-PPO (GPU gradient updates + multi-core CPU C++ rollouts + deterministic 40g greedy gating)
+python3 -m galcon.gen6_train train_ppo --init checkpoints/gen6_ei.pt --ref-ckpt checkpoints/galcon_gen6_pure.pt --out checkpoints/gen6_ppo.pt --iters 16 --episodes 64 --workers 8 --lr 3.5e-5 --open-lr-scale 0.0 --ppo-epochs 1 --batch-size 256 --kl-coef 0.10 --temperature 0.45 --noredir-frac 0.0 --s16-frac 0.15 --opponents waffleopt,waffleopt,waffle,sparkyn,hivemind,wafflenn_main --device auto
+
+# Held-out calibrated Elo evaluation
+python3 scripts/eval_arena_elo.py --bot gen6 --checkpoint checkpoints/gen6_ppo.pt --arena standard26 --seeds 10 --seed-base 40000 --workers 8
+python3 scripts/eval_arena_elo.py --bot gen6_search --checkpoint checkpoints/gen6_ppo.pt --arena standard26 --seeds 10 --seed-base 40000 --workers 8
+```
 
 ## Setup
 
@@ -59,7 +83,7 @@ When GPU compute is available, three architectural changes address the confirmed
 pip install -e ".[dev]"
 sudo apt-get install -y lua5.3 g++   # Lua bosses run in a lua5.3 subprocess; the C++ sim auto-compiles
 ./scripts/fetch_lua_bots.sh          # clones esparano/GalconModVault into external/ (gitignored)
-pytest -q tests/test_galcon.py       # 60 passed, 1 skipped (DirectML test skipped on Linux CPU)
+pytest -q tests/test_galcon.py       # full test suite
 ```
 
 ## Common Commands

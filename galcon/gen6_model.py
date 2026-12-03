@@ -1157,12 +1157,16 @@ class GalconGen6Agent:
         noredir_model: Optional[GalconGen6Transformer] = None,
         opening_swap_t: float = GEN6_OPENING_SWAP_T,
         hold_bias: float = 0.0,
+        midgame_hold_bias: float = 0.5,
         sel_threshold: float = 0.5,
+        redir_threshold: float = 0.75,
         device: str | torch.device = "cpu",
     ) -> None:
         self.device = torch.device(device)
         self.hold_bias = float(hold_bias)
+        self.midgame_hold_bias = float(midgame_hold_bias)
         self.sel_threshold = float(sel_threshold)
+        self.redir_threshold = float(redir_threshold)
         self._mirror_cache: Dict[Tuple[int, int, int, int], Tuple[int, bool, bool]] = {}
 
         if main_model is not None:
@@ -1209,6 +1213,49 @@ class GalconGen6Agent:
             return self.opening_model
         return self.main_model
 
+    def _effective_hold_bias(self, sim: GalconSim) -> float:
+        hb = self.hold_bias
+        if sim.allow_redirect and (float(sim.tick) * float(sim.tick_dt) >= self.opening_swap_t):
+            hb += self.midgame_hold_bias
+        return hb
+
+    def _decode_target_orders(
+        self,
+        sim: GalconSim,
+        enc: EncodedGen6State,
+        model: GalconGen6Transformer,
+        h: torch.Tensor,
+        g_emb: torch.Tensor,
+        target_slot: int,
+    ) -> List[Order]:
+        p_cnt = len(enc.planet_ids)
+        tn = enc.tok.shape[0]
+        sel_ex, legal_sel = compute_sel_extra(enc, target_slot)
+        if not np.any(legal_sel):
+            return []
+        pct_logits, sel_logits = model.decode_pct_and_sources(
+            h,
+            g_emb,
+            torch.tensor([target_slot], dtype=torch.long, device=self.device),
+            torch.from_numpy(sel_ex).unsqueeze(0).to(self.device),
+            torch.from_numpy(legal_sel).unsqueeze(0).to(self.device),
+        )
+        pct_bucket = int(torch.argmax(pct_logits[0]).item())
+        sel_probs = torch.sigmoid(sel_logits[0]).cpu().numpy()
+        thr = np.full(tn, self.sel_threshold, dtype=np.float32)
+        if sim.allow_redirect and tn > p_cnt:
+            thr[p_cnt:] = self.redir_threshold
+        sel_bits = legal_sel & (sel_probs >= thr)
+        if not np.any(sel_bits):
+            masked = np.where(legal_sel, sel_probs - thr, -1e9)
+            best_i = int(np.argmax(masked))
+            min_ok = 0.20 if best_i < p_cnt else max(0.20, self.redir_threshold * 0.70)
+            if sel_probs[best_i] >= min_ok:
+                sel_bits[best_i] = True
+            else:
+                return []
+        return decode_gen6_orders(sim, enc, target_slot, pct_bucket, sel_bits)
+
     @torch.inference_mode()
     def act(self, sim: GalconSim, player: int) -> List[Order]:
         if not any(p.owner == player for p in sim.planets.values()):
@@ -1230,34 +1277,448 @@ class GalconGen6Agent:
 
         h, g_emb = model.encode(tok_t, coords_t, ftgt_t, glob_t, tok_mask)
         act_logits, _, _ = model.decode_target_and_value(h, g_emb, tok_mask, p_mask)
-        if self.hold_bias != 0.0:
+        hb = self._effective_hold_bias(sim)
+        if hb != 0.0:
             act_logits = act_logits.clone()
-            act_logits[0, 0] += self.hold_bias
+            act_logits[0, 0] += hb
 
         act_idx = int(torch.argmax(act_logits[0]).item())
         if act_idx == 0:
             return []
-        target_slot = act_idx - 1
+        return self._decode_target_orders(sim, enc, model, h, g_emb, act_idx - 1)
 
-        sel_ex, legal_sel = compute_sel_extra(enc, target_slot)
-        if not np.any(legal_sel):
-            return []
-        pct_logits, sel_logits = model.decode_pct_and_sources(
-            h,
-            g_emb,
-            torch.tensor([target_slot], dtype=torch.long, device=self.device),
-            torch.from_numpy(sel_ex).unsqueeze(0).to(self.device),
-            torch.from_numpy(legal_sel).unsqueeze(0).to(self.device),
+
+def _orders_canonical_key(orders: Sequence[Order]) -> Tuple[Tuple[int, int, int, int], ...]:
+    items: List[Tuple[int, int, int, int]] = []
+    for o in orders:
+        if isinstance(o, SendOrder):
+            items.append((0, int(o.src_id), int(o.dst_id), int(o.percent)))
+        elif isinstance(o, RedirOrder):
+            items.append((1, int(o.fleet_id), int(o.dst_id), 0))
+    items.sort()
+    return tuple(items)
+
+
+def _combine_disjoint_orders(primary: Sequence[Order], secondary: Sequence[Order]) -> List[Order]:
+    used_planets = {o.src_id for o in primary if isinstance(o, SendOrder)}
+    used_fleets = {o.fleet_id for o in primary if isinstance(o, RedirOrder)}
+    combined = list(primary)
+    for o in secondary:
+        if isinstance(o, SendOrder) and o.src_id not in used_planets:
+            combined.append(o)
+            used_planets.add(o.src_id)
+        elif isinstance(o, RedirOrder) and o.fleet_id not in used_fleets:
+            combined.append(o)
+            used_fleets.add(o.fleet_id)
+    return combined
+
+
+def _make_t1_tactical_variant(sim: GalconSim, orders_t1: Sequence[Order]) -> List[Order]:
+    if not orders_t1:
+        return []
+    sends = [o for o in orders_t1 if isinstance(o, SendOrder)]
+    redirs = [o for o in orders_t1 if isinstance(o, RedirOrder)]
+    if sim.allow_redirect and sends and redirs:
+        return list(sends)
+    if sends:
+        pct = int(sends[0].percent)
+        alt_pct = max(20, (pct // 10) * 5) if pct >= 65 else min(100, pct + 30)
+        if alt_pct != pct:
+            return [
+                SendOrder(src_id=o.src_id, dst_id=o.dst_id, percent=alt_pct) if isinstance(o, SendOrder) else o
+                for o in orders_t1
+            ]
+    return []
+
+
+def _py_heuristic_fallback(sim: GalconSim, player: int) -> float:
+    opp = 2 if player == 1 else 1
+    ms = sim.total_ships(player)
+    es = sim.total_ships(opp)
+    mp = sim.total_production(player)
+    ep = sim.total_production(opp)
+    sa = (ms - es) / max(30.0, ms + es)
+    pa = (mp - ep) / max(40.0, mp + ep)
+    return float(max(-1.0, min(1.0, 0.5 * sa + 0.5 * pa)))
+
+
+def _make_tactical_candidates(sim: GalconSim, player: int) -> List[List[Order]]:
+    """Fast (<0.1ms) tactical rescue & high-ROI capture proposals evaluated strictly by C++ lookahead + WDL critic."""
+    opp = 2 if player == 1 else 1
+    my_p = [p for p in sim.planets.values() if p.owner == player]
+    if not my_p:
+        return []
+    inc_my: Dict[int, float] = {}
+    inc_en: Dict[int, float] = {}
+    for fl in sim.fleets.values():
+        if fl.owner == player:
+            inc_my[fl.target] = inc_my.get(fl.target, 0.0) + float(fl.ships)
+        elif fl.owner == opp:
+            inc_en[fl.target] = inc_en.get(fl.target, 0.0) + float(fl.ships)
+
+    out: List[List[Order]] = []
+    # 1. Threatened-planet rescue candidate
+    worst_p = None
+    worst_score = 0.0
+    for p in my_p:
+        deficit = inc_en.get(p.id, 0.0) - (float(p.ships) + inc_my.get(p.id, 0.0))
+        if deficit > 1.0:
+            sc = float(p.production) * (1.0 + min(3.0, deficit / 30.0))
+            if sc > worst_score:
+                worst_score = sc
+                worst_p = p
+    if worst_p is not None:
+        need = inc_en.get(worst_p.id, 0.0) - (float(worst_p.ships) + inc_my.get(worst_p.id, 0.0)) + 4.0
+        donors = [p for p in my_p if p.id != worst_p.id and p.ships >= 6.0 and inc_en.get(p.id, 0.0) < p.ships * 0.5]
+        donors.sort(key=lambda p: math.hypot(p.x - worst_p.x, p.y - worst_p.y))
+        ords: List[Order] = []
+        sent = 0.0
+        for d in donors[:4]:
+            if sent >= need:
+                break
+            avail = max(0.0, float(d.ships) - max(3.0, inc_en.get(d.id, 0.0)))
+            if avail < 3.0:
+                continue
+            pct = int(min(85, max(20, round((min(avail, need - sent) / max(1.0, float(d.ships))) * 20.0) * 5)))
+            ords.append(SendOrder(src_id=d.id, dst_id=worst_p.id, percent=pct))
+            sent += float(d.ships) * pct / 100.0
+        if ords:
+            out.append(ords)
+
+    # 2. High-ROI opportunistic capture / snipe candidate
+    best_tgt: Optional[Tuple[Any, float]] = None
+    best_roi = 0.0
+    speed = max(1.0, float(sim.fleet_speed))
+    for p in sim.planets.values():
+        if p.owner == player:
+            continue
+        my_in = inc_my.get(p.id, 0.0)
+        en_in = inc_en.get(p.id, 0.0)
+        eff_def = float(p.ships) + (en_in if p.owner == opp else -en_in * 0.5) - my_in
+        if eff_def < -2.0:
+            continue
+        nearest_d = min(math.hypot(m.x - p.x, m.y - p.y) for m in my_p)
+        eta = nearest_d / speed
+        cost = max(4.0, eff_def + (float(p.production) * eta / 50.0 if p.owner == opp else 0.0))
+        bonus = 1.45 if p.owner == opp else 1.0
+        roi = bonus * (float(p.production) + 10.0) / (cost + 6.0 * eta + 8.0)
+        if roi > best_roi:
+            best_roi = roi
+            best_tgt = (p, cost + 4.0)
+    if best_tgt is not None:
+        tp, need = best_tgt
+        donors = [p for p in my_p if p.ships >= 8.0 and inc_en.get(p.id, 0.0) < p.ships * 0.4]
+        donors.sort(key=lambda p: math.hypot(p.x - tp.x, p.y - tp.y))
+        ords = []
+        sent = 0.0
+        for d in donors[:3]:
+            if sent >= need:
+                break
+            avail = max(0.0, float(d.ships) - max(4.0, inc_en.get(d.id, 0.0)))
+            if avail < 4.0:
+                continue
+            pct = int(min(80, max(20, round((min(avail, need - sent) / max(1.0, float(d.ships))) * 20.0) * 5)))
+            ords.append(SendOrder(src_id=d.id, dst_id=tp.id, percent=pct))
+            sent += float(d.ships) * pct / 100.0
+        if sent >= need * 0.85 and ords:
+            out.append(ords)
+    return out
+
+
+class GalconGen6SearchAgent(GalconGen6Agent):
+    """Lightweight value-guided top-K 1-ply lookahead search over ``GalconGen6Transformer``.
+
+    Combines:
+    - Single batched ``B=2`` root pass (self policy + opponent reply prediction),
+    - Top-K target candidates plus ``HOLD``, 2-target disjoint multi-front composite, send/redirect variant,
+      and tactical rescue/snipe proposals,
+    - Zero-allocation native C++ ``FastGalconCppSim`` rollouts (``H`` ticks),
+    - Single batched neural WDL leaf evaluation blended with C++ lookahead heuristic (target <= 40 ms/tick).
+    """
+
+    def __init__(
+        self,
+        checkpoint_path: Optional[str | Path] = None,
+        *,
+        main_model: Optional[GalconGen6Transformer] = None,
+        opening_model: Optional[GalconGen6Transformer] = None,
+        noredir_model: Optional[GalconGen6Transformer] = None,
+        opening_swap_t: float = GEN6_OPENING_SWAP_T,
+        hold_bias: float = 0.0,
+        midgame_hold_bias: float = 0.5,
+        sel_threshold: float = 0.5,
+        redir_threshold: float = 0.75,
+        search_start_t: float = GEN6_OPENING_SWAP_T,
+        top_k: int = 4,
+        max_candidates: int = 6,
+        rollout_horizon: int = 10,
+        heur_horizon: int = 24,
+        val_weight: float = 0.85,
+        val_weight_open: float = 0.75,
+        prior_weight: float = 0.04,
+        multi_target_prior_penalty: float = 0.10,
+        enable_opp_reply: bool = True,
+        enable_multi_target: bool = True,
+        enable_t1_variant: bool = True,
+        enable_tactical_cands: bool = True,
+        conf_skip_prob: float = 1.0,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        super().__init__(
+            checkpoint_path=checkpoint_path,
+            main_model=main_model,
+            opening_model=opening_model,
+            noredir_model=noredir_model,
+            opening_swap_t=opening_swap_t,
+            hold_bias=hold_bias,
+            midgame_hold_bias=midgame_hold_bias,
+            sel_threshold=sel_threshold,
+            redir_threshold=redir_threshold,
+            device=device,
         )
-        pct_bucket = int(torch.argmax(pct_logits[0]).item())
-        sel_probs = torch.sigmoid(sel_logits[0]).cpu().numpy()
-        sel_bits = legal_sel & (sel_probs >= self.sel_threshold)
-        if not np.any(sel_bits):
-            # Fallback to single strongest legal source if action head strongly chose target
-            masked = np.where(legal_sel, sel_probs, -1.0)
-            best_i = int(np.argmax(masked))
-            if masked[best_i] >= 0.20:
-                sel_bits[best_i] = True
-            else:
+        self.search_start_t = float(search_start_t)
+        self.top_k = max(2, int(top_k))
+        self.max_candidates = max(2, int(max_candidates))
+        self.rollout_horizon = max(2, int(rollout_horizon))
+        self.heur_horizon = max(4, int(heur_horizon))
+        self.val_weight = float(val_weight)
+        self.val_weight_open = float(val_weight_open)
+        self.prior_weight = float(prior_weight)
+        self.multi_target_prior_penalty = float(multi_target_prior_penalty)
+        self.enable_opp_reply = bool(enable_opp_reply)
+        self.enable_multi_target = bool(enable_multi_target)
+        self.enable_t1_variant = bool(enable_t1_variant)
+        self.enable_tactical_cands = bool(enable_tactical_cands)
+        self.conf_skip_prob = float(conf_skip_prob)
+
+    def _value_model(self, sim: GalconSim) -> GalconGen6Transformer:
+        # Always evaluate leaves with main_model (or noredir_model when Redir-OFF); opening_model WDL is uncalibrated at t<10s.
+        if not sim.allow_redirect and self.noredir_model is not None:
+            return self.noredir_model
+        return self.main_model
+
+    def _encode_batch_encs(
+        self,
+        model: GalconGen6Transformer,
+        encs: Sequence[EncodedGen6State],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        B = len(encs)
+        p_cnt = len(encs[0].planet_ids)
+        max_t = max(int(e.tok.shape[0]) for e in encs)
+        tok = np.zeros((B, max_t, GEN6_TOKEN_DIM), dtype=np.float32)
+        coords = np.zeros((B, max_t, 2), dtype=np.float32)
+        ftgt = np.full((B, max_t), -1, dtype=np.int64)
+        tok_mask = np.zeros((B, max_t), dtype=np.bool_)
+        glob = np.empty((B, GEN6_GLOB_DIM), dtype=np.float32)
+        for i, e in enumerate(encs):
+            tn = int(e.tok.shape[0])
+            tok[i, :tn] = e.tok
+            coords[i, :tn] = e.coords
+            ftgt[i, :tn] = e.ftgt
+            tok_mask[i, :tn] = True
+            glob[i] = e.glob
+
+        tok_t = torch.from_numpy(tok).to(self.device)
+        coords_t = torch.from_numpy(coords).to(self.device)
+        ftgt_t = torch.from_numpy(ftgt).to(self.device)
+        glob_t = torch.from_numpy(glob).to(self.device)
+        tmask_t = torch.from_numpy(tok_mask).to(self.device)
+        pmask_t = torch.ones((B, p_cnt), dtype=torch.bool, device=self.device)
+        h, g_emb = model.encode(tok_t, coords_t, ftgt_t, glob_t, tmask_t)
+        act_logits, _, val = model.decode_target_and_value(h, g_emb, tmask_t, pmask_t)
+        return h, g_emb, act_logits, val
+
+    @torch.inference_mode()
+    def act(self, sim: GalconSim, player: int) -> List[Order]:
+        if float(sim.tick) * float(sim.tick_dt) < self.search_start_t:
+            return super().act(sim, player)
+        if not any(p.owner == player for p in sim.planets.values()):
+            return []
+        mx, my = self._get_mirror(sim, player)
+        enc = extract_gen6_state(sim, player, mirror_x=mx, mirror_y=my)
+        p_cnt = len(enc.planet_ids)
+        tn_my = enc.tok.shape[0]
+        if p_cnt == 0 or not np.any(enc.sel_mask):
+            return []
+
+        model = self.active_model(sim)
+        opp_player = 2 if player == 1 else 1
+        use_opp = self.enable_opp_reply and any(p.owner == opp_player for p in sim.planets.values())
+        opp_enc: Optional[EncodedGen6State] = None
+        if use_opp:
+            omx, omy = self._get_mirror(sim, opp_player)
+            opp_enc = extract_gen6_state(sim, opp_player, mirror_x=omx, mirror_y=omy)
+            if not np.any(opp_enc.sel_mask):
+                opp_enc = None
+                use_opp = False
+
+        if use_opp and opp_enc is not None:
+            h_all, g_all, act_all, _ = self._encode_batch_encs(model, [enc, opp_enc])
+            h_my = h_all[0:1, :tn_my]
+            g_my = g_all[0:1]
+            my_logits = act_all[0].clone()
+            h_opp = h_all[1:2, : opp_enc.tok.shape[0]]
+            g_opp = g_all[1:2]
+            opp_logits = act_all[1].clone()
+        else:
+            h_all, g_all, act_all, _ = self._encode_batch_encs(model, [enc])
+            h_my = h_all
+            g_my = g_all
+            my_logits = act_all[0].clone()
+            h_opp = g_opp = opp_logits = None
+
+        hb = self._effective_hold_bias(sim)
+        if hb != 0.0:
+            my_logits[0] += hb
+            if opp_logits is not None:
+                opp_logits[0] += hb
+
+        log_probs = F.log_softmax(my_logits, dim=-1)
+        probs = log_probs.exp()
+        top_vals, top_idxs = torch.topk(my_logits, k=min(self.top_k + 1, int(my_logits.shape[0])))
+
+        # Optional high-confidence fast path
+        top1_idx = int(top_idxs[0].item())
+        if self.conf_skip_prob < 1.0 and float(probs[top1_idx].item()) >= self.conf_skip_prob:
+            if top1_idx == 0:
                 return []
-        return decode_gen6_orders(sim, enc, target_slot, pct_bucket, sel_bits)
+            return self._decode_target_orders(sim, enc, model, h_my, g_my, top1_idx - 1)
+
+        # Decode predicted opponent tick-0 reply
+        opp_orders: List[Order] = []
+        if use_opp and opp_enc is not None and opp_logits is not None and h_opp is not None and g_opp is not None:
+            o_idx = int(torch.argmax(opp_logits).item())
+            if o_idx > 0:
+                opp_orders = self._decode_target_orders(sim, opp_enc, model, h_opp, g_opp, o_idx - 1)
+
+        # Build deduplicated candidate list: top-K targets + guaranteed HOLD + optional multi-target, t1 variant, & tactical
+        cands_by_key: Dict[Tuple[Tuple[int, int, int, int], ...], Tuple[List[Order], float]] = {}
+
+        def _add_cand(orders: List[Order], lp: float) -> None:
+            key = _orders_canonical_key(orders)
+            prev = cands_by_key.get(key)
+            if prev is None or lp > prev[1]:
+                cands_by_key[key] = (orders, lp)
+
+        # Always evaluate HOLD as a safe no-blunder baseline
+        hold_lp = float(log_probs[0].item())
+        _add_cand([], hold_lp)
+
+        non_hold_decoded: List[Tuple[int, List[Order], float]] = []
+        for rank in range(len(top_idxs)):
+            a_idx = int(top_idxs[rank].item())
+            lp = float(log_probs[a_idx].item())
+            if a_idx == 0:
+                _add_cand([], lp)
+                continue
+            orders = self._decode_target_orders(sim, enc, model, h_my, g_my, a_idx - 1)
+            if orders:
+                _add_cand(orders, lp)
+                non_hold_decoded.append((a_idx - 1, orders, lp))
+            if len(non_hold_decoded) >= self.top_k:
+                break
+
+        # Multi-front 2-target composite (breaks 1-target/tick ceiling with disjoint sources)
+        if self.enable_multi_target and len(non_hold_decoded) >= 2:
+            _, o1, lp1 = non_hold_decoded[0]
+            _, o2, lp2 = non_hold_decoded[1]
+            comp = _combine_disjoint_orders(o1, o2)
+            if len(comp) > len(o1):
+                _add_cand(comp, max(lp1, lp2) - self.multi_target_prior_penalty)
+
+        # Tactical variant of top-1 target (send-only without redirect, or alternative send %)
+        if self.enable_t1_variant and len(non_hold_decoded) >= 1:
+            _, o1, lp1 = non_hold_decoded[0]
+            var = _make_t1_tactical_variant(sim, o1)
+            if var:
+                _add_cand(var, lp1 - 0.15)
+
+        # Fast rescue / high-ROI capture proposals judged strictly by exact C++ lookahead + WDL critic
+        if self.enable_tactical_cands:
+            top_lp = float(log_probs[top1_idx].item())
+            for tact_orders in _make_tactical_candidates(sim, player):
+                _add_cand(tact_orders, top_lp - 0.30)
+
+        # Order by prior descending and cap at max_candidates (always preserving HOLD)
+        ordered = sorted(cands_by_key.values(), key=lambda kv: -kv[1])
+        if len(ordered) > self.max_candidates:
+            kept = ordered[: self.max_candidates]
+            if not any(len(o) == 0 for o, _ in kept):
+                kept[-1] = ([], hold_lp)
+            ordered = kept
+
+        if len(ordered) <= 1:
+            return ordered[0][0] if ordered else []
+
+        # Roll out all candidates H ticks forward in FastGalconCppSim (with clean Python fallback)
+        from galcon.fast_sim_cpp import FastGalconCppSim
+
+        leaf_encs: List[EncodedGen6State] = []
+        leaf_heur: List[float] = []
+        leaf_cand_idx: List[int] = []
+        terminal_scores: Dict[int, float] = {}
+
+        if FastGalconCppSim.can_represent(sim):
+            root_cpp = FastGalconCppSim.from_sim(sim)
+            work_cpp = root_cpp.clone()
+            try:
+                for ci, (cand_orders, _) in enumerate(ordered):
+                    work_cpp.copy_from(root_cpp)
+                    work_cpp.step({player: cand_orders, opp_player: opp_orders})
+                    if self.rollout_horizon > 1:
+                        work_cpp.step_n_ticks(self.rollout_horizon - 1)
+                    meta = work_cpp._read_meta()
+                    done = bool(meta[1])
+                    winner = int(meta[2])
+                    if done:
+                        if winner == player:
+                            terminal_scores[ci] = 2.0
+                        elif winner == 0:
+                            terminal_scores[ci] = 0.0
+                        else:
+                            terminal_scores[ci] = -2.0
+                    else:
+                        h_sc = work_cpp.evaluate_heuristic(player, horizon=self.heur_horizon)
+                        leaf_sim = work_cpp.to_summary_sim()
+                        leaf_encs.append(extract_gen6_state(leaf_sim, player, mirror_x=mx, mirror_y=my))
+                        leaf_heur.append(h_sc)
+                        leaf_cand_idx.append(ci)
+            finally:
+                work_cpp.close()
+                root_cpp.close()
+        else:
+            for ci, (cand_orders, _) in enumerate(ordered):
+                wsim = sim.clone()
+                wsim.step({player: cand_orders, opp_player: opp_orders})
+                for _ in range(self.rollout_horizon - 1):
+                    if wsim.done or wsim.tick >= wsim.max_ticks:
+                        break
+                    wsim.step({})
+                if wsim.done:
+                    w = wsim.winner()
+                    terminal_scores[ci] = 2.0 if w == player else (0.0 if w == 0 else -2.0)
+                else:
+                    leaf_encs.append(extract_gen6_state(wsim, player, mirror_x=mx, mirror_y=my))
+                    leaf_heur.append(_py_heuristic_fallback(wsim, player))
+                    leaf_cand_idx.append(ci)
+
+        # Single batched neural WDL leaf evaluation across all non-terminal branches
+        val_by_ci: Dict[int, float] = dict(terminal_scores)
+        if leaf_encs:
+            val_model = self._value_model(sim)
+            match_t = float(sim.tick) * float(sim.tick_dt)
+            vw = self.val_weight_open if (sim.allow_redirect and match_t < self.opening_swap_t) else self.val_weight
+            _, _, _, leaf_vals = self._encode_batch_encs(val_model, leaf_encs)
+            v_np = leaf_vals.detach().cpu().numpy()
+            for j, ci in enumerate(leaf_cand_idx):
+                val_by_ci[ci] = vw * float(v_np[j]) + (1.0 - vw) * float(leaf_heur[j])
+
+        best_lp = max(lp for _, lp in ordered)
+        best_ci = 0
+        best_score = -1e9
+        for ci, (_, lp) in enumerate(ordered):
+            sc = val_by_ci[ci] + self.prior_weight * (lp - best_lp)
+            if sc > best_score:
+                best_score = sc
+                best_ci = ci
+        return ordered[best_ci][0]

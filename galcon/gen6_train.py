@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import copy
 import math
+import multiprocessing
 import os
 import random
 import sys
@@ -55,6 +56,26 @@ from galcon.sim import GalconSim, Order, Planet, RedirOrder, SendOrder, generate
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ARENA_ROOT = REPO_ROOT / "external" / "galcon-bot-arena"
+
+
+def _resolve_device(device: str | torch.device = "auto") -> torch.device:
+    if isinstance(device, torch.device):
+        dev = device
+    elif str(device).lower() == "auto":
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        dev = torch.device(str(device))
+    if dev.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    return dev
+
+
+def _mp_context_for_workers() -> Optional[Any]:
+    # Forking after CUDA initialization can deadlock worker processes; use spawn when CUDA is active.
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        return multiprocessing.get_context("spawn")
+    return None
 
 
 def _ensure_arena_path(arena_root: Path = DEFAULT_ARENA_ROOT) -> bool:
@@ -148,6 +169,10 @@ def _load_sparring_bot(spec: str, arena_root: Path = DEFAULT_ARENA_ROOT):
         bot = _FnWrap()
     elif spec.startswith("gen6:"):
         bot = GalconGen6Agent(spec[5:])
+    elif spec.startswith("gen6_search:"):
+        from galcon.gen6_model import GalconGen6SearchAgent
+
+        bot = GalconGen6SearchAgent(spec[12:])
     else:
         raise ValueError(f"Unknown sparring bot spec: {spec!r}")
     _BOT_POOL_CACHE[spec] = bot
@@ -427,9 +452,13 @@ def collect_bc_dataset(
             "ours:w30_pure_std",
             "arena:hivemind",
         ]
-        if student:
+        if student or oracle_spec != "arena:waffleopt":
             opps_on = ["arena:waffleopt", "arena:waffle", "arena:sparkyn", "arena:counter", "arena:sparky", "arena:hivemind"]
-        opps_16 = ["arena:waffleopt", "arena:waffle", "arena:sparkyn", "arena:counter", "ours:w30_pure", "arena:hivemind"] if student else ["arena:waffle", "arena:sparkyn", "arena:counter", "ours:w30_pure", "arena:hivemind"]
+        opps_16 = (
+            ["arena:waffleopt", "arena:waffle", "arena:sparkyn", "arena:counter", "ours:w30_pure", "arena:hivemind"]
+            if (student or oracle_spec != "arena:waffleopt")
+            else ["arena:waffle", "arena:sparkyn", "arena:counter", "ours:w30_pure", "arena:hivemind"]
+        )
         opps_off = ["arena:sparkyn", "arena:waffle", "arena:waffleopt", "ours:w30_pure"] if student else ["arena:sparkyn", "arena:waffle", "ours:w30_pure"]
     else:
         opps_on = ["ours:w24_pure", "ours:easy"]
@@ -678,15 +707,21 @@ def _train_bc_phase(
     lr: float,
     tag: str,
     seed: int = 42,
+    device: str | torch.device = "cpu",
     on_best: Optional[Any] = None,
 ) -> Dict[str, float]:
-    torch.set_num_threads(max(1, os.cpu_count() or 2))
+    dev = _resolve_device(device)
+    if dev.type == "cpu":
+        torch.set_num_threads(max(1, os.cpu_count() or 2))
+    model.to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.1)
     rng = random.Random(seed)
     best_val = 1e9
-    best_sd = copy.deepcopy(model.state_dict())
+    best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     last_metrics: Dict[str, float] = {}
+    zero = torch.tensor(0.0, device=dev)
+    non_block = dev.type == "cuda"
 
     lengths = ds.p_cnt.astype(np.int32) + ds.f_cnt.astype(np.int32)
     # Inverse-frequency WDL class weights to compensate for subsampled loser trajectories
@@ -697,7 +732,7 @@ def _train_bc_phase(
     if np.any(present):
         mean_c = counts[present].mean()
         w_arr[present] = np.clip(mean_c / counts[present], 0.25, 4.0).astype(np.float32)
-    wdl_weight = torch.from_numpy(w_arr)
+    wdl_weight = torch.from_numpy(w_arr).to(dev)
 
     val_batches = _make_length_bucketed_batches(val_indices, lengths, batch_size, random.Random(seed + 999))
 
@@ -709,7 +744,7 @@ def _train_bc_phase(
         n_batches = 0
 
         for b_idxs in batches:
-            b = ds.collate(b_idxs)
+            b = {k: v.to(dev, non_blocking=non_block) for k, v in ds.collate(b_idxs).items()}
             h, g = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
             act_logits, wdl_logits, _ = model.decode_target_and_value(h, g, b["tok_mask"], b["planet_mask"])
 
@@ -724,19 +759,19 @@ def _train_bc_phase(
                         h[active_m], g[active_m], tslot, b["sel_ex"][active_m], b["legal_s"][active_m]
                     )
                     pct_m = b["has_pct"][active_m]
-                    loss_pct = F.cross_entropy(pct_logits[pct_m], b["pct_bucket"][active_m][pct_m]) if pct_m.any() else torch.tensor(0.0)
+                    loss_pct = F.cross_entropy(pct_logits[pct_m], b["pct_bucket"][active_m][pct_m]) if pct_m.any() else zero
                     lm = b["legal_s"][active_m]
                     if lm.any():
                         loss_sel = F.binary_cross_entropy_with_logits(sel_logits[lm], b["sel_t"][active_m][lm])
                     else:
-                        loss_sel = torch.tensor(0.0)
+                        loss_sel = zero
                 else:
-                    loss_pct = torch.tensor(0.0)
-                    loss_sel = torch.tensor(0.0)
+                    loss_pct = zero
+                    loss_sel = zero
             else:
-                loss_tgt = torch.tensor(0.0)
-                loss_pct = torch.tensor(0.0)
-                loss_sel = torch.tensor(0.0)
+                loss_tgt = zero
+                loss_pct = zero
+                loss_sel = zero
 
             loss = loss_tgt + 0.35 * loss_pct + 2.0 * loss_sel + 0.5 * loss_wdl
             opt.zero_grad()
@@ -757,7 +792,7 @@ def _train_bc_phase(
         val_loss = val_acc = val_cnt = val_sel_sum = val_sel_n = 0.0
         with torch.inference_mode():
             for b_idxs in val_batches:
-                b = ds.collate(b_idxs)
+                b = {k: v.to(dev, non_blocking=non_block) for k, v in ds.collate(b_idxs).items()}
                 h, g = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
                 act_logits, wdl_logits, _ = model.decode_target_and_value(h, g, b["tok_mask"], b["planet_mask"])
                 lw = F.cross_entropy(wdl_logits, b["wdl"], weight=wdl_weight)
@@ -772,11 +807,11 @@ def _train_bc_phase(
                         tslot = (b["act_idx"][am] - 1).clamp(min=0)
                         _, sl = model.decode_pct_and_sources(h[am], g[am], tslot, b["sel_ex"][am], b["legal_s"][am])
                         lm = b["legal_s"][am]
-                        ls = F.binary_cross_entropy_with_logits(sl[lm], b["sel_t"][am][lm]) if lm.any() else torch.tensor(0.0)
+                        ls = F.binary_cross_entropy_with_logits(sl[lm], b["sel_t"][am][lm]) if lm.any() else zero
                         val_sel_sum += float(ls.item())
                         val_sel_n += 1.0
                     else:
-                        ls = torch.tensor(0.0)
+                        ls = zero
                     val_loss += float((lt + 2.0 * ls + 0.5 * lw).item()) * len(b["wdl"])
                 else:
                     val_loss += float((0.5 * lw).item()) * len(b["wdl"])
@@ -792,7 +827,7 @@ def _train_bc_phase(
         }
         if val_loss < best_val:
             best_val = val_loss
-            best_sd = copy.deepcopy(model.state_dict())
+            best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             if on_best is not None:
                 on_best(model, last_metrics)
         print(
@@ -820,9 +855,11 @@ def train_bc(
     batch_size: int = 64,
     lr: float = 1.5e-3,
     seed: int = 42,
+    device: str | torch.device = "auto",
 ) -> Path:
     """Train (or warm-start DAgger fine-tune) Gen 6 main network + dedicated opening specialist (``tick < 40``)."""
     torch.manual_seed(seed)
+    dev = _resolve_device(device)
     ds = _PackedGen6Dataset(data_path)
     perm = list(range(ds.n))
     random.Random(seed).shuffle(perm)
@@ -831,7 +868,7 @@ def train_bc(
     va_all = perm[split:]
 
     if init_ckpt:
-        main_model, prev_open, _, _ = load_gen6_checkpoint(init_ckpt, device="cpu")
+        main_model, prev_open, prev_noredir, _, _ = load_gen6_bundle(init_ckpt, device="cpu")
         n_layers = main_model.n_layers
         d_model = main_model.d_model
     else:
@@ -839,8 +876,9 @@ def train_bc(
             d_model=d_model, n_heads=n_heads, n_layers=n_layers, dim_ff=dim_ff, dropout=0.05
         )
         prev_open = None
+        prev_noredir = None
     n_params = sum(p.numel() for p in main_model.parameters())
-    print(f"[gen6 train_bc] {ds.n:,} samples | L={n_layers} D={d_model} ({n_params:,} params)", flush=True)
+    print(f"[gen6 train_bc] {ds.n:,} samples | L={n_layers} D={d_model} ({n_params:,} params) | device={dev}", flush=True)
 
     stage_name = "dagger" if init_ckpt else "bc"
     m_main_best: Dict[str, float] = {}
@@ -852,12 +890,13 @@ def train_bc(
             out_path,
             m,
             opening_model=prev_open,
+            noredir_model=prev_noredir,
             opening_swap_t=GEN6_OPENING_SWAP_T,
             meta={"stage": stage_name, "main_metrics": dict(m_main_best), "samples": ds.n},
         )
 
     m_main = _train_bc_phase(
-        main_model, ds, tr_all, va_all, epochs=epochs, batch_size=batch_size, lr=lr, tag="main", seed=seed, on_best=_save_main_cb
+        main_model, ds, tr_all, va_all, epochs=epochs, batch_size=batch_size, lr=lr, tag="main", seed=seed, device=dev, on_best=_save_main_cb
     )
 
     # Fine-tune dedicated opening specialist on tick < 40 (t < 10.0s)
@@ -874,6 +913,7 @@ def train_bc(
                 out_path,
                 main_model,
                 opening_model=om,
+                noredir_model=prev_noredir,
                 opening_swap_t=GEN6_OPENING_SWAP_T,
                 meta={"stage": stage_name, "main_metrics": dict(m_main_best or m_main), "open_metrics": dict(met), "samples": ds.n},
             )
@@ -888,6 +928,7 @@ def train_bc(
             lr=lr * 0.35,
             tag="open",
             seed=seed + 1,
+            device=dev,
             on_best=_save_open_cb,
         )
 
@@ -898,6 +939,7 @@ def train_bc(
         out_path,
         main_model,
         opening_model=opening_model,
+        noredir_model=prev_noredir,
         opening_swap_t=GEN6_OPENING_SWAP_T,
         meta={"stage": stage_name, "main_metrics": m_main, "open_metrics": m_open, "samples": ds.n},
     )
@@ -1064,6 +1106,7 @@ def _ppo_rollout_worker(task: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dic
                     "val": val,
                     "reward": step_r,
                     "is_open": is_open,
+                    "opp_spec": opp_spec,
                 }
             )
 
@@ -1170,17 +1213,35 @@ def _ppo_update_model(
     kl_coef: float = 0.03,
     ent_coef: float = 0.0015,
     temperature: float = 0.75,
+    device: Optional[str | torch.device] = None,
 ) -> Dict[str, float]:
     if len(samples) < 16:
         return {"n": len(samples), "pol": 0.0, "kl": 0.0, "clip": 0.0}
-    torch.set_num_threads(max(1, os.cpu_count() or 2))
+    dev = _resolve_device(device) if device is not None else next(model.parameters()).device
+    if dev.type == "cpu":
+        torch.set_num_threads(max(1, os.cpu_count() or 2))
+    non_block = dev.type == "cuda"
     model.train()
     ref_model.eval()
-    advs = np.array([s["adv"] for s in samples], dtype=np.float32)
-    adv_mean = float(advs.mean())
-    adv_std = float(advs.std()) + 1e-6
-    for s in samples:
-        s["adv"] = (float(s["adv"]) - adv_mean) / adv_std
+
+    # Opponent-stratified advantage centering prevents strong opponents (e.g. wafflenn_main) from
+    # assigning uniform negative advantage to good moves across mixed-skill sparring batches.
+    raw_advs = np.array([float(s["adv"]) for s in samples], dtype=np.float32)
+    by_opp_idx: Dict[str, List[int]] = {}
+    for idx, s in enumerate(samples):
+        by_opp_idx.setdefault(str(s.get("opp_spec", "")), []).append(idx)
+    centered = raw_advs.copy()
+    global_mean = float(raw_advs.mean())
+    for idxs in by_opp_idx.values():
+        if len(idxs) >= 32:
+            arr_i = np.asarray(idxs, dtype=np.int64)
+            centered[arr_i] = raw_advs[arr_i] - float(raw_advs[arr_i].mean())
+        else:
+            arr_i = np.asarray(idxs, dtype=np.int64)
+            centered[arr_i] = raw_advs[arr_i] - global_mean
+    adv_std = float(centered.std()) + 1e-6
+    for idx, s in enumerate(samples):
+        s["adv"] = float(centered[idx] / adv_std)
 
     lengths = np.array([int(s["p_cnt"]) + int(s["f_cnt"]) for s in samples], dtype=np.int32)
     all_idx = list(range(len(samples)))
@@ -1189,13 +1250,13 @@ def _ppo_update_model(
     n_b = 0
     inv_t = 1.0 / max(0.1, float(temperature))
 
-    for _ in range(ppo_epochs):
+    for _ in range(max(1, int(ppo_epochs))):
         batches = _make_length_bucketed_batches(all_idx, lengths, batch_size, rng)
         for b_idxs in batches:
             if len(b_idxs) < 4:
                 continue
             chunk = [samples[i] for i in b_idxs]
-            b = _collate_ppo_batch(chunk)
+            b = {k: v.to(dev, non_blocking=non_block) for k, v in _collate_ppo_batch(chunk).items()}
             h, g = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
             act_logits, wdl_logits, _ = model.decode_target_and_value(h, g, b["tok_mask"], b["planet_mask"])
             with torch.inference_mode():
@@ -1338,7 +1399,7 @@ def _run_ppo_greedy_eval(
     eval_seed_base: int = 35000,
     noredir_only: bool = False,
 ) -> Tuple[float, str]:
-    """Evaluate a PPO checkpoint deterministically on a fixed 24-game validation panel."""
+    """Evaluate a PPO checkpoint deterministically on a fixed multi-mode validation panel."""
     eps: List[Dict[str, Any]] = []
     if has_arena and noredir_only:
         specs = [
@@ -1348,14 +1409,15 @@ def _run_ppo_greedy_eval(
             ("arena:sparkyn", 26, 618.0, 412.0, False, "spkn", [0, 1, 2]),
         ]
     elif has_arena:
-        # 20 standard26 Redir-ON (sparkyn, waffle, waffleopt, counter x 2-3 seeds) + 2 Redir-OFF + 2 standard16
+        # 40 balanced games: 32 standard26 Redir-ON (waffleopt/waffle/sparkyn/counter/hivemind) + 8 standard16 Redir-ON
         specs = [
-            ("arena:sparkyn", 26, 618.0, 412.0, True, "spk26", [0, 1]),
-            ("arena:waffle", 26, 618.0, 412.0, True, "waf26", [0, 1, 2]),
-            ("arena:waffleopt", 26, 618.0, 412.0, True, "opt26", [0, 1, 2]),
-            ("arena:counter", 26, 618.0, 412.0, True, "cnt26", [0, 1]),
-            ("arena:waffleopt", 26, 618.0, 412.0, False, "nr26", [10]),
-            ("arena:waffle", 16, 480.0, 320.0, True, "s16", [20]),
+            ("arena:waffleopt", 26, 618.0, 412.0, True, "opt26", [0, 1, 2, 3]),
+            ("arena:waffle", 26, 618.0, 412.0, True, "waf26", [0, 1, 2, 3]),
+            ("arena:sparkyn", 26, 618.0, 412.0, True, "spk26", [0, 1, 2]),
+            ("arena:counter", 26, 618.0, 412.0, True, "cnt26", [0, 1, 2]),
+            ("arena:hivemind", 26, 618.0, 412.0, True, "hiv26", [0, 1]),
+            ("arena:waffle", 16, 480.0, 320.0, True, "waf16", [20, 21]),
+            ("arena:waffleopt", 16, 480.0, 320.0, True, "opt16", [20, 21]),
         ]
     else:
         specs = [("ours:w30_pure_std", 26, 618.0, 412.0, not noredir_only, "w30", [0, 1, 2])]
@@ -1384,7 +1446,7 @@ def _run_ppo_greedy_eval(
     if n_w <= 1:
         outs = [_ppo_greedy_eval_worker(tk) for tk in tasks]
     else:
-        with ProcessPoolExecutor(max_workers=n_w) as ex:
+        with ProcessPoolExecutor(max_workers=n_w, mp_context=_mp_context_for_workers()) as ex:
             outs = [f.result() for f in as_completed([ex.submit(_ppo_greedy_eval_worker, tk) for tk in tasks])]
     for r in outs:
         tw += r["w"]; td += r["d"]; tl += r["l"]
@@ -1404,17 +1466,22 @@ def train_ppo(
     iters: int = 8,
     episodes_per_iter: int = 32,
     workers: int = 2,
-    lr: float = 5.0e-5,
-    kl_coef: float = 0.08,
+    lr: float = 3.5e-5,
+    open_lr_scale: float = 0.0,
+    ppo_epochs: int = 1,
+    batch_size: int = 64,
+    kl_coef: float = 0.12,
     temperature: float = 0.60,
     noredir_frac: float = 0.15,
-    s16_frac: float = 0.10,
+    s16_frac: float = 0.15,
     opponents: Optional[Sequence[str]] = None,
     seed_base: int = 70000,
     eval_seed_base: int = 35000,
     arena_root: Path = DEFAULT_ARENA_ROOT,
+    device: str | torch.device = "auto",
 ) -> Path:
     """Run Stage 2 Teacher-Free League Self-Play + Arena Sparring PPO with deterministic greedy eval gating."""
+    dev = _resolve_device(device)
     main_model, open_model, noredir_model, swap_t, meta = load_gen6_bundle(init_ckpt, device="cpu")
     noredir_only = float(noredir_frac) >= 0.90
     if noredir_only:
@@ -1432,8 +1499,20 @@ def train_ppo(
         ref_main = copy.deepcopy(main_model).eval()
         ref_open = copy.deepcopy(open_model).eval() if open_model is not None else None
 
+    main_model.to(dev)
+    ref_main.to(dev)
+    train_open = (open_model is not None) and (float(open_lr_scale) > 0.0)
+    if train_open and open_model is not None:
+        open_model.to(dev)
+        if ref_open is not None:
+            ref_open.to(dev)
+
     opt_main = torch.optim.AdamW(main_model.parameters(), lr=lr, weight_decay=1e-4)
-    opt_open = torch.optim.AdamW(open_model.parameters(), lr=lr, weight_decay=1e-4) if open_model is not None else None
+    opt_open = (
+        torch.optim.AdamW(open_model.parameters(), lr=lr * float(open_lr_scale), weight_decay=1e-4)
+        if (train_open and open_model is not None)
+        else None
+    )
 
     work_dir = Path("outputs/gen6_ppo_tmp")
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -1455,7 +1534,11 @@ def train_ppo(
     best_eval, eval0_str = _run_ppo_greedy_eval(
         cur_ckpt, workers=workers, has_arena=has_arena, arena_root=arena_root, eval_seed_base=eval_seed_base, noredir_only=noredir_only
     )
-    print(f"[gen6 ppo  0/{iters}] INIT greedy_eval={eval0_str} ({time.perf_counter()-t_e0:.1f}s)", flush=True)
+    print(
+        f"[gen6 ppo  0/{iters}] device={dev} open_lr_scale={open_lr_scale:.2f} ppo_ep={ppo_epochs} "
+        f"| INIT greedy_eval={eval0_str} ({time.perf_counter()-t_e0:.1f}s)",
+        flush=True,
+    )
     save_gen6_checkpoint(
         out_p,
         main_model,
@@ -1541,7 +1624,7 @@ def train_ppo(
                     acc = by_opp.setdefault(k_o, [0, 0, 0])
                     acc[0] += v_o[0]; acc[1] += v_o[1]; acc[2] += v_o[2]
         else:
-            with ProcessPoolExecutor(max_workers=n_w) as ex:
+            with ProcessPoolExecutor(max_workers=n_w, mp_context=_mp_context_for_workers()) as ex:
                 for tr, st in [f.result() for f in as_completed([ex.submit(_ppo_rollout_worker, tk) for tk in tasks])]:
                     all_tr.extend(tr)
                     tot_w += st["wins"]
@@ -1555,10 +1638,30 @@ def train_ppo(
 
         main_tr = [s for s in all_tr if s["is_open"] == 0]
         open_tr = [s for s in all_tr if s["is_open"] == 1]
-        um = _ppo_update_model(main_model, ref_main, opt_main, main_tr, kl_coef=kl_coef, temperature=temperature)
+        um = _ppo_update_model(
+            main_model,
+            ref_main,
+            opt_main,
+            main_tr,
+            ppo_epochs=ppo_epochs,
+            batch_size=batch_size,
+            kl_coef=kl_coef,
+            temperature=temperature,
+            device=dev,
+        )
         uo = (
-            _ppo_update_model(open_model, ref_open, opt_open, open_tr, kl_coef=kl_coef, temperature=temperature)
-            if (open_model is not None and ref_open is not None and opt_open is not None)
+            _ppo_update_model(
+                open_model,
+                ref_open,
+                opt_open,
+                open_tr,
+                ppo_epochs=ppo_epochs,
+                batch_size=batch_size,
+                kl_coef=kl_coef * 1.5,
+                temperature=temperature,
+                device=dev,
+            )
+            if (train_open and open_model is not None and ref_open is not None and opt_open is not None)
             else {"n": 0, "kl": 0.0, "clip": 0.0}
         )
 
@@ -1642,23 +1745,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c_bc.add_argument("--batch-size", type=int, default=128)
     c_bc.add_argument("--lr", type=float, default=1.5e-3)
     c_bc.add_argument("--seed", type=int, default=42)
+    c_bc.add_argument("--device", default="auto", help="Training device: auto, cpu, or cuda.")
 
     c_ppo = sub.add_parser("train_ppo", help="Run Stage 2 League Self-Play + Arena Sparring PPO.")
     c_ppo.add_argument("--init", required=True)
     c_ppo.add_argument("--ref-ckpt", default="", help="Optional KL reference checkpoint (defaults to --init).")
     c_ppo.add_argument("--out", default="checkpoints/galcon_gen6_pure.pt")
     c_ppo.add_argument("--iters", type=int, default=8)
-    c_ppo.add_argument("--episodes", type=int, default=28)
+    c_ppo.add_argument("--episodes", type=int, default=32)
     c_ppo.add_argument("--workers", type=int, default=2)
-    c_ppo.add_argument("--lr", type=float, default=5.0e-5)
-    c_ppo.add_argument("--kl-coef", type=float, default=0.08)
+    c_ppo.add_argument("--lr", type=float, default=3.5e-5)
+    c_ppo.add_argument("--open-lr-scale", type=float, default=0.0, help="Opening net LR multiplier (0.0 freezes opening net).")
+    c_ppo.add_argument("--ppo-epochs", type=int, default=1)
+    c_ppo.add_argument("--batch-size", type=int, default=64)
+    c_ppo.add_argument("--kl-coef", type=float, default=0.12)
     c_ppo.add_argument("--temperature", type=float, default=0.60)
     c_ppo.add_argument("--noredir-frac", type=float, default=0.15)
-    c_ppo.add_argument("--s16-frac", type=float, default=0.10)
+    c_ppo.add_argument("--s16-frac", type=float, default=0.15)
     c_ppo.add_argument("--opponents", default="", help="Comma-separated sparring opponents (e.g. sparkyn,waffle,waffleopt,hivemind,wafflenn_main).")
     c_ppo.add_argument("--seed-base", type=int, default=70000)
     c_ppo.add_argument("--eval-seed-base", type=int, default=35000)
     c_ppo.add_argument("--arena-root", default=str(DEFAULT_ARENA_ROOT))
+    c_ppo.add_argument("--device", default="auto", help="Training device: auto, cpu, or cuda.")
 
     args = ap.parse_args(argv)
     if args.cmd == "collect":
@@ -1687,6 +1795,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             batch_size=args.batch_size,
             lr=args.lr,
             seed=args.seed,
+            device=args.device,
         )
     elif args.cmd == "train_ppo":
         opps = [o.strip() for o in args.opponents.split(",") if o.strip()] if args.opponents else None
@@ -1698,6 +1807,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             episodes_per_iter=args.episodes,
             workers=args.workers,
             lr=args.lr,
+            open_lr_scale=args.open_lr_scale,
+            ppo_epochs=args.ppo_epochs,
+            batch_size=args.batch_size,
             kl_coef=args.kl_coef,
             temperature=args.temperature,
             noredir_frac=args.noredir_frac,
@@ -1706,6 +1818,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             seed_base=args.seed_base,
             eval_seed_base=args.eval_seed_base,
             arena_root=Path(args.arena_root),
+            device=args.device,
         )
     return 0
 
