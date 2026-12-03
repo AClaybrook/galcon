@@ -49,32 +49,32 @@ Across 33 training and search waves (full wave-by-wave log, 3,976-game tables, a
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/AClaybrook/galcon/blob/main/notebooks/train_gen6_colab.ipynb)
 
-Gen 6 (`galcon/gen6_model.py`, `galcon/gen6_train.py`) introduces joint Planet+Fleet relational self-attention (`L=3, D=128, H=4, ff=256`, ~821k params/net) with C99 reverse-Dijkstra multi-hop reachability, coordinated target-first `/SEND` + `/REDIR` decoding, a dedicated Redir-OFF specialist slot, and a lightweight `FastGalconCppSim` 1-ply value-guided lookahead wrapper (`gen6_search`).
+Gen 6 (`galcon/gen6_model.py`, `galcon/gen6_train.py`) introduces joint Planet+Fleet relational self-attention (`L=3, D=128, H=4, ff=256`, ~821k params/net; scalable to Gen 6.5 `L=5, D=192, H=6, ff=384`, 2.58M params/net) with C99 reverse-Dijkstra multi-hop reachability, coordinated target-first `/SEND` + `/REDIR` decoding, a dedicated Redir-OFF specialist slot, and a lightweight `FastGalconCppSim` 1-ply value-guided lookahead wrapper (`gen6_search`).
 
 Held-out calibrated Elo benchmarks (`scripts/eval_arena_elo.py` vs. `esparano/galcon-bot-arena`, `seed_base=40000` / `50000`):
 
-| Mode | `standard26` Redir-ON | `standard26` Redir-OFF | `standard16` Redir-ON | CPU Latency |
+| Mode | `standard26` Redir-ON (320g avg) | `standard26` Redir-OFF (`40k`) | `standard16` Redir-ON (`40k`) | Latency (G4 / 1-CPU) |
 |---|---:|---:|---:|---:|
-| **`gen6_pure`** (`checkpoints/galcon_gen6_pure.pt`) | **`1592.6 ± 51.5`** *(320g: `1593.6` 40k / `1591.6` 50k)* | **`1640.0 ± 72.7`** *(Rank #3/14)* | **`1163.9 ± 47.6`** *(Rank #6/26)* | `5.1–6.8 ms/t` |
-| **`gen6_search`** (`GalconGen6SearchAgent`) | **`1660.7 ± 73.6`** *(Rank #4/14, `89–71`)* | — | — | `13.7–24.9 ms/t` |
+| **`gen6_pure`** (`checkpoints/galcon_gen6_pure.pt`, Wave `v19`) | **`1640.8`** *(Rank #4/14: `1638.3` 40k / `1643.2` 50k; `13-7` vs `waffleopt` on 50k)* | **`1640.0 ± 72.7`** *(Rank #3/14)* | **`1160.6 ± 42.8`** *(peak `1190.9` on `v1`)* | `1.7 / 5.5 ms/t` |
+| **`gen6_search`** (`GalconGen6SearchAgent`, Wave `v19`) | **`1664.4`** *(Rank #4/14: `1661.5` 40k / `1667.3` 50k; peak `1685.8` #3/14 on `v15`)* | — | — | `5.5 / 19 ms/t` |
 
 ### Moving to Google Colab for GPU Training
 
-1. Click **Open in Colab** above (or open `notebooks/train_gen6_colab.ipynb` in Colab) and select `Runtime -> Change runtime type -> L4 GPU` (or `A100` / `T4`).
-2. Run all cells — the notebook mounts Google Drive (`/content/drive/MyDrive/galcon_gen6`) for automatic checkpoint/dataset persistence and resume, clones `AClaybrook/galcon` + `esparano/galcon-bot-arena`, runs optional `gen6_search` Expert Iteration + multi-round CUDA Factored-PPO (`--device auto` + TF32 + `spawn` CPU rollout workers), and evaluates on held-out `40000`/`50000` seeds.
+1. Click **Open in Colab** above (or open `notebooks/train_gen6_colab.ipynb` in Colab) and select `Runtime -> Change runtime type -> G4 GPU` (auto-scales to `A100` / `L4` / `T4`).
+2. Add a scoped fine-grained GitHub PAT (`Contents: R&W`, `Pull requests: R&W`) in Colab **Secrets (`🔑`)** as `GITHUB_TOKEN` with **Notebook access: ON**, then click **Runtime -> Run all** — the notebook automatically runs Gen 6.5 (`L=5, D=192`) warm-start distillation, chains gated `gen6_search` EI + patience-gated `bf16` Factored-PPO waves, vets every wave on held-out `40000`/`50000` seeds, and opens Draft PRs (`colab/gen6-vN -> main`) whenever a wave beats `main`.
 3. CLI equivalent on any CUDA machine:
 
 ```bash
 # Optional AlphaZero Expert Iteration (our own gen6_search -> gen6_pure; zero wafflenn cloning)
-python3 -m galcon.gen6_train collect --games 240 --workers 8 --oracle gen6_search:checkpoints/galcon_gen6_pure.pt --noredir-frac 0.0 --s16-frac 0.15 --out outputs/ei_search.npz
-python3 -m galcon.gen6_train train_bc --data outputs/ei_search.npz --init checkpoints/galcon_gen6_pure.pt --out checkpoints/gen6_ei.pt --epochs 6 --open-epochs 3 --batch-size 256 --lr 3e-4 --device auto
+python3 -m galcon.gen6_train collect --games 960 --workers 32 --oracle gen6_search:checkpoints/galcon_gen6_pure.pt --noredir-frac 0.0 --s16-frac 0.15 --out outputs/ei_search.npz
+python3 -m galcon.gen6_train train_bc --data outputs/ei_search.npz --init checkpoints/galcon_gen6_pure.pt --out checkpoints/gen6_ei.pt --epochs 3 --open-epochs 0 --batch-size 512 --lr 8e-5 --device auto
 
-# Teacher-free Factored-PPO (GPU gradient updates + multi-core CPU C++ rollouts + deterministic 40g greedy gating)
-python3 -m galcon.gen6_train train_ppo --init checkpoints/gen6_ei.pt --ref-ckpt checkpoints/galcon_gen6_pure.pt --out checkpoints/gen6_ppo.pt --iters 16 --episodes 64 --workers 8 --lr 3.5e-5 --open-lr-scale 0.0 --ppo-epochs 1 --batch-size 256 --kl-coef 0.10 --temperature 0.45 --noredir-frac 0.0 --s16-frac 0.15 --opponents waffleopt,waffleopt,waffle,sparkyn,hivemind,wafflenn_main --device auto
+# Teacher-free Factored-PPO (bf16 GPU updates + spawn CPU C++ rollouts + 80g greedy gating + patience early-stop)
+python3 -m galcon.gen6_train train_ppo --init checkpoints/gen6_ei.pt --ref-ckpt checkpoints/gen6_ei.pt --out checkpoints/gen6_ppo.pt --iters 14 --episodes 128 --workers 32 --lr 2.0e-5 --open-lr-scale 0.0 --ppo-epochs 2 --batch-size 512 --kl-coef 0.15 --target-kl 0.15 --max-kl 0.45 --patience 5 --temperature 0.45 --noredir-frac 0.0 --s16-frac 0.15 --opponents waffleopt,waffleopt,waffleopt,waffle,waffle,sparkyn,counter,hivemind --device auto
 
 # Held-out calibrated Elo evaluation
-python3 scripts/eval_arena_elo.py --bot gen6 --checkpoint checkpoints/gen6_ppo.pt --arena standard26 --seeds 10 --seed-base 40000 --workers 8
-python3 scripts/eval_arena_elo.py --bot gen6_search --checkpoint checkpoints/gen6_ppo.pt --arena standard26 --seeds 10 --seed-base 40000 --workers 8
+python3 scripts/eval_arena_elo.py --bot gen6 --checkpoint checkpoints/gen6_ppo.pt --arena standard26 --seeds 10 --seed-base 40000 --workers 32
+python3 scripts/eval_arena_elo.py --bot gen6_search --checkpoint checkpoints/gen6_ppo.pt --arena standard26 --seeds 10 --seed-base 40000 --workers 32
 ```
 
 ## Setup

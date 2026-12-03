@@ -13,7 +13,9 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import copy
+import json
 import math
 import multiprocessing
 import os
@@ -69,6 +71,13 @@ def _resolve_device(device: str | torch.device = "auto") -> torch.device:
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
     return dev
+
+
+def _amp_ctx(dev: torch.device):
+    """Enable bfloat16 Tensor Core autocast on supported CUDA GPUs (L4/A100/H100/G4 Blackwell)."""
+    if dev.type == "cuda" and torch.cuda.is_bf16_supported():
+        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
 
 
 def _mp_context_for_workers() -> Optional[Any]:
@@ -771,9 +780,11 @@ def _train_bc_phase(
 
         for b_idxs in batches:
             b = {k: v.to(dev, non_blocking=non_block) for k, v in ds.collate(b_idxs).items()}
-            h, g = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
-            act_logits, wdl_logits, _ = model.decode_target_and_value(h, g, b["tok_mask"], b["planet_mask"])
-            act_logits = _apply_gen6_act_calib(act_logits, b["glob"])
+            with _amp_ctx(dev):
+                h, g = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
+                act_logits, wdl_logits, _ = model.decode_target_and_value(h, g, b["tok_mask"], b["planet_mask"])
+            act_logits = _apply_gen6_act_calib(act_logits.float(), b["glob"])
+            wdl_logits = wdl_logits.float()
 
             loss_wdl = F.cross_entropy(wdl_logits, b["wdl"], weight=wdl_weight)
             pol_m = b["has_policy"]
@@ -782,10 +793,12 @@ def _train_bc_phase(
                 active_m = pol_m & (b["act_idx"] > 0)
                 if active_m.any():
                     tslot = (b["act_idx"][active_m] - 1).clamp(min=0)
-                    pct_logits, sel_logits = model.decode_pct_and_sources(
-                        h[active_m], g[active_m], tslot, b["sel_ex"][active_m], b["legal_s"][active_m]
-                    )
-                    sel_logits = _apply_gen6_sel_calib(sel_logits, b["glob"][active_m], int(b["planet_mask"].shape[1]))
+                    with _amp_ctx(dev):
+                        pct_logits, sel_logits = model.decode_pct_and_sources(
+                            h[active_m], g[active_m], tslot, b["sel_ex"][active_m], b["legal_s"][active_m]
+                        )
+                    pct_logits = pct_logits.float()
+                    sel_logits = _apply_gen6_sel_calib(sel_logits.float(), b["glob"][active_m], int(b["planet_mask"].shape[1]))
                     pct_m = b["has_pct"][active_m]
                     loss_pct = F.cross_entropy(pct_logits[pct_m], b["pct_bucket"][active_m][pct_m]) if pct_m.any() else zero
                     lm = b["legal_s"][active_m]
@@ -821,9 +834,11 @@ def _train_bc_phase(
         with torch.inference_mode():
             for b_idxs in val_batches:
                 b = {k: v.to(dev, non_blocking=non_block) for k, v in ds.collate(b_idxs).items()}
-                h, g = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
-                act_logits, wdl_logits, _ = model.decode_target_and_value(h, g, b["tok_mask"], b["planet_mask"])
-                act_logits = _apply_gen6_act_calib(act_logits, b["glob"])
+                with _amp_ctx(dev):
+                    h, g = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
+                    act_logits, wdl_logits, _ = model.decode_target_and_value(h, g, b["tok_mask"], b["planet_mask"])
+                act_logits = _apply_gen6_act_calib(act_logits.float(), b["glob"])
+                wdl_logits = wdl_logits.float()
                 lw = F.cross_entropy(wdl_logits, b["wdl"], weight=wdl_weight)
                 pm = b["has_policy"]
                 if pm.any():
@@ -834,8 +849,9 @@ def _train_bc_phase(
                     am = pm & (b["act_idx"] > 0)
                     if am.any():
                         tslot = (b["act_idx"][am] - 1).clamp(min=0)
-                        _, sl = model.decode_pct_and_sources(h[am], g[am], tslot, b["sel_ex"][am], b["legal_s"][am])
-                        sl = _apply_gen6_sel_calib(sl, b["glob"][am], int(b["planet_mask"].shape[1]))
+                        with _amp_ctx(dev):
+                            _, sl = model.decode_pct_and_sources(h[am], g[am], tslot, b["sel_ex"][am], b["legal_s"][am])
+                        sl = _apply_gen6_sel_calib(sl.float(), b["glob"][am], int(b["planet_mask"].shape[1]))
                         lm = b["legal_s"][am]
                         ls = F.binary_cross_entropy_with_logits(sl[lm], b["sel_t"][am][lm]) if lm.any() else zero
                         val_sel_sum += float(ls.item())
@@ -876,6 +892,7 @@ def train_bc(
     data_path: str | Path,
     out_path: str | Path = "checkpoints/galcon_gen6_bc.pt",
     init_ckpt: Optional[str | Path] = None,
+    noredir_from: Optional[str | Path] = None,
     d_model: int = 96,
     n_heads: int = 4,
     n_layers: int = 2,
@@ -907,8 +924,11 @@ def train_bc(
         )
         prev_open = None
         prev_noredir = None
+    if noredir_from:
+        src_main, _, src_nr, _, _ = load_gen6_bundle(noredir_from, device="cpu")
+        prev_noredir = src_nr if src_nr is not None else src_main
     n_params = sum(p.numel() for p in main_model.parameters())
-    print(f"[gen6 train_bc] {ds.n:,} samples | L={n_layers} D={d_model} ({n_params:,} params) | device={dev}", flush=True)
+    print(f"[gen6 train_bc] {ds.n:,} samples | L={n_layers} D={d_model} ({n_params:,} params) | device={dev} | noredir_bundled={prev_noredir is not None}", flush=True)
 
     stage_name = "dagger" if init_ckpt else "bc"
     m_main_best: Dict[str, float] = {}
@@ -1291,13 +1311,15 @@ def _ppo_update_model(
                 continue
             chunk = [samples[i] for i in b_idxs]
             b = {k: v.to(dev, non_blocking=non_block) for k, v in _collate_ppo_batch(chunk).items()}
-            h, g = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
-            act_logits, wdl_logits, _ = model.decode_target_and_value(h, g, b["tok_mask"], b["planet_mask"])
-            act_logits = _apply_gen6_act_calib(act_logits, b["glob"])
-            with torch.inference_mode():
+            with _amp_ctx(dev):
+                h, g = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
+                act_logits, wdl_logits, _ = model.decode_target_and_value(h, g, b["tok_mask"], b["planet_mask"])
+            act_logits = _apply_gen6_act_calib(act_logits.float(), b["glob"])
+            wdl_logits = wdl_logits.float()
+            with torch.inference_mode(), _amp_ctx(dev):
                 rh, rg = ref_model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
                 ref_act_logits, _, _ = ref_model.decode_target_and_value(rh, rg, b["tok_mask"], b["planet_mask"])
-                ref_act_logits = _apply_gen6_act_calib(ref_act_logits, b["glob"])
+            ref_act_logits = _apply_gen6_act_calib(ref_act_logits.float(), b["glob"])
 
             adv = b["adv"]
             logp_act_all = F.log_softmax(act_logits * inv_t, dim=-1)
@@ -1317,13 +1339,16 @@ def _ppo_update_model(
             if am.any():
                 max_p = int(b["planet_mask"].shape[1])
                 tslot = (b["act_idx"][am] - 1).clamp(min=0)
-                pct_logits, sel_logits = model.decode_pct_and_sources(h[am], g[am], tslot, b["sel_ex"][am], b["legal_s"][am])
-                sel_logits = _apply_gen6_sel_calib(sel_logits, b["glob"][am], max_p)
-                with torch.inference_mode():
+                with _amp_ctx(dev):
+                    pct_logits, sel_logits = model.decode_pct_and_sources(h[am], g[am], tslot, b["sel_ex"][am], b["legal_s"][am])
+                pct_logits = pct_logits.float()
+                sel_logits = _apply_gen6_sel_calib(sel_logits.float(), b["glob"][am], max_p)
+                with torch.inference_mode(), _amp_ctx(dev):
                     ref_pct_logits, ref_sel_logits = ref_model.decode_pct_and_sources(
                         rh[am], rg[am], tslot, b["sel_ex"][am], b["legal_s"][am]
                     )
-                    ref_sel_logits = _apply_gen6_sel_calib(ref_sel_logits, b["glob"][am], max_p)
+                ref_pct_logits = ref_pct_logits.float()
+                ref_sel_logits = _apply_gen6_sel_calib(ref_sel_logits.float(), b["glob"][am], max_p)
 
                 adv_am = adv[am]
                 hp_am = b["has_pct"][am]
@@ -1512,6 +1537,7 @@ def train_ppo(
     kl_coef: float = 0.12,
     target_kl: float = 0.15,
     max_kl: float = 0.40,
+    patience: int = 5,
     temperature: float = 0.60,
     noredir_frac: float = 0.15,
     s16_frac: float = 0.15,
@@ -1583,7 +1609,7 @@ def train_ppo(
     )
     print(
         f"[gen6 ppo  0/{iters}] device={dev} open_lr_scale={open_lr_scale:.2f} ppo_ep={ppo_epochs} "
-        f"kl_c={kl_coef:.2f} tgt_kl={target_kl:.2f} max_kl={max_kl:.2f} "
+        f"kl_c={kl_coef:.2f} tgt_kl={target_kl:.2f} max_kl={max_kl:.2f} patience={patience} "
         f"| INIT greedy_eval={eval0_str} ({time.perf_counter()-t_e0:.1f}s)",
         flush=True,
     )
@@ -1598,6 +1624,7 @@ def train_ppo(
 
     cur_kl_coef = float(kl_coef)
     high_kl_streak = 0
+    no_improve_streak = 0
     ext_cursor = 0
     for it in range(1, int(iters) + 1):
         t0 = time.perf_counter()
@@ -1745,6 +1772,7 @@ def train_ppo(
         promoted = ""
         if ev_sc > best_eval:
             best_eval = ev_sc
+            no_improve_streak = 0
             promoted = " *BEST*"
             save_gen6_checkpoint(
                 out_p,
@@ -1754,6 +1782,8 @@ def train_ppo(
                 opening_swap_t=swap_t,
                 meta={"stage": "ppo", "iter": it, "best_greedy_eval": round(best_eval, 4), "rollout_ext": round(ext_sc, 4)},
             )
+        else:
+            no_improve_streak += 1
         dt = time.perf_counter() - t0
         cur_lr = float(opt_main.param_groups[0]["lr"])
         print(
@@ -1766,6 +1796,13 @@ def train_ppo(
         sched_main.step()
         if sched_open is not None:
             sched_open.step()
+
+        if int(patience) > 0 and it >= max(4, int(patience)) and no_improve_streak >= int(patience):
+            print(
+                f"[gen6 ppo] Early-stopping at iter {it}: no greedy_eval gain for {no_improve_streak} iters (best={best_eval*100:.1f}%)",
+                flush=True,
+            )
+            break
 
         kl_val = float(um["kl"])
         if float(target_kl) > 0.0:
@@ -1814,6 +1851,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c_bc.add_argument("--data", required=True, help="Path or comma-separated paths of .npz datasets.")
     c_bc.add_argument("--out", default="checkpoints/galcon_gen6_bc.pt")
     c_bc.add_argument("--init", default="", help="Optional existing Gen 6 checkpoint to warm-start from.")
+    c_bc.add_argument("--noredir-from", default="", help="Optional Gen 6 checkpoint whose noredir specialist to bundle.")
     c_bc.add_argument("--d-model", type=int, default=128)
     c_bc.add_argument("--n-heads", type=int, default=4)
     c_bc.add_argument("--n-layers", type=int, default=3)
@@ -1839,6 +1877,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c_ppo.add_argument("--kl-coef", type=float, default=0.12)
     c_ppo.add_argument("--target-kl", type=float, default=0.15, help="Adaptive KL target (0 disables).")
     c_ppo.add_argument("--max-kl", type=float, default=0.40, help="Early-stop round when KL exceeds threshold (0 disables).")
+    c_ppo.add_argument("--patience", type=int, default=5, help="Early-stop round after N iters without greedy_eval gain (0 disables).")
     c_ppo.add_argument("--temperature", type=float, default=0.60)
     c_ppo.add_argument("--noredir-frac", type=float, default=0.15)
     c_ppo.add_argument("--s16-frac", type=float, default=0.15)
@@ -1847,6 +1886,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c_ppo.add_argument("--eval-seed-base", type=int, default=35000)
     c_ppo.add_argument("--arena-root", default=str(DEFAULT_ARENA_ROOT))
     c_ppo.add_argument("--device", default="auto", help="Training device: auto, cpu, or cuda.")
+
+    c_eg = sub.add_parser("eval_greedy", help="Run the 80-game deterministic greedy panel on a checkpoint.")
+    c_eg.add_argument("--ckpt", required=True)
+    c_eg.add_argument("--workers", type=int, default=2)
+    c_eg.add_argument("--eval-seed-base", type=int, default=35000)
+    c_eg.add_argument("--noredir-only", action="store_true")
+    c_eg.add_argument("--arena-root", default=str(DEFAULT_ARENA_ROOT))
+    c_eg.add_argument("--json-out", default="")
 
     args = ap.parse_args(argv)
     if args.cmd == "collect":
@@ -1866,6 +1913,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             data_path=args.data,
             out_path=args.out,
             init_ckpt=args.init or None,
+            noredir_from=args.noredir_from or None,
             d_model=args.d_model,
             n_heads=args.n_heads,
             n_layers=args.n_layers,
@@ -1893,6 +1941,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             kl_coef=args.kl_coef,
             target_kl=args.target_kl,
             max_kl=args.max_kl,
+            patience=args.patience,
             temperature=args.temperature,
             noredir_frac=args.noredir_frac,
             s16_frac=args.s16_frac,
@@ -1902,6 +1951,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             arena_root=Path(args.arena_root),
             device=args.device,
         )
+    elif args.cmd == "eval_greedy":
+        ar = Path(args.arena_root)
+        sc, summary_str = _run_ppo_greedy_eval(
+            Path(args.ckpt),
+            workers=args.workers,
+            has_arena=ar.is_dir(),
+            arena_root=ar,
+            eval_seed_base=args.eval_seed_base,
+            noredir_only=bool(args.noredir_only),
+        )
+        print(f"[gen6 eval_greedy] {args.ckpt}: {summary_str}", flush=True)
+        if args.json_out:
+            jp = Path(args.json_out)
+            jp.parent.mkdir(parents=True, exist_ok=True)
+            jp.write_text(json.dumps({"ckpt": str(args.ckpt), "score": round(float(sc), 6), "summary": summary_str}, indent=2))
     return 0
 
 
