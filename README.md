@@ -56,7 +56,7 @@ Held-out calibrated Elo benchmarks (`scripts/eval_arena_elo.py` vs. `esparano/ga
 | Mode | `standard26` Redir-ON (320g avg) | `standard26` Redir-OFF (`40k`) | `standard16` Redir-ON (`40k`) | Latency (1-CPU) |
 |---|---:|---:|---:|---:|
 | **`gen6_pure`** (`checkpoints/galcon_gen6_pure.pt`, Wave `v21`) | **`1659.1`** *(Rank `#4/14`: `1654.4` 40k / `1663.7` 50k; `27-13` vs `waffle`, `35-5` vs `counter`)* | **`1640.0 ± 72.7`** *(Rank `#3/14`, `14-6` vs `waffleopt`)* | **`1190.9 ± 42.9`** *(Rank `#6/26`, `9-7` vs `waffleopt`, `10-6` vs `waffle`)* | `~10.0 ms/t` (`5.6 ms/t` Redir-OFF) |
-| **`gen6_search`** (`GalconGen6SearchAgent`, Wave `v21`) | **`1718.3`** *(Rank `#3/14` on both: `1755.4` 40k `20-0` vs `counter` / `1681.3` 50k; `20-20` vs `waffleopt`, `30-10` vs `waffle`)* | — | — | `~31.7 ms/t` |
+| **`gen6_search`** (`GalconGen6SearchAgent`, Wave `v21`) | **`1725.6`** *(Rank `#3/14` on both: `1734.2` 40k / `1716.9` 50k; `3-37` vs `wafflenn`, `24-16` vs `waffleopt`, `28-12` vs `waffle`, `37-3` vs `counter`)* | — | — | `~35 ms/t` (`~20 ms/t` Xeon) |
 
 ### Moving to Google Colab for GPU Training
 
@@ -69,7 +69,7 @@ Held-out calibrated Elo benchmarks (`scripts/eval_arena_elo.py` vs. `esparano/ga
 python3 -m galcon.gen6_train collect --games 960 --workers 32 --oracle gen6_search@2.0:checkpoints/galcon_gen6_pure.pt --noredir-frac 0.0 --s16-frac 0.15 --out outputs/ei_search.npz
 python3 -m galcon.gen6_train train_bc --data outputs/ei_search.npz --init checkpoints/galcon_gen6_pure.pt --out checkpoints/gen6_ei.pt --epochs 3 --open-epochs 2 --batch-size 512 --lr 8e-5 --device auto
 
-# Teacher-free Factored-PPO (bf16 GPU updates + spawn CPU C++ rollouts + 80g greedy gating + patience early-stop)
+# Teacher-free Factored-PPO (bf16 GPU updates + persistent CPU C++ rollout pool + 96g greedy gating + patience early-stop)
 python3 -m galcon.gen6_train train_ppo --init checkpoints/gen6_ei.pt --ref-ckpt checkpoints/gen6_ei.pt --out checkpoints/gen6_ppo.pt --iters 14 --episodes 128 --workers 32 --lr 2.0e-5 --open-lr-scale 0.30 --ppo-epochs 2 --batch-size 512 --kl-coef 0.15 --target-kl 0.15 --max-kl 0.45 --patience 5 --temperature 0.45 --noredir-frac 0.0 --s16-frac 0.18 --opponents waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn --device auto
 
 # Held-out calibrated Elo evaluation & tick-by-tick wave diagnostics
@@ -92,7 +92,7 @@ pytest -q tests/test_galcon.py       # full test suite
 ```bash
 # Play locally in your browser (zero extra deps — real 20Hz C++ multi-ship swarm physics + 60fps UI):
 python3 -m galcon.play --bot gen6_pure    # Gen 6.5 Pure neural (v21, 1659.1 arena Elo, ~10 ms/t)
-python3 -m galcon.play --bot gen6_search  # Gen 6.5 1-ply Search (v21, 1718.3 arena Elo, ~32 ms/t)
+python3 -m galcon.play --bot gen6_search  # Gen 6.5 1-ply Search (v21, 1725.6 arena Elo, ~35 ms/t)
 python3 -m galcon.play --bot random       # Sandbox (~590 Elo, great for first games)
 python3 -m galcon.play --bot easy         # Macro heuristic (~1193 Elo, steady beginner bot)
 python3 -m galcon.play --bot medium       # Gen 3 Pure neural (~1513 Elo)

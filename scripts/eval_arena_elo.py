@@ -223,6 +223,44 @@ def _run_opponent_pair(task: Dict[str, Any]) -> Dict[str, Any]:
         "d": d,
         "l": l,
         "games": games,
+        "_ticks_sum": ticks_sum,
+        "_t_a_ms": t_a_ms,
+        "_t_b_ms": t_b_ms,
+        "_n_ticks": n_ticks,
+        "_sends_a": sends_a,
+        "_redirs_a": redirs_a,
+        "_sends_b": sends_b,
+        "_redirs_b": redirs_b,
+        "score_pct": round((w + 0.5 * d) / max(1, games) * 100.0, 1),
+        "avg_ticks": round(ticks_sum / max(1, games), 1),
+        "ms_cand": round(t_a_ms / max(1, n_ticks), 2),
+        "ms_opp": round(t_b_ms / max(1, n_ticks), 2),
+        "sends_cand_pg": round(sends_a / max(1, games), 1),
+        "redirs_cand_pg": round(redirs_a / max(1, games), 1),
+        "sends_opp_pg": round(sends_b / max(1, games), 1),
+        "redirs_opp_pg": round(redirs_b / max(1, games), 1),
+    }
+
+
+def _merge_opponent_shards(opp_name: str, shards: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    w = sum(int(s["w"]) for s in shards)
+    d = sum(int(s["d"]) for s in shards)
+    l = sum(int(s["l"]) for s in shards)
+    games = w + d + l
+    ticks_sum = sum(int(s["_ticks_sum"]) for s in shards)
+    t_a_ms = sum(float(s["_t_a_ms"]) for s in shards)
+    t_b_ms = sum(float(s["_t_b_ms"]) for s in shards)
+    n_ticks = sum(int(s["_n_ticks"]) for s in shards)
+    sends_a = sum(int(s["_sends_a"]) for s in shards)
+    redirs_a = sum(int(s["_redirs_a"]) for s in shards)
+    sends_b = sum(int(s["_sends_b"]) for s in shards)
+    redirs_b = sum(int(s["_redirs_b"]) for s in shards)
+    return {
+        "opponent": opp_name,
+        "w": w,
+        "d": d,
+        "l": l,
+        "games": games,
         "score_pct": round((w + 0.5 * d) / max(1, games) * 100.0, 1),
         "avg_ticks": round(ticks_sum / max(1, games), 1),
         "ms_cand": round(t_a_ms / max(1, n_ticks), 2),
@@ -274,37 +312,54 @@ def evaluate_bot_on_arena(
     cand_id = label or (f"ours:{bot}" if not checkpoint else f"ours:{bot}({Path(checkpoint).stem})")
     seed_list = list(range(int(seed_base), int(seed_base) + int(seeds)))
 
-    tasks = [
-        {
-            "arena_root": str(arena_root),
-            "bot": bot,
-            "checkpoint": checkpoint,
-            "opponent": op,
-            "num_planets": cfg["num_planets"],
-            "width": cfg["width"],
-            "height": cfg["height"],
-            "symmetric": cfg["symmetric"],
-            "max_ticks": cfg["max_ticks"],
-            "allow_redirect": allow_redirect,
-            "seeds": seed_list,
-        }
-        for op in opp_list
-    ]
+    # Shard seeds per opponent when workers > len(opp_list) (e.g. L4 12w / G4 32w) to keep all CPUs saturated
+    n_w = max(1, int(workers))
+    n_shards = max(1, min(len(seed_list), (n_w * 2 + max(1, len(opp_list)) - 1) // max(1, len(opp_list)))) if n_w > len(opp_list) else 1
+    tasks: List[Dict[str, Any]] = []
+    expected_shards: Dict[str, int] = {}
+    for op in opp_list:
+        chunks = [seed_list[c::n_shards] for c in range(n_shards) if seed_list[c::n_shards]]
+        expected_shards[op] = len(chunks)
+        for ch in chunks:
+            tasks.append(
+                {
+                    "arena_root": str(arena_root),
+                    "bot": bot,
+                    "checkpoint": checkpoint,
+                    "opponent": op,
+                    "num_planets": cfg["num_planets"],
+                    "width": cfg["width"],
+                    "height": cfg["height"],
+                    "symmetric": cfg["symmetric"],
+                    "max_ticks": cfg["max_ticks"],
+                    "allow_redirect": allow_redirect,
+                    "seeds": ch,
+                }
+            )
 
     t0 = time.perf_counter()
+    shards_by_opp: Dict[str, List[Dict[str, Any]]] = {op: [] for op in opp_list}
     results: List[Dict[str, Any]] = []
-    if workers <= 1:
+    if n_w <= 1:
         for t in tasks:
             r = _run_opponent_pair(t)
-            results.append(r)
-            _print_row(cand_id, r)
+            op = str(r["opponent"])
+            shards_by_opp[op].append(r)
+            if len(shards_by_opp[op]) == expected_shards[op]:
+                merged = _merge_opponent_shards(op, shards_by_opp[op])
+                results.append(merged)
+                _print_row(cand_id, merged)
     else:
-        with ProcessPoolExecutor(max_workers=int(workers)) as ex:
+        with ProcessPoolExecutor(max_workers=n_w) as ex:
             futs = [ex.submit(_run_opponent_pair, t) for t in tasks]
             for fut in as_completed(futs):
                 r = fut.result()
-                results.append(r)
-                _print_row(cand_id, r)
+                op = str(r["opponent"])
+                shards_by_opp[op].append(r)
+                if len(shards_by_opp[op]) == expected_shards[op]:
+                    merged = _merge_opponent_shards(op, shards_by_opp[op])
+                    results.append(merged)
+                    _print_row(cand_id, merged)
 
     # Preserve requested opponent order in summary
     order = {op: idx for idx, op in enumerate(opp_list)}

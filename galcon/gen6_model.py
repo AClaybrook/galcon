@@ -43,6 +43,8 @@ GEN6_GLOB_DIM = 12
 GEN6_SEL_EXTRA_DIM = 6
 GEN6_NUM_PCT_BUCKETS = 20  # 5, 10, ..., 100
 GEN6_OPENING_SWAP_T = 10.0
+GEN6_DEFAULT_MIDGAME_HOLD_BIAS = 0.50
+GEN6_DEFAULT_REDIR_THRESHOLD = 0.75
 
 _ARRIVAL_HORIZONS = np.array([1.0, 3.0, 8.0, 15.0], dtype=np.float64)
 _SWARM_SHAPE_K = 0.8
@@ -798,9 +800,9 @@ class RelationalFleetTransformerBlock(nn.Module):
         self,
         x: torch.Tensor,
         attn_bias: torch.Tensor,
-        tok_mask: torch.Tensor,
+        tok_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        # x: (B, T, D), attn_bias: (B, H, T, T), tok_mask: (B, T) bool
+        # x: (B, T, D), attn_bias: (B, H, T, T) (optionally pre-masked), tok_mask: optional (B, T) bool
         B, T, D = x.shape
         H = self.n_heads
         Dh = self.head_dim
@@ -812,11 +814,17 @@ class RelationalFleetTransformerBlock(nn.Module):
         v = qkv[:, :, 2].transpose(1, 2)
 
         logits = torch.matmul(q, k.transpose(-2, -1)) * self.scale + attn_bias
-        logits = logits.masked_fill(~tok_mask[:, None, None, :], -1e9)
+        if tok_mask is not None:
+            logits = logits.masked_fill(~tok_mask[:, None, None, :], -1e9)
         attn = F.softmax(logits, dim=-1)
         ctx = torch.matmul(attn, v).transpose(1, 2).reshape(B, T, D)
-        x = x + self.drop(self.out_proj(ctx))
-        x = x + self.drop(self.ffn(self.norm2(x)))
+        out = self.out_proj(ctx)
+        if self.training and self.drop.p > 0.0:
+            x = x + self.drop(out)
+            x = x + self.drop(self.ffn(self.norm2(x)))
+        else:
+            x = x + out
+            x = x + self.ffn(self.norm2(x))
         return x
 
 
@@ -941,13 +949,22 @@ class GalconGen6Transformer(nn.Module):
         eye = torch.eye(T, dtype=torch.bool, device=coords.device).unsqueeze(0)
         same_tgt = (ft_i >= 0) & (ft_i == ft_j) & (~eye)
 
-        bias = (
-            bias
-            + self.w_rel_ft.view(1, self.n_heads, 1, 1) * is_ft.unsqueeze(1).to(bias.dtype)
-            + self.w_rel_tf.view(1, self.n_heads, 1, 1) * is_tf.unsqueeze(1).to(bias.dtype)
-            + self.w_rel_same_tgt.view(1, self.n_heads, 1, 1) * same_tgt.unsqueeze(1).to(bias.dtype)
-        )
+        if not torch.is_grad_enabled():
+            bias.add_(self.w_rel_ft.view(1, self.n_heads, 1, 1) * is_ft.unsqueeze(1).to(bias.dtype))
+            bias.add_(self.w_rel_tf.view(1, self.n_heads, 1, 1) * is_tf.unsqueeze(1).to(bias.dtype))
+            bias.add_(self.w_rel_same_tgt.view(1, self.n_heads, 1, 1) * same_tgt.unsqueeze(1).to(bias.dtype))
+        else:
+            bias = (
+                bias
+                + self.w_rel_ft.view(1, self.n_heads, 1, 1) * is_ft.unsqueeze(1).to(bias.dtype)
+                + self.w_rel_tf.view(1, self.n_heads, 1, 1) * is_tf.unsqueeze(1).to(bias.dtype)
+                + self.w_rel_same_tgt.view(1, self.n_heads, 1, 1) * same_tgt.unsqueeze(1).to(bias.dtype)
+            )
         return bias
+
+    @staticmethod
+    def _all_valid_cpu(mask: torch.Tensor) -> bool:
+        return mask.device.type == "cpu" and bool(mask.all())
 
     def encode(
         self,
@@ -961,9 +978,57 @@ class GalconGen6Transformer(nn.Module):
         g_emb = self.glob_in(glob)  # (B, D)
         x = self.tok_in(tok) + g_emb.unsqueeze(1)
         attn_bias = self._build_attn_bias(coords, ftgt, tok_mask)
+        # Pre-mask padded keys once instead of allocating masked logits inside every layer
+        if not self._all_valid_cpu(tok_mask):
+            attn_bias = attn_bias.masked_fill(~tok_mask[:, None, None, :], -1e9)
         for layer in self.layers:
-            x = layer(x, attn_bias, tok_mask)
+            x = layer(x, attn_bias, None)
         return self.final_norm(x), g_emb
+
+    def _mean_pool(self, h: torch.Tensor, tok_mask: torch.Tensor) -> torch.Tensor:
+        if self._all_valid_cpu(tok_mask):
+            return h.mean(dim=1)
+        tm_f = tok_mask.float().unsqueeze(-1)
+        return (h * tm_f).sum(dim=1) / tm_f.sum(dim=1).clamp(min=1.0)
+
+    def decode_target_only(
+        self,
+        h: torch.Tensor,
+        g_emb: torch.Tensor,
+        tok_mask: torch.Tensor,
+        planet_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute only ``action_logits (B, P+1)`` without running the WDL value head."""
+        P = planet_mask.shape[1]
+        mean_h = self._mean_pool(h, tok_mask)
+        hold_logit = self.hold_head(torch.cat([mean_h, g_emb], dim=-1))
+        tgt_logits = self.tgt_head(h[:, :P]).squeeze(-1)
+        if not self._all_valid_cpu(planet_mask):
+            tgt_logits = tgt_logits.masked_fill(~planet_mask, -1e9)
+        return torch.cat([hold_logit, tgt_logits], dim=-1)
+
+    def decode_value_only(
+        self,
+        h: torch.Tensor,
+        g_emb: torch.Tensor,
+        tok_mask: torch.Tensor,
+        *,
+        wdl_temp: float = 1.0,
+    ) -> torch.Tensor:
+        """Compute only scalar WDL ``value (B,)`` without running policy target/hold heads."""
+        B, _, D = h.shape
+        mean_h = self._mean_pool(h, tok_mask)
+        k = self.val_key(h)
+        v = self.val_val(h)
+        q_logits = torch.einsum("qd,btd->bqt", self.val_queries, k) * (D ** -0.5)
+        if not self._all_valid_cpu(tok_mask):
+            q_logits = q_logits.masked_fill(~tok_mask.unsqueeze(1), -1e9)
+        q_pool = torch.matmul(F.softmax(q_logits, dim=-1), v).reshape(B, -1)
+        wdl_logits = self.val_wdl_head(torch.cat([q_pool, mean_h, g_emb], dim=-1))
+        if wdl_temp != 1.0:
+            wdl_logits = wdl_logits / float(wdl_temp)
+        wdl_p = F.softmax(wdl_logits, dim=-1)
+        return (wdl_p[:, 2] - wdl_p[:, 0]).clamp(-1.0, 1.0)
 
     def decode_target_and_value(
         self,
@@ -975,19 +1040,20 @@ class GalconGen6Transformer(nn.Module):
         """Return ``(action_logits (B, P+1), wdl_logits (B, 3), value (B,))``."""
         B, T, D = h.shape
         P = planet_mask.shape[1]
-        tm_f = tok_mask.float().unsqueeze(-1)
-        mean_h = (h * tm_f).sum(dim=1) / tm_f.sum(dim=1).clamp(min=1.0)
+        mean_h = self._mean_pool(h, tok_mask)
 
         hold_logit = self.hold_head(torch.cat([mean_h, g_emb], dim=-1))  # (B, 1)
         tgt_logits = self.tgt_head(h[:, :P]).squeeze(-1)  # (B, P)
-        tgt_logits = tgt_logits.masked_fill(~planet_mask, -1e9)
+        if not self._all_valid_cpu(planet_mask):
+            tgt_logits = tgt_logits.masked_fill(~planet_mask, -1e9)
         action_logits = torch.cat([hold_logit, tgt_logits], dim=-1)  # (B, P+1), 0 = HOLD
 
         # Multi-query WDL value head
         k = self.val_key(h)
         v = self.val_val(h)
         q_logits = torch.einsum("qd,btd->bqt", self.val_queries, k) * (D ** -0.5)
-        q_logits = q_logits.masked_fill(~tok_mask.unsqueeze(1), -1e9)
+        if not self._all_valid_cpu(tok_mask):
+            q_logits = q_logits.masked_fill(~tok_mask.unsqueeze(1), -1e9)
         q_pool = torch.matmul(F.softmax(q_logits, dim=-1), v).reshape(B, -1)
         wdl_logits = self.val_wdl_head(torch.cat([q_pool, mean_h, g_emb], dim=-1))
         wdl_p = F.softmax(wdl_logits, dim=-1)
@@ -1001,6 +1067,8 @@ class GalconGen6Transformer(nn.Module):
         target_slot: torch.Tensor,
         sel_extra: torch.Tensor,
         legal_sel: torch.Tensor,
+        *,
+        h_own: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Given chosen target planet slot ``(B,)`` in ``[0..P-1]``, return ``(pct_logits (B, 20), sel_logits (B, T))``."""
         B, T, D = h.shape
@@ -1008,8 +1076,9 @@ class GalconGen6Transformer(nn.Module):
         h_tgt = h[torch.arange(B, device=h.device), safe_slot]  # (B, D)
         pct_logits = self.pct_head(torch.cat([h_tgt, g_emb], dim=-1))  # (B, 20)
 
+        own_proj = h_own if h_own is not None else self.sel_own_proj(h)
         pair = (
-            self.sel_own_proj(h)
+            own_proj
             + self.sel_tgt_proj(h_tgt).unsqueeze(1)
             + self.sel_prod_proj(h * h_tgt.unsqueeze(1))
             + self.sel_ex_proj(sel_extra)
@@ -1167,9 +1236,9 @@ class GalconGen6Agent:
         noredir_model: Optional[GalconGen6Transformer] = None,
         opening_swap_t: float = GEN6_OPENING_SWAP_T,
         hold_bias: float = 0.0,
-        midgame_hold_bias: float = 0.5,
+        midgame_hold_bias: float = GEN6_DEFAULT_MIDGAME_HOLD_BIAS,
         sel_threshold: float = 0.5,
-        redir_threshold: float = 0.75,
+        redir_threshold: float = GEN6_DEFAULT_REDIR_THRESHOLD,
         device: str | torch.device = "cpu",
     ) -> None:
         self.device = torch.device(device)
@@ -1237,6 +1306,8 @@ class GalconGen6Agent:
         h: torch.Tensor,
         g_emb: torch.Tensor,
         target_slot: int,
+        *,
+        h_own: Optional[torch.Tensor] = None,
     ) -> List[Order]:
         p_cnt = len(enc.planet_ids)
         tn = enc.tok.shape[0]
@@ -1249,6 +1320,7 @@ class GalconGen6Agent:
             torch.tensor([target_slot], dtype=torch.long, device=self.device),
             torch.from_numpy(sel_ex).unsqueeze(0).to(self.device),
             torch.from_numpy(legal_sel).unsqueeze(0).to(self.device),
+            h_own=h_own,
         )
         pct_bucket = int(torch.argmax(pct_logits[0]).item())
         sel_probs = torch.sigmoid(sel_logits[0]).cpu().numpy()
@@ -1286,7 +1358,7 @@ class GalconGen6Agent:
         p_mask = torch.ones((1, p_cnt), dtype=torch.bool, device=self.device)
 
         h, g_emb = model.encode(tok_t, coords_t, ftgt_t, glob_t, tok_mask)
-        act_logits, _, _ = model.decode_target_and_value(h, g_emb, tok_mask, p_mask)
+        act_logits = model.decode_target_only(h, g_emb, tok_mask, p_mask)
         hb = self._effective_hold_bias(sim)
         if hb != 0.0:
             act_logits = act_logits.clone()
@@ -1455,23 +1527,24 @@ class GalconGen6SearchAgent(GalconGen6Agent):
         noredir_model: Optional[GalconGen6Transformer] = None,
         opening_swap_t: float = GEN6_OPENING_SWAP_T,
         hold_bias: float = 0.0,
-        midgame_hold_bias: float = 0.5,
+        midgame_hold_bias: float = GEN6_DEFAULT_MIDGAME_HOLD_BIAS,
         sel_threshold: float = 0.5,
-        redir_threshold: float = 0.75,
-        search_start_t: float = GEN6_OPENING_SWAP_T,
+        redir_threshold: float = GEN6_DEFAULT_REDIR_THRESHOLD,
+        search_start_t: float = 2.0,
         top_k: int = 4,
         max_candidates: int = 6,
         rollout_horizon: int = 10,
         heur_horizon: int = 24,
         val_weight: float = 0.85,
-        val_weight_open: float = 0.75,
+        val_weight_open: float = 0.55,
+        wdl_temp: float = 1.0,
         prior_weight: float = 0.04,
         multi_target_prior_penalty: float = 0.10,
         enable_opp_reply: bool = True,
         enable_multi_target: bool = True,
         enable_t1_variant: bool = True,
         enable_tactical_cands: bool = True,
-        conf_skip_prob: float = 1.0,
+        conf_skip_prob: float = 0.95,
         device: str | torch.device = "cpu",
     ) -> None:
         super().__init__(
@@ -1493,6 +1566,7 @@ class GalconGen6SearchAgent(GalconGen6Agent):
         self.heur_horizon = max(4, int(heur_horizon))
         self.val_weight = float(val_weight)
         self.val_weight_open = float(val_weight_open)
+        self.wdl_temp = max(0.25, float(wdl_temp))
         self.prior_weight = float(prior_weight)
         self.multi_target_prior_penalty = float(multi_target_prior_penalty)
         self.enable_opp_reply = bool(enable_opp_reply)
@@ -1507,11 +1581,10 @@ class GalconGen6SearchAgent(GalconGen6Agent):
             return self.noredir_model
         return self.main_model
 
-    def _encode_batch_encs(
+    def _pack_batch_encs(
         self,
-        model: GalconGen6Transformer,
         encs: Sequence[EncodedGen6State],
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         B = len(encs)
         p_cnt = len(encs[0].planet_ids)
         max_t = max(int(e.tok.shape[0]) for e in encs)
@@ -1528,12 +1601,40 @@ class GalconGen6SearchAgent(GalconGen6Agent):
             tok_mask[i, :tn] = True
             glob[i] = e.glob
 
-        tok_t = torch.from_numpy(tok).to(self.device)
-        coords_t = torch.from_numpy(coords).to(self.device)
-        ftgt_t = torch.from_numpy(ftgt).to(self.device)
-        glob_t = torch.from_numpy(glob).to(self.device)
-        tmask_t = torch.from_numpy(tok_mask).to(self.device)
-        pmask_t = torch.ones((B, p_cnt), dtype=torch.bool, device=self.device)
+        return (
+            torch.from_numpy(tok).to(self.device),
+            torch.from_numpy(coords).to(self.device),
+            torch.from_numpy(ftgt).to(self.device),
+            torch.from_numpy(glob).to(self.device),
+            torch.from_numpy(tok_mask).to(self.device),
+            torch.ones((B, p_cnt), dtype=torch.bool, device=self.device),
+        )
+
+    def _encode_batch_policy(
+        self,
+        model: GalconGen6Transformer,
+        encs: Sequence[EncodedGen6State],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        tok_t, coords_t, ftgt_t, glob_t, tmask_t, pmask_t = self._pack_batch_encs(encs)
+        h, g_emb = model.encode(tok_t, coords_t, ftgt_t, glob_t, tmask_t)
+        act_logits = model.decode_target_only(h, g_emb, tmask_t, pmask_t)
+        return h, g_emb, act_logits
+
+    def _encode_batch_value(
+        self,
+        model: GalconGen6Transformer,
+        encs: Sequence[EncodedGen6State],
+    ) -> torch.Tensor:
+        tok_t, coords_t, ftgt_t, glob_t, tmask_t, _ = self._pack_batch_encs(encs)
+        h, g_emb = model.encode(tok_t, coords_t, ftgt_t, glob_t, tmask_t)
+        return model.decode_value_only(h, g_emb, tmask_t, wdl_temp=self.wdl_temp)
+
+    def _encode_batch_encs(
+        self,
+        model: GalconGen6Transformer,
+        encs: Sequence[EncodedGen6State],
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        tok_t, coords_t, ftgt_t, glob_t, tmask_t, pmask_t = self._pack_batch_encs(encs)
         h, g_emb = model.encode(tok_t, coords_t, ftgt_t, glob_t, tmask_t)
         act_logits, _, val = model.decode_target_and_value(h, g_emb, tmask_t, pmask_t)
         return h, g_emb, act_logits, val
@@ -1563,7 +1664,7 @@ class GalconGen6SearchAgent(GalconGen6Agent):
                 use_opp = False
 
         if use_opp and opp_enc is not None:
-            h_all, g_all, act_all, _ = self._encode_batch_encs(model, [enc, opp_enc])
+            h_all, g_all, act_all = self._encode_batch_policy(model, [enc, opp_enc])
             h_my = h_all[0:1, :tn_my]
             g_my = g_all[0:1]
             my_logits = act_all[0].clone()
@@ -1571,7 +1672,7 @@ class GalconGen6SearchAgent(GalconGen6Agent):
             g_opp = g_all[1:2]
             opp_logits = act_all[1].clone()
         else:
-            h_all, g_all, act_all, _ = self._encode_batch_encs(model, [enc])
+            h_all, g_all, act_all = self._encode_batch_policy(model, [enc])
             h_my = h_all
             g_my = g_all
             my_logits = act_all[0].clone()
@@ -1614,6 +1715,8 @@ class GalconGen6SearchAgent(GalconGen6Agent):
         hold_lp = float(log_probs[0].item())
         _add_cand([], hold_lp)
 
+        # Precompute shared sel_own_proj(h_my) once across all K target candidates
+        h_my_own = model.sel_own_proj(h_my)
         non_hold_decoded: List[Tuple[int, List[Order], float]] = []
         for rank in range(len(top_idxs)):
             a_idx = int(top_idxs[rank].item())
@@ -1621,7 +1724,7 @@ class GalconGen6SearchAgent(GalconGen6Agent):
             if a_idx == 0:
                 _add_cand([], lp)
                 continue
-            orders = self._decode_target_orders(sim, enc, model, h_my, g_my, a_idx - 1)
+            orders = self._decode_target_orders(sim, enc, model, h_my, g_my, a_idx - 1, h_own=h_my_own)
             if orders:
                 _add_cand(orders, lp)
                 non_hold_decoded.append((a_idx - 1, orders, lp))
@@ -1718,7 +1821,7 @@ class GalconGen6SearchAgent(GalconGen6Agent):
             val_model = self._value_model(sim)
             match_t = float(sim.tick) * float(sim.tick_dt)
             vw = self.val_weight_open if (sim.allow_redirect and match_t < self.opening_swap_t) else self.val_weight
-            _, _, _, leaf_vals = self._encode_batch_encs(val_model, leaf_encs)
+            leaf_vals = self._encode_batch_value(val_model, leaf_encs)
             v_np = leaf_vals.detach().cpu().numpy()
             for j, ci in enumerate(leaf_cand_idx):
                 val_by_ci[ci] = vw * float(v_np[j]) + (1.0 - vw) * float(leaf_heur[j])
