@@ -1,0 +1,509 @@
+"""Automated tick-by-tick wave diagnostics, overfit detector, and bounded auto-steer controller for Gen 6 / 6.5.
+
+Runs a fast parallel replay probe against key sparring anchors (e.g. ``arena:wafflenn``, ``arena:waffleopt``),
+combines it with held-out ``eval_arena_elo.py`` reports and session history, detects concrete failure modes
+(opening production holes, midgame passivity, 35k mini-eval overfit, 16p regression, stagnation), and computes
+bounded next-wave dial adjustments on top of ``configs/colab_gen6_dials.json``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import os
+import sys
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+import numpy as np
+import torch
+
+from galcon.gen6_model import GalconGen6Agent, extract_gen6_state, load_gen6_bundle
+from galcon.gen6_train import DEFAULT_ARENA_ROOT, _load_sparring_bot, _mp_context_for_workers
+from galcon.sim import GalconSim, RedirOrder, SendOrder, generate_galcon_map
+
+PROBE_TICKS: Tuple[int, ...] = (10, 20, 30, 40, 60, 80)
+
+
+def _probe_worker(task: Dict[str, Any]) -> Dict[str, Any]:
+    torch.set_num_threads(1)
+    arena_root = Path(task["arena_root"])
+    agent = GalconGen6Agent(task["ckpt_path"], device="cpu")
+    opp_spec = str(task["opp_spec"])
+    opp = _load_sparring_bot(opp_spec, arena_root)
+
+    snaps: Dict[int, Dict[str, List[float]]] = {
+        t: {"ship_d": [], "prod_d": [], "pl_d": [], "my_fl": [], "en_fl": [], "val": []}
+        for t in PROBE_TICKS
+    }
+    my_stats = {"open": Counter(), "mid": Counter()}
+    en_stats = {"open": Counter(), "mid": Counter()}
+    wins = losses = draws = 0
+    lens: List[int] = []
+
+    for sd, seat in task["games"]:
+        opp_seat = 2 if seat == 1 else 1
+        sim = GalconSim(
+            generate_galcon_map(seed=int(sd), num_planets=26, width=618.0, height=412.0, symmetric=True),
+            [],
+            width=618.0,
+            height=412.0,
+            max_ticks=240,
+            allow_redirect=True,
+            use_cpp=True,
+        )
+        agent.reset()
+        opp.reset()
+        while not sim.done and sim.tick < sim.max_ticks:
+            t = int(sim.tick)
+            phase = "open" if t < 40 else "mid"
+            o_me = agent.act(sim, seat)
+            o_en = opp.act(sim, opp_seat)
+            for st_d, ords in ((my_stats[phase], o_me), (en_stats[phase], o_en)):
+                st_d["ticks"] += 1
+                if not ords:
+                    st_d["hold"] += 1
+                else:
+                    sends = [o for o in ords if isinstance(o, SendOrder)]
+                    redirs = [o for o in ords if isinstance(o, RedirOrder)]
+                    st_d["active"] += 1
+                    st_d["sends"] += len(sends)
+                    st_d["redirs"] += len(redirs)
+                    st_d["pct_sum"] += sum(o.percent for o in sends)
+                    st_d["pct_n"] += len(sends)
+
+            if t in snaps:
+                ms, es = sim.total_ships(seat), sim.total_ships(opp_seat)
+                mp, ep = sim.total_production(seat), sim.total_production(opp_seat)
+                mn = sum(1 for p in sim.planets.values() if p.owner == seat)
+                en = sum(1 for p in sim.planets.values() if p.owner == opp_seat)
+                mfl = sum(f.ships for f in sim.fleets.values() if f.owner == seat)
+                efl = sum(f.ships for f in sim.fleets.values() if f.owner == opp_seat)
+                mx, my = agent._get_mirror(sim, seat)
+                enc = extract_gen6_state(sim, seat, mirror_x=mx, mirror_y=my)
+                net = agent.active_model(sim)
+                with torch.inference_mode():
+                    h, ge = net.encode(
+                        torch.from_numpy(enc.tok).unsqueeze(0),
+                        torch.from_numpy(enc.coords).unsqueeze(0),
+                        torch.from_numpy(enc.ftgt.astype(np.int64)).unsqueeze(0),
+                        torch.from_numpy(enc.glob).unsqueeze(0),
+                        torch.ones((1, enc.tok.shape[0]), dtype=torch.bool),
+                    )
+                    _, _, vt = net.decode_target_and_value(
+                        h,
+                        ge,
+                        torch.ones((1, enc.tok.shape[0]), dtype=torch.bool),
+                        torch.ones((1, len(enc.planet_ids)), dtype=torch.bool),
+                    )
+                    val = float(vt[0].item())
+                snaps[t]["ship_d"].append(float(ms - es))
+                snaps[t]["prod_d"].append(float(mp - ep))
+                snaps[t]["pl_d"].append(float(mn - en))
+                snaps[t]["my_fl"].append(float(mfl))
+                snaps[t]["en_fl"].append(float(efl))
+                snaps[t]["val"].append(val)
+            sim.step({seat: o_me, opp_seat: o_en})
+
+        w = sim.winner()
+        if w == seat:
+            wins += 1
+        elif w == 0:
+            draws += 1
+        else:
+            losses += 1
+        lens.append(int(sim.tick))
+
+    return {
+        "opp": opp_spec,
+        "wins": wins,
+        "draws": draws,
+        "losses": losses,
+        "lens": lens,
+        "snaps": snaps,
+        "my_stats": {ph: dict(c) for ph, c in my_stats.items()},
+        "en_stats": {ph: dict(c) for ph, c in en_stats.items()},
+    }
+
+
+def run_tick_probe(
+    ckpt_path: str | Path,
+    *,
+    opponents: Sequence[str] = ("arena:wafflenn", "arena:waffleopt"),
+    probe_seeds: int = 8,
+    seed_base: int = 40000,
+    workers: int = 2,
+    arena_root: Path = DEFAULT_ARENA_ROOT,
+) -> Dict[str, Any]:
+    """Run parallel tick-by-tick diagnostic probes against key reference opponents."""
+    n_w = max(1, int(workers))
+    tasks: List[Dict[str, Any]] = []
+    for opp in opponents:
+        games = [(seed_base + k, seat) for k in range(int(probe_seeds)) for seat in (1, 2)]
+        chunks = [games[c::n_w] for c in range(n_w) if games[c::n_w]]
+        for ch in chunks:
+            tasks.append(
+                {
+                    "ckpt_path": str(ckpt_path),
+                    "opp_spec": opp,
+                    "games": ch,
+                    "arena_root": str(arena_root),
+                }
+            )
+
+    if n_w <= 1:
+        parts = [_probe_worker(t) for t in tasks]
+    else:
+        with ProcessPoolExecutor(max_workers=n_w, mp_context=_mp_context_for_workers()) as ex:
+            parts = [f.result() for f in as_completed([ex.submit(_probe_worker, t) for t in tasks])]
+
+    merged: Dict[str, Any] = {}
+    for opp in opponents:
+        opp_parts = [p for p in parts if p["opp"] == opp]
+        wins = sum(p["wins"] for p in opp_parts)
+        draws = sum(p["draws"] for p in opp_parts)
+        losses = sum(p["losses"] for p in opp_parts)
+        lens = [ln for p in opp_parts for ln in p["lens"]]
+        tot_g = max(1, wins + draws + losses)
+
+        my_acc = {"open": Counter(), "mid": Counter()}
+        en_acc = {"open": Counter(), "mid": Counter()}
+        for p in opp_parts:
+            for ph in ("open", "mid"):
+                my_acc[ph].update(p["my_stats"][ph])
+                en_acc[ph].update(p["en_stats"][ph])
+
+        def _fmt_phase(c: Counter) -> Dict[str, float]:
+            tk = max(1, c["ticks"])
+            return {
+                "hold_pct": round(100.0 * c["hold"] / tk, 1),
+                "snd_per_t": round(c["sends"] / tk, 2),
+                "rdr_per_t": round(c["redirs"] / tk, 2),
+                "avg_pct": round(c["pct_sum"] / max(1, c["pct_n"]), 1),
+            }
+
+        ticks_out: Dict[str, Dict[str, float]] = {}
+        for t in PROBE_TICKS:
+            sd = [x for p in opp_parts for x in p["snaps"][t]["ship_d"]]
+            pd = [x for p in opp_parts for x in p["snaps"][t]["prod_d"]]
+            pld = [x for p in opp_parts for x in p["snaps"][t]["pl_d"]]
+            mfl = [x for p in opp_parts for x in p["snaps"][t]["my_fl"]]
+            efl = [x for p in opp_parts for x in p["snaps"][t]["en_fl"]]
+            vv = [x for p in opp_parts for x in p["snaps"][t]["val"]]
+            if sd:
+                ticks_out[str(t)] = {
+                    "n": len(sd),
+                    "ship_d": round(float(np.mean(sd)), 1),
+                    "prod_d": round(float(np.mean(pd)), 1),
+                    "pl_d": round(float(np.mean(pld)), 2),
+                    "my_fl": round(float(np.mean(mfl)), 1),
+                    "en_fl": round(float(np.mean(efl)), 1),
+                    "our_val": round(float(np.mean(vv)), 3),
+                }
+
+        merged[opp] = {
+            "w": wins,
+            "d": draws,
+            "l": losses,
+            "win_pct": round(100.0 * (wins + 0.5 * draws) / tot_g, 1),
+            "mean_len": round(float(np.mean(lens)) if lens else 0.0, 1),
+            "ours": {ph: _fmt_phase(my_acc[ph]) for ph in ("open", "mid")},
+            "opp": {ph: _fmt_phase(en_acc[ph]) for ph in ("open", "mid")},
+            "ticks": ticks_out,
+        }
+    return merged
+
+
+def analyze_and_steer(
+    base_dials: Dict[str, Any],
+    *,
+    probe: Dict[str, Any],
+    summary: Dict[str, float],
+    reports: Dict[str, Any],
+    history: Sequence[Dict[str, Any]],
+    ckpt_meta: Optional[Dict[str, Any]] = None,
+    current_promoted: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Compute diagnostic flags and bounded next-wave dial adjustments."""
+    dials = copy.deepcopy(base_dials)
+    flags: Dict[str, Any] = {}
+    reasons: List[str] = []
+
+    # 1. Seed variance / overfit check (40k vs 50k gap and 35k greedy_eval vs held-out trend)
+    pure_40 = float(summary.get("pure_26r_40k", 0.0))
+    pure_50 = float(summary.get("pure_26r_50k", 0.0))
+    pure_avg = float(summary.get("pure_26r_avg", 0.5 * (pure_40 + pure_50)))
+    search_40 = float(summary.get("search_26r_40k", 0.0))
+    search_50 = float(summary.get("search_26r_50k", 0.0))
+    s16_elo = float(summary.get("pure_16r_40k", 1190.0))
+    flags["pure_seed_gap"] = round(abs(pure_40 - pure_50), 1)
+    flags["search_seed_gap"] = round(abs(search_40 - search_50), 1)
+
+    cur_greedy = float((ckpt_meta or {}).get("best_greedy_eval", (ckpt_meta or {}).get("greedy_eval", 0.0)))
+    prev_greedy = 0.0
+    prev_pure = pure_avg
+    if current_promoted is True:
+        stagnation = 0
+    else:
+        stagnation = 1 if current_promoted is False else 0
+        for row in reversed(list(history)):
+            if row.get("promoted"):
+                break
+            stagnation += 1
+    if history:
+        prev_row = history[-1]
+        prev_greedy = float(prev_row.get("greedy_eval", 0.0))
+        prev_pure = float(prev_row.get("pure_26r_avg", pure_avg))
+    eval_overfit = (cur_greedy > 0.0 and prev_greedy > 0.0 and (cur_greedy - prev_greedy) >= 0.02 and (pure_avg - prev_pure) <= -5.0)
+    flags["eval_overfit"] = bool(eval_overfit)
+    flags["stagnation_waves"] = int(stagnation)
+    flags["s16_dip"] = bool(s16_elo < 1180.0)
+
+    # 2. Opening & midgame tempo diagnostics from tick probe
+    wn = probe.get("arena:wafflenn", {})
+    wo = probe.get("arena:waffleopt", {})
+    wn_t40_prod = float(wn.get("ticks", {}).get("40", {}).get("prod_d", 0.0))
+    wo_t30_prod = float(wo.get("ticks", {}).get("30", {}).get("prod_d", 0.0))
+    wn_mid_rdr = float(wn.get("ours", {}).get("mid", {}).get("rdr_per_t", 1.0))
+    wn_open_hold = float(wn.get("ours", {}).get("open", {}).get("hold_pct", 0.0))
+    opening_hole = (wn_t40_prod < -100.0) or (wo_t30_prod < -40.0)
+    midgame_passive = (wn_mid_rdr < 0.35) and bool(wn)
+    flags["opening_hole"] = bool(opening_hole)
+    flags["wn_t40_prod_d"] = wn_t40_prod
+    flags["wo_t30_prod_d"] = wo_t30_prod
+    flags["wn_open_hold_pct"] = wn_open_hold
+    flags["wn_mid_rdr_per_t"] = wn_mid_rdr
+    flags["midgame_passive"] = bool(midgame_passive)
+
+    # 3. Aggregate held-out H2H win rates across pure_26r_40k + pure_26r_50k
+    h2h_totals: Dict[str, List[int]] = {}
+    for key in ("pure_26r_40k", "pure_26r_50k"):
+        rep = reports.get(key, {})
+        for r in rep.get("results", []):
+            acc = h2h_totals.setdefault(str(r["opponent"]), [0, 0, 0])
+            acc[0] += int(r.get("w", 0))
+            acc[1] += int(r.get("d", 0))
+            acc[2] += int(r.get("l", 0))
+    h2h_wr = {
+        k: round(100.0 * (v[0] + 0.5 * v[1]) / max(1, v[0] + v[1] + v[2]), 1)
+        for k, v in h2h_totals.items()
+    }
+    flags["h2h_wr_pct"] = h2h_wr
+
+    # 4. Bounded Auto-Steering Rules (applied on top of remote base_dials when auto_steer=True)
+    if bool(dials.get("auto_steer", True)):
+        ppo = dials.setdefault("ppo", {})
+        ei = dials.setdefault("ei", {})
+
+        # Rule A: Opening production deficit -> ensure opening net gets active RL + early-search EI updates
+        if opening_hole:
+            old_ols = float(ppo.get("open_lr_scale", 0.0))
+            new_ols = min(0.50, max(old_ols, 0.35))
+            ppo["open_lr_scale"] = round(new_ols, 3)
+            ppo["open_lr_scale_even_only"] = False
+            old_oe = int(ei.get("open_epochs", 0))
+            if old_oe < 2:
+                ei["open_epochs"] = 2
+            cur_st = float(ei.get("oracle_search_start_t", 2.0))
+            if wn_t40_prod < -120.0 and cur_st > 2.0:
+                ei["oracle_search_start_t"] = 2.0
+            elif wn_t40_prod < -160.0 and cur_st > 0.0:
+                ei["oracle_search_start_t"] = 0.0
+            reasons.append(
+                f"opening_hole (wn t40 prod_d={wn_t40_prod:+.0f}, wo t30={wo_t30_prod:+.0f}): "
+                f"set open_lr_scale={ppo['open_lr_scale']:.2f}, ei.open_epochs={ei['open_epochs']}, "
+                f"ei.search_t={ei.get('oracle_search_start_t', 2.0):.1f}"
+            )
+
+        # Rule B: standard16 dip -> boost s16_frac slightly
+        if flags["s16_dip"]:
+            ppo["s16_frac"] = round(min(0.28, max(float(ppo.get("s16_frac", 0.15)), 0.24)), 2)
+            reasons.append(f"s16_dip ({s16_elo:.1f} < 1180): raised ppo.s16_frac={ppo['s16_frac']}")
+
+        # Rule C: 35k mini-eval overfit -> rotate eval seed block & tighten KL slightly
+        if eval_overfit:
+            cur_sb = int(ppo.get("eval_seed_base", 35000))
+            next_sb = 35000 + ((cur_sb - 35000 + 1000) % 3000)
+            ppo["eval_seed_base"] = next_sb
+            ppo["kl_coef"] = round(min(0.35, float(ppo.get("kl_coef", 0.15)) + 0.05), 3)
+            ppo["lr"] = round(max(1.0e-5, float(ppo.get("lr", 2.0e-5)) * 0.85), 7)
+            reasons.append(
+                f"eval_overfit (greedy {prev_greedy*100:.1f}%->{cur_greedy*100:.1f}% while pure {prev_pure:.1f}->{pure_avg:.1f}): "
+                f"rotated eval_seed_base={next_sb}, kl_coef={ppo['kl_coef']}, lr={ppo['lr']:.2e}"
+            )
+
+        # Rule D: Dynamic opponent mix tuned to real held-out H2H win rates
+        if h2h_wr:
+            wn_wr = h2h_wr.get("wafflenn", 0.0)
+            wopt_wr = h2h_wr.get("waffleopt", 50.0)
+            waf_wr = h2h_wr.get("waffle", 50.0)
+            pool: List[str] = []
+            # Always keep waffleopt/waffle anchors proportional to remaining losses
+            pool.extend(["waffleopt"] * (3 if wopt_wr < 50.0 else 2))
+            pool.extend(["waffle"] * (2 if waf_wr < 65.0 else 1))
+            pool.append("sparkyn")
+            pool.append("hivemind")
+            # Scale wafflenn weight cleanly as win rate climbs (1 slot if opening_hole or pure>=1645, 2 at >=12%, 3 at >=25%)
+            wn_slots = 3 if wn_wr >= 25.0 else (2 if wn_wr >= 12.0 else (1 if (pure_avg >= 1645.0 or opening_hole) else 0))
+            if wn_slots > 0:
+                pool.extend(["wafflenn"] * wn_slots)
+            if h2h_wr.get("counter", 80.0) < 75.0:
+                pool.append("counter")
+            new_opps = ",".join(pool)
+            if new_opps != ppo.get("opponents"):
+                ppo["opponents"] = new_opps
+                reasons.append(f"dynamic_opponents (wn={wn_wr:.0f}%, wopt={wopt_wr:.0f}%, waf={waf_wr:.0f}%): {new_opps}")
+
+        # Rule E: Stagnation exploration nudge after 2+ flat waves
+        if stagnation >= 2:
+            ppo["temperature"] = round(min(0.56, float(ppo.get("temperature", 0.45)) + 0.05), 3)
+            ei["every_n_waves"] = 1
+            reasons.append(f"stagnation ({stagnation} flat waves): nudged temperature={ppo['temperature']} + ensured EI active")
+
+        if not reasons:
+            reasons.append("healthy progression — keeping remote base dials unchanged")
+    else:
+        reasons.append("auto_steer=false — strictly using remote configs/colab_gen6_dials.json")
+
+    return {
+        "flags": flags,
+        "reasons": reasons,
+        "next_dials": dials,
+    }
+
+
+def _fmt_dials_line(label: str, d: Dict[str, Any]) -> str:
+    ppo = d.get("ppo", {})
+    ei = d.get("ei", {})
+    return (
+        f"**{label}:** `lr={ppo.get('lr')}`, `open_lr_scale={ppo.get('open_lr_scale')}`, "
+        f"`kl_coef={ppo.get('kl_coef')}`, `temp={ppo.get('temperature')}`, `s16_frac={ppo.get('s16_frac')}`, "
+        f"`eval_seed={ppo.get('eval_seed_base')}`, `ei_open_ep={ei.get('open_epochs')}`, "
+        f"`ei_search_t={ei.get('oracle_search_start_t')}`, `opps={ppo.get('opponents')}`"
+    )
+
+
+def format_diagnostics_markdown(
+    tag: str,
+    probe: Dict[str, Any],
+    steer: Dict[str, Any],
+    active_dials: Dict[str, Any],
+) -> str:
+    """Format a compact diagnostic scorecard for Colab stdout, telemetry, and Draft PR descriptions."""
+    flags = steer["flags"]
+    lines: List[str] = [
+        f"### Wave `{tag}` Automated Diagnostics & Self-Steering",
+        "",
+        (
+            f"- **Health flags:** `opening_hole={flags['opening_hole']}` "
+            f"(`wn t40 prod_d={flags['wn_t40_prod_d']:+.0f}`, `wo t30={flags['wo_t30_prod_d']:+.0f}`), "
+            f"`midgame_passive={flags['midgame_passive']}` (`wn mid rdr/t={flags['wn_mid_rdr_per_t']:.2f}`), "
+            f"`eval_overfit={flags['eval_overfit']}`, `s16_dip={flags['s16_dip']}`, "
+            f"`seed_gap(pure/search)={flags['pure_seed_gap']:.1f}/{flags['search_seed_gap']:.1f}`, "
+            f"`stagnation={flags['stagnation_waves']}`"
+        ),
+        "- **Auto-steer decisions:** " + " ; ".join(steer["reasons"]),
+        "",
+        "| Probe Opp | Record (Len) | Open Tempo (`hold` / `snd/t` / `rdr/t`) | Mid Tempo (`hold` / `snd/t` / `rdr/t`) | `t=20` prod | `t=40` prod (`val`) | `t=80` prod |",
+        "|---|---:|---|---|---:|---:|---:|",
+    ]
+    for opp, d in probe.items():
+        op_o = d["ours"]["open"]
+        op_m = d["ours"]["mid"]
+        en_o = d["opp"]["open"]
+        en_m = d["opp"]["mid"]
+        t20 = d["ticks"].get("20", {})
+        t40 = d["ticks"].get("40", {})
+        t80 = d["ticks"].get("80", {})
+        lines.append(
+            f"| `{opp}` | {d['w']}-{d['d']}-{d['l']} ({d['mean_len']:.0f}t) | "
+            f"{op_o['hold_pct']:.0f}%/{op_o['snd_per_t']:.2f}/{op_o['rdr_per_t']:.2f} "
+            f"(opp {en_o['hold_pct']:.0f}%/{en_o['snd_per_t']:.2f}/{en_o['rdr_per_t']:.2f}) | "
+            f"{op_m['hold_pct']:.0f}%/{op_m['snd_per_t']:.2f}/{op_m['rdr_per_t']:.2f} "
+            f"(opp {en_m['hold_pct']:.0f}%/{en_m['snd_per_t']:.2f}/{en_m['rdr_per_t']:.2f}) | "
+            f"{t20.get('prod_d', 0.0):+.0f} | {t40.get('prod_d', 0.0):+.0f} (`{t40.get('our_val', 0.0):+.2f}`) | "
+            f"{t80.get('prod_d', 0.0):+.0f} |"
+        )
+
+    lines.append("")
+    lines.append(_fmt_dials_line("Active dials used this wave", active_dials))
+    next_d = steer.get("next_dials", active_dials)
+    if next_d != active_dials:
+        lines.append(_fmt_dials_line("Steered dials for next wave", next_d))
+    return "\n".join(lines)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Run tick-by-tick wave diagnostics & bounded auto-steer.")
+    ap.add_argument("--ckpt", required=True)
+    ap.add_argument("--tag", default="wave")
+    ap.add_argument("--dials", default="configs/colab_gen6_dials.json")
+    ap.add_argument("--reports-json", default="", help="Optional JSON file containing {summary, reports}.")
+    ap.add_argument("--history-json", default="", help="Optional overnight_history.json path.")
+    ap.add_argument("--current-promoted", choices=("yes", "no", "unknown"), default="unknown")
+    ap.add_argument("--workers", type=int, default=2)
+    ap.add_argument("--probe-seeds", type=int, default=0, help="Override probe_seeds from dials.")
+    ap.add_argument("--arena-root", default=str(DEFAULT_ARENA_ROOT))
+    ap.add_argument("--out-json", default="")
+    ap.add_argument("--out-md", default="")
+    args = ap.parse_args(argv)
+
+    base_dials = json.loads(Path(args.dials).read_text()) if Path(args.dials).is_file() else {}
+    diag_cfg = base_dials.get("diagnostics", {})
+    probe_seeds = int(args.probe_seeds) if int(args.probe_seeds) > 0 else int(diag_cfg.get("probe_seeds", 8))
+    probe_opps = list(diag_cfg.get("probe_opponents", ["arena:wafflenn", "arena:waffleopt"]))
+
+    _, _, _, _, ckpt_meta = load_gen6_bundle(args.ckpt, device="cpu")
+    rep_blob = json.loads(Path(args.reports_json).read_text()) if args.reports_json and Path(args.reports_json).is_file() else {}
+    summary = rep_blob.get("summary", {})
+    reports = rep_blob.get("reports", {})
+    history = json.loads(Path(args.history_json).read_text()) if args.history_json and Path(args.history_json).is_file() else []
+    cur_prom: Optional[bool] = True if args.current_promoted == "yes" else (False if args.current_promoted == "no" else None)
+
+    probe = run_tick_probe(
+        args.ckpt,
+        opponents=probe_opps,
+        probe_seeds=probe_seeds,
+        workers=args.workers,
+        arena_root=Path(args.arena_root),
+    )
+    steer = analyze_and_steer(
+        base_dials,
+        probe=probe,
+        summary=summary,
+        reports=reports,
+        history=history,
+        ckpt_meta=ckpt_meta,
+        current_promoted=cur_prom,
+    )
+    md = format_diagnostics_markdown(args.tag, probe, steer, base_dials)
+    print(md, flush=True)
+
+    payload = {
+        "tag": args.tag,
+        "ckpt": str(args.ckpt),
+        "probe": probe,
+        "flags": steer["flags"],
+        "reasons": steer["reasons"],
+        "next_dials": steer["next_dials"],
+    }
+    if args.out_json:
+        p_j = Path(args.out_json)
+        p_j.parent.mkdir(parents=True, exist_ok=True)
+        p_j.write_text(json.dumps(payload, indent=2))
+    if args.out_md:
+        p_m = Path(args.out_md)
+        p_m.parent.mkdir(parents=True, exist_ok=True)
+        p_m.write_text(md + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
