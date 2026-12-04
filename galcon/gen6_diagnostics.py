@@ -97,11 +97,10 @@ def _probe_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                         torch.from_numpy(enc.glob).unsqueeze(0),
                         torch.ones((1, enc.tok.shape[0]), dtype=torch.bool),
                     )
-                    _, _, vt = net.decode_target_and_value(
+                    vt = net.decode_value_only(
                         h,
                         ge,
                         torch.ones((1, enc.tok.shape[0]), dtype=torch.bool),
-                        torch.ones((1, len(enc.planet_ids)), dtype=torch.bool),
                     )
                     val = float(vt[0].item())
                 snaps[t]["ship_d"].append(float(ms - es))

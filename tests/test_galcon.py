@@ -5054,3 +5054,142 @@ def test_galcon_gen6_fleet_transformer_pipeline(tmp_path):
     bot_fn = load_bot("gen6_search", checkpoint=str(ckpt_p))
     assert isinstance(bot_fn(sim26, 1), list)
 
+
+def test_gen6_inference_parity_and_wdl_temp() -> None:
+    """Verify exact numerical parity (<1e-6) for streamlined Gen 6 decode paths and wdl_temp scaling."""
+    import torch
+
+    from galcon.gen6_model import GEN6_GLOB_DIM, GEN6_SEL_EXTRA_DIM, GEN6_TOKEN_DIM, build_galcon_gen6_transformer
+
+    torch.manual_seed(7)
+    model = build_galcon_gen6_transformer(d_model=32, n_heads=4, n_layers=2, dim_ff=64, dropout=0.0).eval()
+    with torch.inference_mode():
+        for batch_sz, t_len, padded in ((1, 30, False), (3, 36, True)):
+            tok = torch.randn(batch_sz, t_len, GEN6_TOKEN_DIM)
+            coords = torch.rand(batch_sz, t_len, 2)
+            ftgt = torch.full((batch_sz, t_len), -1, dtype=torch.long)
+            ftgt[:, 20:] = torch.randint(0, 20, (batch_sz, t_len - 20))
+            glob = torch.randn(batch_sz, GEN6_GLOB_DIM)
+            tmask = torch.ones(batch_sz, t_len, dtype=torch.bool)
+            if padded:
+                tmask[1, 28:] = False
+                tmask[2, 31:] = False
+            pmask = torch.ones(batch_sz, 20, dtype=torch.bool)
+            if padded:
+                pmask[2, 16:] = False
+
+            h, g = model.encode(tok, coords, ftgt, glob, tmask)
+            act_full, _, val_full = model.decode_target_and_value(h, g, tmask, pmask)
+            act_only = model.decode_target_only(h, g, tmask, pmask)
+            val_only = model.decode_value_only(h, g, tmask, wdl_temp=1.0)
+            assert float((act_full - act_only).abs().max().item()) < 1e-6
+            assert float((val_full - val_only).abs().max().item()) < 1e-6
+
+            val_soft = model.decode_value_only(h, g, tmask, wdl_temp=2.0)
+            assert torch.all(val_soft.abs() <= val_only.abs() + 1e-6)
+
+            tslot = torch.zeros(batch_sz, dtype=torch.long)
+            sel_ex = torch.randn(batch_sz, t_len, GEN6_SEL_EXTRA_DIM)
+            p1, s1 = model.decode_pct_and_sources(h, g, tslot, sel_ex, tmask)
+            p2, s2 = model.decode_pct_and_sources(h, g, tslot, sel_ex, tmask, h_own=model.sel_own_proj(h))
+            assert float((p1 - p2).abs().max().item()) < 1e-6
+            assert float((s1 - s2).abs().max().item()) < 1e-6
+
+
+def test_gen6_diagnostics_autosteer() -> None:
+    """Verify all 5 bounded auto-steer rules and auto_steer=False immutability."""
+    import copy
+    import json
+    from pathlib import Path
+
+    from galcon.gen6_diagnostics import analyze_and_steer, format_diagnostics_markdown
+
+    dials = json.loads((Path(__file__).resolve().parent.parent / "configs" / "colab_gen6_dials.json").read_text())
+    probe = {
+        "arena:wafflenn": {
+            "w": 0, "d": 0, "l": 16, "win_pct": 0.0, "mean_len": 100.0,
+            "ours": {"open": {"hold_pct": 22.0, "snd_per_t": 0.65, "rdr_per_t": 0.1, "avg_pct": 72.0},
+                     "mid": {"hold_pct": 40.0, "snd_per_t": 0.4, "rdr_per_t": 0.18, "avg_pct": 70.0}},
+            "opp": {"open": {"hold_pct": 10.0, "snd_per_t": 1.05, "rdr_per_t": 0.3, "avg_pct": 81.0},
+                    "mid": {"hold_pct": 15.0, "snd_per_t": 0.8, "rdr_per_t": 0.79, "avg_pct": 78.0}},
+            "ticks": {"20": {"prod_d": -80.0}, "40": {"prod_d": -220.0, "our_val": -0.71}, "80": {"prod_d": -100.0}},
+        },
+        "arena:waffleopt": {
+            "w": 10, "d": 0, "l": 6, "win_pct": 62.5, "mean_len": 120.0,
+            "ours": {"open": {"hold_pct": 20.0, "snd_per_t": 0.7, "rdr_per_t": 0.1, "avg_pct": 73.0},
+                     "mid": {"hold_pct": 35.0, "snd_per_t": 0.5, "rdr_per_t": 0.3, "avg_pct": 72.0}},
+            "opp": {"open": {"hold_pct": 12.0, "snd_per_t": 0.9, "rdr_per_t": 0.2, "avg_pct": 79.0},
+                    "mid": {"hold_pct": 20.0, "snd_per_t": 0.7, "rdr_per_t": 0.6, "avg_pct": 76.0}},
+            "ticks": {"20": {"prod_d": -10.0}, "30": {"prod_d": -55.0}, "40": {"prod_d": -10.0, "our_val": 0.10}, "80": {"prod_d": 50.0}},
+        },
+    }
+    summary = {
+        "pure_26r_40k": 1640.0, "pure_26r_50k": 1660.0, "pure_26r_avg": 1650.0,
+        "search_26r_40k": 1720.0, "search_26r_50k": 1700.0, "search_26r_avg": 1710.0,
+        "pure_26nr_40k": 1640.0, "pure_16r_40k": 1165.0,
+    }
+    reports = {
+        "pure_26r_40k": {"results": [{"opponent": "wafflenn", "w": 3, "d": 0, "l": 17}, {"opponent": "waffleopt", "w": 8, "d": 0, "l": 12}]},
+        "pure_26r_50k": {"results": [{"opponent": "wafflenn", "w": 3, "d": 0, "l": 17}, {"opponent": "waffleopt", "w": 10, "d": 0, "l": 10}]},
+    }
+    history = [
+        {"wave": "v21", "promoted": True, "greedy_eval": 0.45, "pure_26r_avg": 1660.0},
+        {"wave": "v22", "promoted": False, "greedy_eval": 0.46, "pure_26r_avg": 1658.0},
+    ]
+    res = analyze_and_steer(dials, probe=probe, summary=summary, reports=reports, history=history, ckpt_meta={"best_greedy_eval": 0.49}, current_promoted=False)
+    nd = res["next_dials"]
+    assert res["flags"]["opening_hole"] and res["flags"]["eval_overfit"] and res["flags"]["s16_dip"]
+    assert res["flags"]["stagnation_waves"] == 2
+    assert nd["ppo"]["open_lr_scale"] >= 0.35 and nd["ei"]["oracle_search_start_t"] == 0.0
+    assert nd["ppo"]["s16_frac"] >= 0.24 and nd["ppo"]["eval_seed_base"] == 36000
+    assert nd["ppo"]["opponents"].count("wafflenn") == 2 and nd["ppo"]["temperature"] > dials["ppo"]["temperature"]
+    assert "Steered dials for next wave" in format_diagnostics_markdown("v23", probe, res, dials)
+
+    d_off = copy.deepcopy(dials)
+    d_off["auto_steer"] = False
+    res_off = analyze_and_steer(d_off, probe=probe, summary=summary, reports=reports, history=history, current_promoted=False)
+    assert res_off["next_dials"] == d_off
+
+
+def test_gen6_pool_cache_invalidation_and_eval_sharding(tmp_path) -> None:
+    """Verify mtime-keyed _BOT_POOL_CACHE reloads overwritten snapshots and eval_arena_elo shard merge is lossless."""
+    import os
+    import torch
+
+    from galcon.gen6_model import build_galcon_gen6_transformer, save_gen6_checkpoint
+    from galcon.gen6_train import _BOT_POOL_CACHE, _load_sparring_bot
+    from scripts.eval_arena_elo import _merge_opponent_shards
+
+    torch.manual_seed(11)
+    m1 = build_galcon_gen6_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64)
+    m2 = build_galcon_gen6_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64)
+    ckpt = tmp_path / "snap_test.pt"
+    save_gen6_checkpoint(ckpt, m1)
+    spec = f"gen6:{ckpt}"
+    _BOT_POOL_CACHE.pop(spec, None)
+    b1 = _load_sparring_bot(spec)
+    b1_again = _load_sparring_bot(spec)
+    assert b1 is b1_again
+
+    # Overwrite the same path with new weights and advance mtime to verify invalidation
+    save_gen6_checkpoint(ckpt, m2)
+    st = os.stat(ckpt)
+    os.utime(ckpt, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    b2 = _load_sparring_bot(spec)
+    assert b2 is not b1
+    assert torch.allclose(b2.main_model.w_dist_slope, m2.w_dist_slope)
+    _BOT_POOL_CACHE.pop(spec, None)
+
+    shards = [
+        {"w": 3, "d": 1, "l": 2, "games": 6, "_ticks_sum": 600, "_t_a_ms": 120.0, "_t_b_ms": 60.0, "_n_ticks": 300,
+         "_sends_a": 18, "_redirs_a": 6, "_sends_b": 24, "_redirs_b": 12},
+        {"w": 4, "d": 0, "l": 2, "games": 6, "_ticks_sum": 720, "_t_a_ms": 180.0, "_t_b_ms": 90.0, "_n_ticks": 300,
+         "_sends_a": 30, "_redirs_a": 12, "_sends_b": 12, "_redirs_b": 6},
+    ]
+    merged = _merge_opponent_shards("waffleopt", shards)
+    assert merged["opponent"] == "waffleopt"
+    assert (merged["w"], merged["d"], merged["l"], merged["games"]) == (7, 1, 4, 12)
+    assert merged["score_pct"] == 62.5
+    assert merged["avg_ticks"] == 110.0
+    assert merged["ms_cand"] == 0.5 and merged["ms_opp"] == 0.25
+    assert merged["sends_cand_pg"] == 4.0 and merged["redirs_cand_pg"] == 1.5
