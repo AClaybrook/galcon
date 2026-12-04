@@ -45,36 +45,37 @@ Across 33 training and search waves (full wave-by-wave log, 3,976-game tables, a
    - **Value recalibration (`galcon/val_recal.py`, 77,777 `v4` states):** Training value heads toward Monte-Carlo game outcomes cut offline `MSE` by `-11.6%` to `-55.1%` yet regressed live Search (`-0.7` to `-6.2 pts`) by compressing opening value contrast (`std(v)` `-8%`) and shifting `p_draw`; pure teacher distillation recovered `+4.2 pts` while remaining flat vs. `w24.pt`.
    - **Large 24pl Search (`96`-game paired gates):** `54–57%` of Large 24pl states contain `ETA > 20` fleets invisible to `v2` (`H=20`) `w24.pt`. Every CPU-only intervention (`large_guard_v3 + large_adv_search`, `w19.pt`, and `ens:w24+w19`) gained `+8.3` to `+12.5 pts` vs. Large Sparky while losing `-12.5` to `-16.7 pts` vs. `w28_pure_lg`, netting `+0.0` to `-2.1 pts` overall.
 
-## Gen 6 (Joint Planet+Fleet Transformer) & Google Colab GPU Training
+## Gen 6.5 (Joint Planet+Fleet Transformer) & Google Colab GPU Training
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/AClaybrook/galcon/blob/main/notebooks/train_gen6_colab.ipynb)
 
-Gen 6 (`galcon/gen6_model.py`, `galcon/gen6_train.py`) introduces joint Planet+Fleet relational self-attention (`L=3, D=128, H=4, ff=256`, ~821k params/net; scalable to Gen 6.5 `L=5, D=192, H=6, ff=384`, 2.58M params/net) with C99 reverse-Dijkstra multi-hop reachability, coordinated target-first `/SEND` + `/REDIR` decoding, a dedicated Redir-OFF specialist slot, and a lightweight `FastGalconCppSim` 1-ply value-guided lookahead wrapper (`gen6_search`).
+Gen 6.5 (`galcon/gen6_model.py`, `galcon/gen6_train.py`, `galcon/gen6_diagnostics.py`) scales the Joint Planet+Fleet relational self-attention transformer to **`L=5, D=192, H=6, ff=384` (`2.58M` params/net, stored compactly as `12.04 MB` fp16 at `checkpoints/galcon_gen6_pure.pt`)** with C99 reverse-Dijkstra multi-hop reachability, coordinated target-first `/SEND` + `/REDIR` decoding, dedicated opening + Redir-OFF specialist slots, and a lightweight `FastGalconCppSim` 1-ply value-guided lookahead wrapper (`gen6_search`).
 
-Held-out calibrated Elo benchmarks (`scripts/eval_arena_elo.py` vs. `esparano/galcon-bot-arena`, `seed_base=40000` / `50000`):
+Held-out calibrated Elo benchmarks (`scripts/eval_arena_elo.py` vs. `esparano/galcon-bot-arena`, `seed_base=40000` / `50000`, Wave `v21`):
 
-| Mode | `standard26` Redir-ON (320g avg) | `standard26` Redir-OFF (`40k`) | `standard16` Redir-ON (`40k`) | Latency (G4 / 1-CPU) |
+| Mode | `standard26` Redir-ON (320g avg) | `standard26` Redir-OFF (`40k`) | `standard16` Redir-ON (`40k`) | Latency (1-CPU) |
 |---|---:|---:|---:|---:|
-| **`gen6_pure`** (`checkpoints/galcon_gen6_pure.pt`, Wave `v19`) | **`1640.8`** *(Rank #4/14: `1638.3` 40k / `1643.2` 50k; `13-7` vs `waffleopt` on 50k)* | **`1640.0 ± 72.7`** *(Rank #3/14)* | **`1160.6 ± 42.8`** *(peak `1190.9` on `v1`)* | `1.7 / 5.5 ms/t` |
-| **`gen6_search`** (`GalconGen6SearchAgent`, Wave `v19`) | **`1664.4`** *(Rank #4/14: `1661.5` 40k / `1667.3` 50k; peak `1685.8` #3/14 on `v15`)* | — | — | `5.5 / 19 ms/t` |
+| **`gen6_pure`** (`checkpoints/galcon_gen6_pure.pt`, Wave `v21`) | **`1659.1`** *(Rank `#4/14`: `1654.4` 40k / `1663.7` 50k; `27-13` vs `waffle`, `35-5` vs `counter`)* | **`1640.0 ± 72.7`** *(Rank `#3/14`, `14-6` vs `waffleopt`)* | **`1190.9 ± 42.9`** *(Rank `#6/26`, `9-7` vs `waffleopt`, `10-6` vs `waffle`)* | `~10.0 ms/t` (`5.6 ms/t` Redir-OFF) |
+| **`gen6_search`** (`GalconGen6SearchAgent`, Wave `v21`) | **`1718.3`** *(Rank `#3/14` on both: `1755.4` 40k `20-0` vs `counter` / `1681.3` 50k; `20-20` vs `waffleopt`, `30-10` vs `waffle`)* | — | — | `~31.7 ms/t` |
 
 ### Moving to Google Colab for GPU Training
 
 1. Click **Open in Colab** above (or open `notebooks/train_gen6_colab.ipynb` in Colab) and select `Runtime -> Change runtime type -> G4 GPU` (auto-scales to `A100` / `L4` / `T4`).
-2. Add a scoped fine-grained GitHub PAT (`Contents: R&W`, `Pull requests: R&W`) in Colab **Secrets (`🔑`)** as `GITHUB_TOKEN` with **Notebook access: ON**, then click **Runtime -> Run all** — the notebook automatically runs Gen 6.5 (`L=5, D=192`) warm-start distillation, chains gated `gen6_search` EI + patience-gated `bf16` Factored-PPO waves, vets every wave on held-out `40000`/`50000` seeds, and opens Draft PRs (`colab/gen6-vN -> main`) whenever a wave beats `main`.
+2. Add a scoped fine-grained GitHub PAT (`Contents: R&W`, `Pull requests: R&W`) in Colab **Secrets (`🔑`)** as `GITHUB_TOKEN` with **Notebook access: ON**, then click **Runtime -> Run all** — the notebook hot-reloads live dials from `configs/colab_gen6_dials.json` (`colab/dials` branch or `main`) before every wave, chains gated `gen6_search@<t>` EI + patience-gated `bf16` Factored-PPO waves, runs automated tick-by-tick diagnostics (`galcon/gen6_diagnostics.py`), pushes lightweight per-wave reports to `colab/telemetry`, and opens Draft PRs (`colab/gen6-vN -> main`) whenever a wave beats `main`.
 3. CLI equivalent on any CUDA machine:
 
 ```bash
 # Optional AlphaZero Expert Iteration (our own gen6_search -> gen6_pure; zero wafflenn cloning)
-python3 -m galcon.gen6_train collect --games 960 --workers 32 --oracle gen6_search:checkpoints/galcon_gen6_pure.pt --noredir-frac 0.0 --s16-frac 0.15 --out outputs/ei_search.npz
-python3 -m galcon.gen6_train train_bc --data outputs/ei_search.npz --init checkpoints/galcon_gen6_pure.pt --out checkpoints/gen6_ei.pt --epochs 3 --open-epochs 0 --batch-size 512 --lr 8e-5 --device auto
+python3 -m galcon.gen6_train collect --games 960 --workers 32 --oracle gen6_search@2.0:checkpoints/galcon_gen6_pure.pt --noredir-frac 0.0 --s16-frac 0.15 --out outputs/ei_search.npz
+python3 -m galcon.gen6_train train_bc --data outputs/ei_search.npz --init checkpoints/galcon_gen6_pure.pt --out checkpoints/gen6_ei.pt --epochs 3 --open-epochs 2 --batch-size 512 --lr 8e-5 --device auto
 
 # Teacher-free Factored-PPO (bf16 GPU updates + spawn CPU C++ rollouts + 80g greedy gating + patience early-stop)
-python3 -m galcon.gen6_train train_ppo --init checkpoints/gen6_ei.pt --ref-ckpt checkpoints/gen6_ei.pt --out checkpoints/gen6_ppo.pt --iters 14 --episodes 128 --workers 32 --lr 2.0e-5 --open-lr-scale 0.0 --ppo-epochs 2 --batch-size 512 --kl-coef 0.15 --target-kl 0.15 --max-kl 0.45 --patience 5 --temperature 0.45 --noredir-frac 0.0 --s16-frac 0.15 --opponents waffleopt,waffleopt,waffleopt,waffle,waffle,sparkyn,counter,hivemind --device auto
+python3 -m galcon.gen6_train train_ppo --init checkpoints/gen6_ei.pt --ref-ckpt checkpoints/gen6_ei.pt --out checkpoints/gen6_ppo.pt --iters 14 --episodes 128 --workers 32 --lr 2.0e-5 --open-lr-scale 0.30 --ppo-epochs 2 --batch-size 512 --kl-coef 0.15 --target-kl 0.15 --max-kl 0.45 --patience 5 --temperature 0.45 --noredir-frac 0.0 --s16-frac 0.18 --opponents waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn --device auto
 
-# Held-out calibrated Elo evaluation
+# Held-out calibrated Elo evaluation & tick-by-tick wave diagnostics
 python3 scripts/eval_arena_elo.py --bot gen6 --checkpoint checkpoints/gen6_ppo.pt --arena standard26 --seeds 10 --seed-base 40000 --workers 32
 python3 scripts/eval_arena_elo.py --bot gen6_search --checkpoint checkpoints/gen6_ppo.pt --arena standard26 --seeds 10 --seed-base 40000 --workers 32
+python3 -m galcon.gen6_diagnostics --ckpt checkpoints/gen6_ppo.pt --tag local --workers 8
 ```
 
 ## Setup
@@ -90,6 +91,8 @@ pytest -q tests/test_galcon.py       # full test suite
 
 ```bash
 # Play locally in your browser (zero extra deps — real 20Hz C++ multi-ship swarm physics + 60fps UI):
+python3 -m galcon.play --bot gen6_pure    # Gen 6.5 Pure neural (v21, 1659.1 arena Elo, ~10 ms/t)
+python3 -m galcon.play --bot gen6_search  # Gen 6.5 1-ply Search (v21, 1718.3 arena Elo, ~32 ms/t)
 python3 -m galcon.play --bot random       # Sandbox (~590 Elo, great for first games)
 python3 -m galcon.play --bot easy         # Macro heuristic (~1193 Elo, steady beginner bot)
 python3 -m galcon.play --bot medium       # Gen 3 Pure neural (~1513 Elo)
@@ -98,7 +101,8 @@ python3 -m galcon.play --bot expert       # Gen 5 routed Search w31_search (~192
 python3 -m galcon.play --bot w24_pure     # Or pick any exact named model alias (--list-bots for all)
 
 # Play through Phil Hassey's gbots CLI (accepts the exact same --bot presets & named model aliases):
-./gbots pipe -exec "python3 -m galcon.gbots_client --bot easy"
+./gbots pipe -exec "python3 -m galcon.gbots_client --bot gen6_pure"
+./gbots pipe -exec "python3 -m galcon.gbots_client --bot gen6_search"
 ./gbots pipe -exec "python3 -m galcon.gbots_client --bot w31_search"
 ./gbots pipe -exec "python3 -m galcon.gbots_client --bot w30_pure"
 ```
@@ -107,8 +111,8 @@ python3 -m galcon.play --bot w24_pure     # Or pick any exact named model alias 
 # Direct Python import (works from any working directory after `pip install -e .`):
 from galcon import GalconSim, list_bots, load_bot
 
-print(list_bots())               # Difficulty presets + named models (w31_search, w25_search, w30_pure, w24_pure, ...)
-bot = load_bot("w24_pure")       # or "random", "easy", "medium", "hard", "expert", "w31_search", "w29_pure_c6", ...
+print(list_bots())               # Difficulty presets + named models (gen6_pure, gen6_search, w31_search, w30_pure, ...)
+bot = load_bot("gen6_pure")      # or "gen6_search", "w31_search", "w30_pure", "easy", ...
 sim = GalconSim.create(seed=42, num_planets=18)
 orders = bot(sim, player=1)
 ```
