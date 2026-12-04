@@ -1007,6 +1007,23 @@ class GalconGen6Transformer(nn.Module):
             tgt_logits = tgt_logits.masked_fill(~planet_mask, -1e9)
         return torch.cat([hold_logit, tgt_logits], dim=-1)
 
+    def decode_wdl_logits(
+        self,
+        h: torch.Tensor,
+        g_emb: torch.Tensor,
+        tok_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute only raw 3-class WDL logits ``(B, 3)`` without running policy target/hold heads."""
+        B, _, D = h.shape
+        mean_h = self._mean_pool(h, tok_mask)
+        k = self.val_key(h)
+        v = self.val_val(h)
+        q_logits = torch.einsum("qd,btd->bqt", self.val_queries, k) * (D ** -0.5)
+        if not self._all_valid_cpu(tok_mask):
+            q_logits = q_logits.masked_fill(~tok_mask.unsqueeze(1), -1e9)
+        q_pool = torch.matmul(F.softmax(q_logits, dim=-1), v).reshape(B, -1)
+        return self.val_wdl_head(torch.cat([q_pool, mean_h, g_emb], dim=-1))
+
     def decode_value_only(
         self,
         h: torch.Tensor,
@@ -1016,15 +1033,7 @@ class GalconGen6Transformer(nn.Module):
         wdl_temp: float = 1.0,
     ) -> torch.Tensor:
         """Compute only scalar WDL ``value (B,)`` without running policy target/hold heads."""
-        B, _, D = h.shape
-        mean_h = self._mean_pool(h, tok_mask)
-        k = self.val_key(h)
-        v = self.val_val(h)
-        q_logits = torch.einsum("qd,btd->bqt", self.val_queries, k) * (D ** -0.5)
-        if not self._all_valid_cpu(tok_mask):
-            q_logits = q_logits.masked_fill(~tok_mask.unsqueeze(1), -1e9)
-        q_pool = torch.matmul(F.softmax(q_logits, dim=-1), v).reshape(B, -1)
-        wdl_logits = self.val_wdl_head(torch.cat([q_pool, mean_h, g_emb], dim=-1))
+        wdl_logits = self.decode_wdl_logits(h, g_emb, tok_mask)
         if wdl_temp != 1.0:
             wdl_logits = wdl_logits / float(wdl_temp)
         wdl_p = F.softmax(wdl_logits, dim=-1)
@@ -1036,26 +1045,14 @@ class GalconGen6Transformer(nn.Module):
         g_emb: torch.Tensor,
         tok_mask: torch.Tensor,
         planet_mask: torch.Tensor,
+        *,
+        detach_val_input: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return ``(action_logits (B, P+1), wdl_logits (B, 3), value (B,))``."""
-        B, T, D = h.shape
-        P = planet_mask.shape[1]
-        mean_h = self._mean_pool(h, tok_mask)
-
-        hold_logit = self.hold_head(torch.cat([mean_h, g_emb], dim=-1))  # (B, 1)
-        tgt_logits = self.tgt_head(h[:, :P]).squeeze(-1)  # (B, P)
-        if not self._all_valid_cpu(planet_mask):
-            tgt_logits = tgt_logits.masked_fill(~planet_mask, -1e9)
-        action_logits = torch.cat([hold_logit, tgt_logits], dim=-1)  # (B, P+1), 0 = HOLD
-
-        # Multi-query WDL value head
-        k = self.val_key(h)
-        v = self.val_val(h)
-        q_logits = torch.einsum("qd,btd->bqt", self.val_queries, k) * (D ** -0.5)
-        if not self._all_valid_cpu(tok_mask):
-            q_logits = q_logits.masked_fill(~tok_mask.unsqueeze(1), -1e9)
-        q_pool = torch.matmul(F.softmax(q_logits, dim=-1), v).reshape(B, -1)
-        wdl_logits = self.val_wdl_head(torch.cat([q_pool, mean_h, g_emb], dim=-1))
+        action_logits = self.decode_target_only(h, g_emb, tok_mask, planet_mask)
+        hv = h.detach() if detach_val_input else h
+        gv = g_emb.detach() if detach_val_input else g_emb
+        wdl_logits = self.decode_wdl_logits(hv, gv, tok_mask)
         wdl_p = F.softmax(wdl_logits, dim=-1)
         value = (wdl_p[:, 2] - wdl_p[:, 0]).clamp(-1.0, 1.0)
         return action_logits, wdl_logits, value

@@ -347,7 +347,18 @@ def _collect_game_chunk(task: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dic
     specs = list(task["game_specs"])
 
     samples: List[Dict[str, Any]] = []
-    stats = {"games": 0, "p1_win": 0, "p2_win": 0, "draw": 0, "policy_ticks": 0, "redir_ticks": 0, "hold_ticks": 0}
+    stats = {
+        "games": 0,
+        "p1_win": 0,
+        "p2_win": 0,
+        "draw": 0,
+        "oracle_wins": 0,
+        "oracle_draws": 0,
+        "oracle_losses": 0,
+        "policy_ticks": 0,
+        "redir_ticks": 0,
+        "hold_ticks": 0,
+    }
 
     for gs in specs:
         b1 = _load_sparring_bot(gs["bot1"], arena_root)
@@ -417,6 +428,7 @@ def _collect_game_chunk(task: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dic
             stats["draw"] += 1
 
         coherent_mode = bool(gs.get("coherent", False))
+        win_only_policy = bool(gs.get("win_only_policy", False))
         for pl in (1, 2):
             if win == pl:
                 wdl = 2
@@ -424,10 +436,21 @@ def _collect_game_chunk(task: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dic
                 wdl = 1
             else:
                 wdl = 0
-            keep_policy = (pl in policy_seats) if coherent_mode else (win == pl)
+            if pl in policy_seats:
+                if win == pl:
+                    stats["oracle_wins"] += 1
+                elif win == 0:
+                    stats["oracle_draws"] += 1
+                else:
+                    stats["oracle_losses"] += 1
+            if coherent_mode:
+                keep_policy = (pl in policy_seats) and ((not win_only_policy) or (win == pl) or (win == 0))
+            else:
+                keep_policy = win == pl
 
             for enc, act_idx, pct_b, has_pct, sel_t, sel_ex, legal_s, t_cur in traj[pl]:
-                if not keep_policy and rng.random() > 0.30:
+                # Always retain oracle-seat losing trajectories for WDL calibration (has_policy=0); subsample opponent seats.
+                if not keep_policy and (pl not in policy_seats) and rng.random() > 0.30:
                     continue
                 if keep_policy:
                     if act_idx == 0:
@@ -467,6 +490,7 @@ def collect_bc_dataset(
     student: Optional[str] = None,
     noredir_frac: float = 0.20,
     s16_frac: float = 0.20,
+    win_only_policy: Optional[bool] = None,
     arena_root: Path = DEFAULT_ARENA_ROOT,
 ) -> Path:
     """Collect coherent single-oracle BC or live-rollout DAgger demonstrations on calibrated G2 physics.
@@ -480,6 +504,8 @@ def collect_bc_dataset(
     t0 = time.perf_counter()
     has_arena = arena_root.is_dir()
     oracle_spec = oracle if (has_arena and oracle) else "ours:w30_pure_std"
+    is_search_ei = oracle_spec.startswith("gen6_search:") or oracle_spec.startswith("gen6_search@")
+    use_win_only = (is_search_ei and not student and int(num_games) >= 16) if win_only_policy is None else bool(win_only_policy)
     if has_arena:
         # Diverse opponents against the coherent algorithmic teacher (or live student in DAgger mode)
         opps_on = [
@@ -490,10 +516,10 @@ def collect_bc_dataset(
             "ours:w30_pure_std",
             "arena:hivemind",
         ]
-        if oracle_spec.startswith("gen6_search:") or oracle_spec.startswith("gen6_search@"):
+        if is_search_ei:
             ckpt_s = oracle_spec.split(":", 1)[1]
             self_spec = f"gen6:{ckpt_s}"
-            opps_on = ["arena:waffleopt", "arena:waffleopt", "arena:waffle", self_spec, "arena:sparkyn", "arena:hivemind"]
+            opps_on = ["arena:waffleopt", "arena:waffleopt", "arena:waffle", self_spec, "arena:sparkyn", "arena:counter", "arena:hivemind"]
             opps_16 = ["arena:waffleopt", "arena:waffle", self_spec, "arena:sparkyn", "arena:counter", "arena:hivemind"]
         elif student or oracle_spec != "arena:waffleopt":
             opps_on = ["arena:waffleopt", "arena:waffle", "arena:sparkyn", "arena:counter", "arena:sparky", "arena:hivemind"]
@@ -536,6 +562,7 @@ def collect_bc_dataset(
                 "oracle": oracle_spec if student else None,
                 "policy_seats": [seat_a],
                 "coherent": True,
+                "win_only_policy": use_win_only,
             }
         )
 
@@ -544,7 +571,18 @@ def collect_bc_dataset(
     tasks = [{"game_specs": ch, "rng_seed": seed_base + 7919 * idx, "arena_root": str(arena_root)} for idx, ch in enumerate(chunks)]
 
     all_samples: List[Dict[str, Any]] = []
-    tot = {"games": 0, "p1_win": 0, "p2_win": 0, "draw": 0, "policy_ticks": 0, "redir_ticks": 0, "hold_ticks": 0}
+    tot = {
+        "games": 0,
+        "p1_win": 0,
+        "p2_win": 0,
+        "draw": 0,
+        "oracle_wins": 0,
+        "oracle_draws": 0,
+        "oracle_losses": 0,
+        "policy_ticks": 0,
+        "redir_ticks": 0,
+        "hold_ticks": 0,
+    }
     if workers <= 1:
         for t in tasks:
             s_part, st = _collect_game_chunk(t)
@@ -625,9 +663,11 @@ def collect_bc_dataset(
         ticks=ticks,
     )
     elapsed = time.perf_counter() - t0
+    ow, od, ol = tot["oracle_wins"], tot["oracle_draws"], tot["oracle_losses"]
+    wr_pct = 100.0 * (ow + 0.5 * od) / max(1, ow + od + ol)
     print(
-        f"[gen6 collect] {tot['games']}g -> {n:,} samples ({tot['policy_ticks']:,} policy, "
-        f"{tot['redir_ticks']:,} redir, {tot['hold_ticks']:,} hold) in {elapsed:.1f}s -> {out}",
+        f"[gen6 collect] {tot['games']}g (oracle {ow}-{od}-{ol} {wr_pct:.1f}%, win_only={use_win_only}) -> {n:,} samples "
+        f"({tot['policy_ticks']:,} policy, {tot['redir_ticks']:,} redir, {tot['hold_ticks']:,} hold) in {elapsed:.1f}s -> {out}",
         flush=True,
     )
     return out
@@ -779,12 +819,21 @@ def _train_bc_phase(
     tag: str,
     seed: int = 42,
     device: str | torch.device = "cpu",
+    ref_model: Optional[GalconGen6Transformer] = None,
+    kl_coef: float = 0.0,
+    wdl_coef: float = 0.5,
+    detach_val_input: bool = False,
+    select_on_policy: bool = False,
     on_best: Optional[Any] = None,
 ) -> Dict[str, float]:
     dev = _resolve_device(device)
     if dev.type == "cpu":
         torch.set_num_threads(max(1, os.cpu_count() or 2))
     model.to(dev)
+    use_kl = (ref_model is not None) and (float(kl_coef) > 0.0)
+    use_wdl = float(wdl_coef) > 0.0
+    if use_kl and ref_model is not None:
+        ref_model.to(dev).eval()
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs), eta_min=lr * 0.1)
     rng = random.Random(seed)
@@ -811,30 +860,52 @@ def _train_bc_phase(
         t0 = time.perf_counter()
         model.train()
         batches = _make_length_bucketed_batches(train_indices, lengths, batch_size, rng)
-        tr_loss = tr_tgt = tr_sel = tr_wdl = 0.0
+        tr_loss = tr_tgt = tr_sel = tr_wdl = tr_kl = 0.0
         n_batches = 0
 
         for b_idxs in batches:
             b = {k: v.to(dev, non_blocking=non_block) for k, v in ds.collate(b_idxs).items()}
             with _amp_ctx(dev):
                 h, g = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
-                act_logits, wdl_logits, _ = model.decode_target_and_value(h, g, b["tok_mask"], b["planet_mask"])
+                if use_wdl:
+                    act_logits, wdl_logits, _ = model.decode_target_and_value(
+                        h, g, b["tok_mask"], b["planet_mask"], detach_val_input=detach_val_input
+                    )
+                else:
+                    act_logits = model.decode_target_only(h, g, b["tok_mask"], b["planet_mask"])
+                    wdl_logits = None
             act_logits = _apply_gen6_act_calib(act_logits.float(), b["glob"])
-            wdl_logits = wdl_logits.float()
-
-            loss_wdl = F.cross_entropy(wdl_logits, b["wdl"], weight=wdl_weight, label_smoothing=0.05)
+            loss_wdl = (
+                F.cross_entropy(wdl_logits.float(), b["wdl"], weight=wdl_weight, label_smoothing=0.05)
+                if (use_wdl and wdl_logits is not None)
+                else zero
+            )
             pol_m = b["has_policy"]
+            loss_kl = zero
             if pol_m.any():
-                loss_tgt = F.cross_entropy(act_logits[pol_m], b["act_idx"][pol_m])
+                act_pol = act_logits[pol_m]
+                loss_tgt = F.cross_entropy(act_pol, b["act_idx"][pol_m])
+                rh = rg = None
+                if use_kl and ref_model is not None:
+                    with torch.inference_mode(), _amp_ctx(dev):
+                        rh, rg = ref_model.encode(
+                            b["tok"][pol_m], b["coords"][pol_m], b["ftgt"][pol_m], b["glob"][pol_m], b["tok_mask"][pol_m]
+                        )
+                        ref_act = ref_model.decode_target_only(rh, rg, b["tok_mask"][pol_m], b["planet_mask"][pol_m])
+                    ref_act = _apply_gen6_act_calib(ref_act.float(), b["glob"][pol_m])
+                    p_act = F.softmax(act_pol, dim=-1)
+                    loss_kl = (p_act * (F.log_softmax(act_pol, dim=-1) - F.log_softmax(ref_act, dim=-1)).clamp(-20.0, 20.0)).sum(dim=-1).mean()
+
                 active_m = pol_m & (b["act_idx"] > 0)
                 if active_m.any():
+                    max_p = int(b["planet_mask"].shape[1])
                     tslot = (b["act_idx"][active_m] - 1).clamp(min=0)
                     with _amp_ctx(dev):
                         pct_logits, sel_logits = model.decode_pct_and_sources(
                             h[active_m], g[active_m], tslot, b["sel_ex"][active_m], b["legal_s"][active_m]
                         )
                     pct_logits = pct_logits.float()
-                    sel_logits = _apply_gen6_sel_calib(sel_logits.float(), b["glob"][active_m], int(b["planet_mask"].shape[1]))
+                    sel_logits = _apply_gen6_sel_calib(sel_logits.float(), b["glob"][active_m], max_p)
                     pct_m = b["has_pct"][active_m]
                     loss_pct = F.cross_entropy(pct_logits[pct_m], b["pct_bucket"][active_m][pct_m]) if pct_m.any() else zero
                     lm = b["legal_s"][active_m]
@@ -842,6 +913,22 @@ def _train_bc_phase(
                         loss_sel = F.binary_cross_entropy_with_logits(sel_logits[lm], b["sel_t"][active_m][lm])
                     else:
                         loss_sel = zero
+                    if use_kl and ref_model is not None and rh is not None and rg is not None:
+                        act_sub = b["act_idx"][pol_m] > 0
+                        with torch.inference_mode(), _amp_ctx(dev):
+                            ref_pct, ref_sel = ref_model.decode_pct_and_sources(
+                                rh[act_sub], rg[act_sub], tslot, b["sel_ex"][active_m], b["legal_s"][active_m]
+                            )
+                        ref_pct = ref_pct.float()
+                        ref_sel = _apply_gen6_sel_calib(ref_sel.float(), b["glob"][active_m], max_p)
+                        p_pct = F.softmax(pct_logits, dim=-1)
+                        kl_pct = (p_pct * (F.log_softmax(pct_logits, dim=-1) - F.log_softmax(ref_pct, dim=-1)).clamp(-20.0, 20.0)).sum(dim=-1).mean()
+                        lm_f = lm.float()
+                        lm_cnt = lm_f.sum(dim=-1).clamp(min=1.0)
+                        sp = torch.sigmoid(sel_logits).clamp(1e-5, 1.0 - 1e-5)
+                        rsp = torch.sigmoid(ref_sel).clamp(1e-5, 1.0 - 1e-5)
+                        kl_sel = (((sp * (sp / rsp).log() + (1.0 - sp) * ((1.0 - sp) / (1.0 - rsp)).log()) * lm_f).sum(dim=-1) / lm_cnt).mean()
+                        loss_kl = loss_kl + 0.25 * kl_pct + 2.0 * kl_sel
                 else:
                     loss_pct = zero
                     loss_sel = zero
@@ -850,7 +937,9 @@ def _train_bc_phase(
                 loss_pct = zero
                 loss_sel = zero
 
-            loss = loss_tgt + 0.35 * loss_pct + 2.0 * loss_sel + 0.5 * loss_wdl
+            loss = loss_tgt + 0.35 * loss_pct + 2.0 * loss_sel + float(wdl_coef) * loss_wdl + float(kl_coef) * loss_kl
+            if not loss.requires_grad:
+                continue
             opt.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(model.parameters(), 1.5)
@@ -860,28 +949,37 @@ def _train_bc_phase(
             tr_tgt += float(loss_tgt.item())
             tr_sel += float(loss_sel.item())
             tr_wdl += float(loss_wdl.item())
+            tr_kl += float(loss_kl.item())
             n_batches += 1
 
         sched.step()
 
         # Validation
         model.eval()
-        val_loss = val_acc = val_cnt = val_sel_sum = val_sel_n = 0.0
+        val_loss = val_pol_sum = val_pol_n = val_acc = val_cnt = val_sel_sum = val_sel_n = 0.0
         with torch.inference_mode():
             for b_idxs in val_batches:
                 b = {k: v.to(dev, non_blocking=non_block) for k, v in ds.collate(b_idxs).items()}
                 with _amp_ctx(dev):
                     h, g = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
-                    act_logits, wdl_logits, _ = model.decode_target_and_value(h, g, b["tok_mask"], b["planet_mask"])
+                    if use_wdl:
+                        act_logits, wdl_logits, _ = model.decode_target_and_value(h, g, b["tok_mask"], b["planet_mask"])
+                    else:
+                        act_logits = model.decode_target_only(h, g, b["tok_mask"], b["planet_mask"])
+                        wdl_logits = None
                 act_logits = _apply_gen6_act_calib(act_logits.float(), b["glob"])
-                wdl_logits = wdl_logits.float()
-                lw = F.cross_entropy(wdl_logits, b["wdl"], weight=wdl_weight, label_smoothing=0.05)
+                lw = (
+                    F.cross_entropy(wdl_logits.float(), b["wdl"], weight=wdl_weight, label_smoothing=0.05)
+                    if (use_wdl and wdl_logits is not None)
+                    else zero
+                )
                 pm = b["has_policy"]
                 if pm.any():
                     lt = F.cross_entropy(act_logits[pm], b["act_idx"][pm])
                     preds = act_logits[pm].argmax(dim=-1)
+                    pm_n = float(pm.sum().item())
                     val_acc += float((preds == b["act_idx"][pm]).float().sum().item())
-                    val_cnt += float(pm.sum().item())
+                    val_cnt += pm_n
                     am = pm & (b["act_idx"] > 0)
                     if am.any():
                         tslot = (b["act_idx"][am] - 1).clamp(min=0)
@@ -894,28 +992,36 @@ def _train_bc_phase(
                         val_sel_n += 1.0
                     else:
                         ls = zero
-                    val_loss += float((lt + 2.0 * ls + 0.5 * lw).item()) * len(b["wdl"])
+                    pol_l = float((lt + 2.0 * ls).item())
+                    val_pol_sum += pol_l * pm_n
+                    val_pol_n += pm_n
+                    val_loss += (pol_l + float(wdl_coef) * float(lw.item())) * len(b["wdl"])
                 else:
-                    val_loss += float((0.5 * lw).item()) * len(b["wdl"])
+                    val_loss += float(wdl_coef) * float(lw.item()) * len(b["wdl"])
         val_loss /= max(1, len(val_indices))
+        val_pol = val_pol_sum / max(1.0, val_pol_n)
         val_acc = val_acc / max(1.0, val_cnt)
         val_sel = val_sel_sum / max(1.0, val_sel_n)
+        score_loss = val_pol if (select_on_policy and val_pol_n > 0.0) else val_loss
         dt = time.perf_counter() - t0
         last_metrics = {
             "val_loss": round(val_loss, 4),
+            "val_pol_loss": round(val_pol, 4),
             "val_tgt_acc": round(val_acc * 100.0, 1),
             "val_sel_bce": round(val_sel, 4),
             "train_loss": round(tr_loss / max(1, n_batches), 4),
+            "train_kl": round(tr_kl / max(1, n_batches), 4),
         }
-        if val_loss < best_val:
-            best_val = val_loss
+        if score_loss < best_val:
+            best_val = score_loss
             best_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             if on_best is not None:
                 on_best(model, last_metrics)
+        kl_s = f" kl={tr_kl/max(1,n_batches):.3f}" if use_kl else ""
         print(
             f"  [{tag} ep {ep:2d}/{epochs}] tr={tr_loss/max(1,n_batches):.3f} "
-            f"(tgt={tr_tgt/max(1,n_batches):.3f} sel={tr_sel/max(1,n_batches):.3f} wdl={tr_wdl/max(1,n_batches):.3f}) "
-            f"val={val_loss:.3f} tgt_acc={val_acc*100:4.1f}% sel={val_sel:.3f} ({dt:.1f}s)",
+            f"(tgt={tr_tgt/max(1,n_batches):.3f} sel={tr_sel/max(1,n_batches):.3f} wdl={tr_wdl/max(1,n_batches):.3f}{kl_s}) "
+            f"val={val_loss:.3f} val_pol={val_pol:.3f} tgt_acc={val_acc*100:4.1f}% sel={val_sel:.3f} ({dt:.1f}s)",
             flush=True,
         )
 
@@ -937,6 +1043,8 @@ def train_bc(
     open_epochs: int = 8,
     batch_size: int = 64,
     lr: float = 1.5e-3,
+    kl_coef: float = 0.0,
+    wdl_coef: float = 0.5,
     seed: int = 42,
     device: str | torch.device = "auto",
 ) -> Path:
@@ -950,6 +1058,7 @@ def train_bc(
     tr_all = perm[:split]
     va_all = perm[split:]
 
+    is_warm = bool(init_ckpt)
     if init_ckpt:
         main_model, prev_open, prev_noredir, _, _ = load_gen6_bundle(init_ckpt, device="cpu")
         n_layers = main_model.n_layers
@@ -964,9 +1073,13 @@ def train_bc(
         src_main, _, src_nr, _, _ = load_gen6_bundle(noredir_from, device="cpu")
         prev_noredir = src_nr if src_nr is not None else src_main
     n_params = sum(p.numel() for p in main_model.parameters())
-    print(f"[gen6 train_bc] {ds.n:,} samples | L={n_layers} D={d_model} ({n_params:,} params) | device={dev} | noredir_bundled={prev_noredir is not None}", flush=True)
+    print(
+        f"[gen6 train_bc] {ds.n:,} samples | L={n_layers} D={d_model} ({n_params:,} params) | "
+        f"device={dev} | kl_coef={kl_coef:.3g} wdl_coef={wdl_coef:.3g} warm={is_warm} | noredir_bundled={prev_noredir is not None}",
+        flush=True,
+    )
 
-    stage_name = "dagger" if init_ckpt else "bc"
+    stage_name = "dagger" if is_warm else "bc"
     m_main_best: Dict[str, float] = {}
 
     def _save_main_cb(m: GalconGen6Transformer, met: Dict[str, float]) -> None:
@@ -981,17 +1094,34 @@ def train_bc(
             meta={"stage": stage_name, "main_metrics": dict(m_main_best), "samples": ds.n},
         )
 
+    main_ref = copy.deepcopy(main_model).eval() if (is_warm and float(kl_coef) > 0.0) else None
     m_main = _train_bc_phase(
-        main_model, ds, tr_all, va_all, epochs=epochs, batch_size=batch_size, lr=lr, tag="main", seed=seed, device=dev, on_best=_save_main_cb
+        main_model,
+        ds,
+        tr_all,
+        va_all,
+        epochs=epochs,
+        batch_size=batch_size,
+        lr=lr,
+        tag="main",
+        seed=seed,
+        device=dev,
+        ref_model=main_ref,
+        kl_coef=float(kl_coef) if is_warm else 0.0,
+        wdl_coef=float(wdl_coef),
+        detach_val_input=is_warm,
+        select_on_policy=is_warm,
+        on_best=_save_main_cb,
     )
 
-    # Fine-tune dedicated opening specialist on tick < 40 (t < 10.0s)
-    tr_open = [i for i in tr_all if int(ds.ticks[i]) < 40]
-    va_open = [i for i in va_all if int(ds.ticks[i]) < 40]
+    # Fine-tune dedicated opening specialist on policy ticks < 40 (t < 10.0s); skip unused opening WDL head.
+    tr_open = [i for i in tr_all if int(ds.ticks[i]) < 40 and int(ds.has_policy[i]) == 1]
+    va_open = [i for i in va_all if int(ds.ticks[i]) < 40 and int(ds.has_policy[i]) == 1]
     opening_model: Optional[GalconGen6Transformer] = prev_open
     m_open: Dict[str, float] = {}
     if open_epochs > 0 and len(tr_open) >= 64 and len(va_open) >= 16:
         opening_model = copy.deepcopy(prev_open) if prev_open is not None else copy.deepcopy(main_model)
+        open_ref = copy.deepcopy(opening_model).eval() if (prev_open is not None and float(kl_coef) > 0.0) else None
         print(
             f"[gen6 train_bc] Fine-tuning opening net (tick < 40, warm_open={prev_open is not None}): "
             f"{len(tr_open):,} train / {len(va_open):,} val",
@@ -1019,6 +1149,11 @@ def train_bc(
             tag="open",
             seed=seed + 1,
             device=dev,
+            ref_model=open_ref,
+            kl_coef=float(kl_coef) if prev_open is not None else 0.0,
+            wdl_coef=0.0,
+            detach_val_input=True,
+            select_on_policy=True,
             on_best=_save_open_cb,
         )
 
@@ -1118,8 +1253,15 @@ def _ppo_rollout_worker(task: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dic
                 tmask = torch.ones((1, tn), dtype=torch.bool)
                 pmask = torch.ones((1, p_cnt), dtype=torch.bool)
 
-                h, g = net.encode(tok_t, coords_t, ftgt_t, glob_t, tmask)
-                act_logits, _, val_t = net.decode_target_and_value(h, g, tmask, pmask)
+                if is_open:
+                    h, g = net.encode(tok_t, coords_t, ftgt_t, glob_t, tmask)
+                    act_logits = net.decode_target_only(h, g, tmask, pmask)
+                    # Evaluate GAE critic strictly with main_model to avoid tick=40 value jumps from uncalibrated opening WDL.
+                    hm, gm = main_model.encode(tok_t, coords_t, ftgt_t, glob_t, tmask)
+                    val_t = main_model.decode_value_only(hm, gm, tmask)
+                else:
+                    h, g = main_model.encode(tok_t, coords_t, ftgt_t, glob_t, tmask)
+                    act_logits, _, val_t = main_model.decode_target_and_value(h, g, tmask, pmask)
                 act_logits = _apply_gen6_act_calib(act_logits, glob_t)
                 act_dist = torch.distributions.Categorical(logits=act_logits[0] / temp)
                 act_idx = int(act_dist.sample().item())
@@ -1304,6 +1446,9 @@ def _ppo_update_model(
     clip_eps: float = 0.2,
     kl_coef: float = 0.03,
     ent_coef: float = 0.0015,
+    wdl_coef: float = 0.5,
+    detach_val_input: bool = True,
+    wdl_extra_samples: Optional[List[Dict[str, Any]]] = None,
     temperature: float = 0.75,
     device: Optional[str | torch.device] = None,
 ) -> Dict[str, float]:
@@ -1313,6 +1458,8 @@ def _ppo_update_model(
     if dev.type == "cpu":
         torch.set_num_threads(max(1, os.cpu_count() or 2))
     non_block = dev.type == "cuda"
+    use_wdl = float(wdl_coef) > 0.0
+    zero = torch.tensor(0.0, device=dev)
     # Keep dropout off during PPO updates to match eval-mode rollouts (LayerNorm-only net;
     # dropout noise amplified by 1/temp otherwise causes ~18% ratio clipping before weights move).
     model.eval()
@@ -1339,13 +1486,14 @@ def _ppo_update_model(
 
     lengths = np.array([int(s["p_cnt"]) + int(s["f_cnt"]) for s in samples], dtype=np.int32)
     all_idx = list(range(len(samples)))
+    eff_bs = min(int(batch_size), max(64, len(samples) // 8))
     rng = random.Random(len(samples))
     pol_sum = kl_sum = wdl_sum = clip_sum = 0.0
     n_b = 0
     inv_t = 1.0 / max(0.1, float(temperature))
 
     for _ in range(max(1, int(ppo_epochs))):
-        batches = _make_length_bucketed_batches(all_idx, lengths, batch_size, rng)
+        batches = _make_length_bucketed_batches(all_idx, lengths, eff_bs, rng)
         for b_idxs in batches:
             if len(b_idxs) < 4:
                 continue
@@ -1353,12 +1501,17 @@ def _ppo_update_model(
             b = {k: v.to(dev, non_blocking=non_block) for k, v in _collate_ppo_batch(chunk).items()}
             with _amp_ctx(dev):
                 h, g = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
-                act_logits, wdl_logits, _ = model.decode_target_and_value(h, g, b["tok_mask"], b["planet_mask"])
+                if use_wdl:
+                    act_logits, wdl_logits, _ = model.decode_target_and_value(
+                        h, g, b["tok_mask"], b["planet_mask"], detach_val_input=detach_val_input
+                    )
+                else:
+                    act_logits = model.decode_target_only(h, g, b["tok_mask"], b["planet_mask"])
+                    wdl_logits = None
             act_logits = _apply_gen6_act_calib(act_logits.float(), b["glob"])
-            wdl_logits = wdl_logits.float()
             with torch.inference_mode(), _amp_ctx(dev):
                 rh, rg = ref_model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
-                ref_act_logits, _, _ = ref_model.decode_target_and_value(rh, rg, b["tok_mask"], b["planet_mask"])
+                ref_act_logits = ref_model.decode_target_only(rh, rg, b["tok_mask"], b["planet_mask"])
             ref_act_logits = _apply_gen6_act_calib(ref_act_logits.float(), b["glob"])
 
             adv = b["adv"]
@@ -1424,8 +1577,12 @@ def _ppo_update_model(
                 kl_sel = ((kl_sel_elem * lm_f).sum(dim=-1) / lm_cnt).mean()
                 kl = kl + 0.25 * kl_pct + 2.0 * kl_sel
 
-            loss_wdl = F.cross_entropy(wdl_logits, b["wdl"], label_smoothing=0.05)
-            loss = loss_pol + 0.5 * loss_wdl + kl_coef * kl - ent_coef * ent.mean()
+            loss_wdl = (
+                F.cross_entropy(wdl_logits.float(), b["wdl"], label_smoothing=0.05)
+                if (use_wdl and wdl_logits is not None)
+                else zero
+            )
+            loss = loss_pol + float(wdl_coef) * loss_wdl + kl_coef * kl - ent_coef * ent.mean()
 
             opt.zero_grad()
             loss.backward()
@@ -1437,6 +1594,26 @@ def _ppo_update_model(
             wdl_sum += float(loss_wdl.item())
             clip_sum += float(((r_act - 1.0).abs() > clip_eps).float().mean().item())
             n_b += 1
+
+    # Calibrate main_model's detached WDL head on opening states too (used for t<10s search leaves & GAE)
+    if use_wdl and wdl_extra_samples and len(wdl_extra_samples) >= 16:
+        ex_lengths = np.array([int(s["p_cnt"]) + int(s["f_cnt"]) for s in wdl_extra_samples], dtype=np.int32)
+        ex_idx = list(range(len(wdl_extra_samples)))
+        eff_bs_ex = min(int(batch_size), max(64, len(wdl_extra_samples) // 8))
+        for b_idxs in _make_length_bucketed_batches(ex_idx, ex_lengths, eff_bs_ex, rng):
+            if len(b_idxs) < 4:
+                continue
+            chunk = [wdl_extra_samples[i] for i in b_idxs]
+            b = {k: v.to(dev, non_blocking=non_block) for k, v in _collate_ppo_batch(chunk).items()}
+            with torch.no_grad(), _amp_ctx(dev):
+                hx, gx = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
+            with _amp_ctx(dev):
+                wdl_ex = model.decode_wdl_logits(hx.detach(), gx.detach(), b["tok_mask"])
+            loss_ex = float(wdl_coef) * F.cross_entropy(wdl_ex.float(), b["wdl"], label_smoothing=0.05)
+            opt.zero_grad()
+            loss_ex.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
 
     model.eval()
     return {
@@ -1772,6 +1949,9 @@ def train_ppo(
                 ppo_epochs=ppo_epochs,
                 batch_size=batch_size,
                 kl_coef=cur_kl_coef,
+                wdl_coef=0.5,
+                detach_val_input=True,
+                wdl_extra_samples=open_tr if open_model is not None else None,
                 temperature=temperature,
                 device=dev,
             )
@@ -1784,6 +1964,8 @@ def train_ppo(
                     ppo_epochs=ppo_epochs,
                     batch_size=batch_size,
                     kl_coef=cur_kl_coef * 1.5,
+                    wdl_coef=0.0,
+                    detach_val_input=True,
                     temperature=temperature,
                     device=dev,
                 )
@@ -1899,6 +2081,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c_col.add_argument("--student", default="")
     c_col.add_argument("--noredir-frac", type=float, default=0.20)
     c_col.add_argument("--s16-frac", type=float, default=0.20)
+    c_col.add_argument("--win-only-policy", action="store_true", help="Filter policy supervision to non-losing oracle games (keeping losses for WDL).")
+    c_col.add_argument("--all-games-policy", action="store_true", help="Include losing oracle games in policy supervision (disables auto win-only for gen6_search EI).")
     c_col.add_argument("--arena-root", default=str(DEFAULT_ARENA_ROOT))
 
     c_bc = sub.add_parser("train_bc", help="Train or DAgger fine-tune main + opening specialist nets.")
@@ -1914,6 +2098,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     c_bc.add_argument("--open-epochs", type=int, default=6)
     c_bc.add_argument("--batch-size", type=int, default=128)
     c_bc.add_argument("--lr", type=float, default=1.5e-3)
+    c_bc.add_argument("--kl-coef", type=float, default=0.0, help="KL anchor weight toward --init checkpoint during warm-start EI/DAgger.")
+    c_bc.add_argument("--wdl-coef", type=float, default=0.5, help="WDL value loss weight on main net.")
     c_bc.add_argument("--seed", type=int, default=42)
     c_bc.add_argument("--device", default="auto", help="Training device: auto, cpu, or cuda.")
 
@@ -1951,6 +2137,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     args = ap.parse_args(argv)
     if args.cmd == "collect":
+        wop: Optional[bool] = True if args.win_only_policy else (False if args.all_games_policy else None)
         collect_bc_dataset(
             num_games=args.games,
             seed_base=args.seed_base,
@@ -1960,6 +2147,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             student=args.student or None,
             noredir_frac=args.noredir_frac,
             s16_frac=args.s16_frac,
+            win_only_policy=wop,
             arena_root=Path(args.arena_root),
         )
     elif args.cmd == "train_bc":
@@ -1976,6 +2164,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             open_epochs=args.open_epochs,
             batch_size=args.batch_size,
             lr=args.lr,
+            kl_coef=args.kl_coef,
+            wdl_coef=args.wdl_coef,
             seed=args.seed,
             device=args.device,
         )

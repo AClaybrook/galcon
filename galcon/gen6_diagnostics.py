@@ -88,7 +88,8 @@ def _probe_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                 efl = sum(f.ships for f in sim.fleets.values() if f.owner == opp_seat)
                 mx, my = agent._get_mirror(sim, seat)
                 enc = extract_gen6_state(sim, seat, mirror_x=mx, mirror_y=my)
-                net = agent.active_model(sim)
+                # Evaluate probe WDL with main_model across all ticks (matches GalconGen6SearchAgent._value_model)
+                net = agent.main_model
                 with torch.inference_mode():
                     h, ge = net.encode(
                         torch.from_numpy(enc.tok).unsqueeze(0),
@@ -308,12 +309,12 @@ def analyze_and_steer(
             ppo["open_lr_scale"] = round(new_ols, 3)
             ppo["open_lr_scale_even_only"] = False
             old_oe = int(ei.get("open_epochs", 0))
-            if old_oe < 2:
-                ei["open_epochs"] = 2
+            if old_oe < 1:
+                ei["open_epochs"] = 1
             cur_st = float(ei.get("oracle_search_start_t", 2.0))
             if wn_t40_prod < -120.0 and cur_st > 2.0:
                 ei["oracle_search_start_t"] = 2.0
-            elif wn_t40_prod < -160.0 and cur_st > 0.0:
+            elif wn_t40_prod < -160.0 and cur_st > 0.0 and stagnation >= 2:
                 ei["oracle_search_start_t"] = 0.0
             reasons.append(
                 f"opening_hole (wn t40 prod_d={wn_t40_prod:+.0f}, wo t30={wo_t30_prod:+.0f}): "
@@ -348,13 +349,12 @@ def analyze_and_steer(
             pool.extend(["waffleopt"] * (3 if wopt_wr < 50.0 else 2))
             pool.extend(["waffle"] * (2 if waf_wr < 65.0 else 1))
             pool.append("sparkyn")
+            pool.append("counter")
             pool.append("hivemind")
             # Scale wafflenn weight cleanly as win rate climbs (1 slot if opening_hole or pure>=1645, 2 at >=12%, 3 at >=25%)
             wn_slots = 3 if wn_wr >= 25.0 else (2 if wn_wr >= 12.0 else (1 if (pure_avg >= 1645.0 or opening_hole) else 0))
             if wn_slots > 0:
                 pool.extend(["wafflenn"] * wn_slots)
-            if h2h_wr.get("counter", 80.0) < 75.0:
-                pool.append("counter")
             new_opps = ",".join(pool)
             if new_opps != ppo.get("opponents"):
                 ppo["opponents"] = new_opps
@@ -362,7 +362,7 @@ def analyze_and_steer(
 
         # Rule E: Stagnation exploration nudge after 2+ flat waves
         if stagnation >= 2:
-            ppo["temperature"] = round(min(0.56, float(ppo.get("temperature", 0.45)) + 0.05), 3)
+            ppo["temperature"] = round(min(0.68, float(ppo.get("temperature", 0.55)) + 0.05), 3)
             ei["every_n_waves"] = 1
             reasons.append(f"stagnation ({stagnation} flat waves): nudged temperature={ppo['temperature']} + ensured EI active")
 
