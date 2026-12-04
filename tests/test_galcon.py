@@ -5193,3 +5193,240 @@ def test_gen6_pool_cache_invalidation_and_eval_sharding(tmp_path) -> None:
     assert merged["avg_ticks"] == 110.0
     assert merged["ms_cand"] == 0.5 and merged["ms_opp"] == 0.25
     assert merged["sends_cand_pg"] == 4.0 and merged["redirs_cand_pg"] == 1.5
+
+
+def test_gen6_v23_detached_wdl_kl_ei_and_diagnostics(tmp_path) -> None:
+    """Verify detached WDL grad isolation, KL-anchored warm EI, win-only collection, and diagnostics Rule A/D guards."""
+    import copy
+    import json
+    from pathlib import Path
+    import numpy as np
+    import torch
+
+    from galcon.gen6_diagnostics import analyze_and_steer
+    from galcon.gen6_model import (
+        GEN6_GLOB_DIM,
+        GEN6_TOKEN_DIM,
+        build_galcon_gen6_transformer,
+        extract_gen6_state,
+        load_gen6_bundle,
+        save_gen6_checkpoint,
+    )
+    from galcon.gen6_train import (
+        _collect_game_chunk,
+        _orders_to_gen6_label,
+        _pack_fixed,
+        _ppo_rollout_worker,
+        _ppo_update_model,
+        train_bc,
+    )
+    from galcon.sim import GalconSim, SendOrder, generate_galcon_map
+
+    # 1. Detached WDL input blocks critic gradients into shared encoder while updating val_wdl_head
+    torch.manual_seed(17)
+    m = build_galcon_gen6_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64, dropout=0.0)
+    tok = torch.randn(2, 24, GEN6_TOKEN_DIM)
+    coords = torch.rand(2, 24, 2)
+    ftgt = torch.full((2, 24), -1, dtype=torch.long)
+    glob = torch.randn(2, GEN6_GLOB_DIM)
+    tmask = torch.ones((2, 24), dtype=torch.bool)
+    pmask = torch.ones((2, 20), dtype=torch.bool)
+
+    h, g = m.encode(tok, coords, ftgt, glob, tmask)
+    act_a, wdl_a, val_a = m.decode_target_and_value(h, g, tmask, pmask, detach_val_input=False)
+    act_b, wdl_b, val_b = m.decode_target_and_value(h, g, tmask, pmask, detach_val_input=True)
+    assert float((act_a - act_b).abs().max().item()) < 1e-6
+    assert float((wdl_a - wdl_b).abs().max().item()) < 1e-6
+    assert float((val_a - val_b).abs().max().item()) < 1e-6
+
+    m.zero_grad()
+    wdl_b.sum().backward()
+    assert m.val_wdl_head[-1].weight.grad is not None and float(m.val_wdl_head[-1].weight.grad.abs().sum().item()) > 0.0
+    assert m.tok_in[0].weight.grad is None
+
+    # 2. Warm-start train_bc with KL anchor + open_epochs=1 leaves opening_model WDL head untouched (wdl_coef=0.0)
+    p26 = generate_galcon_map(seed=101, num_planets=26, width=618.0, height=412.0, symmetric=True)
+    sim = GalconSim(p26, [], width=618.0, height=412.0, max_ticks=240, allow_redirect=True, use_cpp=True)
+    p1 = next(p.id for p in sim.planets.values() if p.owner == 1)
+    n0 = next(p.id for p in sim.planets.values() if p.owner == 0)
+    enc = extract_gen6_state(sim, 1, mirror_x=False, mirror_y=False)
+    a_idx, pct_b, has_pct, sel_t, sel_ex, legal_s = _orders_to_gen6_label(sim, enc, [SendOrder(p1, n0, 50)])
+
+    packed = []
+    for k in range(110):
+        tick_k = 10 if k < 90 else 60
+        has_pol = 1 if (k % 5 != 0) else 0
+        wdl_k = 2 if has_pol else 0
+        packed.append(_pack_fixed(enc, a_idx if has_pol else 0, pct_b, has_pct if has_pol else 0, has_pol, sel_t, sel_ex, legal_s, wdl_k, tick_k))
+    npz_p = tmp_path / "ei_kl_test.npz"
+    offs = np.zeros(len(packed) + 1, dtype=np.int64)
+    for i, s in enumerate(packed):
+        offs[i + 1] = offs[i] + s["tok"].shape[0]
+    np.savez_compressed(
+        str(npz_p),
+        offsets=offs,
+        p_cnt=np.array([s["p_cnt"] for s in packed], dtype=np.int16),
+        f_cnt=np.array([s["f_cnt"] for s in packed], dtype=np.int16),
+        tok_flat=np.concatenate([s["tok"] for s in packed], axis=0),
+        coords_flat=np.concatenate([s["coords"] for s in packed], axis=0),
+        ftgt_flat=np.concatenate([s["ftgt"] for s in packed], axis=0),
+        sel_t_flat=np.concatenate([s["sel_target"] for s in packed], axis=0),
+        sel_ex_flat=np.concatenate([s["sel_extra"] for s in packed], axis=0),
+        legal_flat=np.concatenate([s["legal_sel"] for s in packed], axis=0),
+        glob=np.stack([s["glob"] for s in packed], axis=0),
+        act_idx=np.array([s["act_idx"] for s in packed], dtype=np.int16),
+        pct_bucket=np.array([s["pct_bucket"] for s in packed], dtype=np.int16),
+        has_pct=np.array([s["has_pct"] for s in packed], dtype=np.int8),
+        has_policy=np.array([s["has_policy"] for s in packed], dtype=np.int8),
+        wdl_target=np.array([s["wdl_target"] for s in packed], dtype=np.int8),
+        ticks=np.array([s["tick"] for s in packed], dtype=np.int16),
+    )
+    init_p = tmp_path / "init.pt"
+    open_m = copy.deepcopy(m)
+    open_wdl_before = open_m.val_wdl_head[-1].weight.detach().clone()
+    save_gen6_checkpoint(init_p, m, opening_model=open_m, opening_swap_t=10.0)
+    out_p = tmp_path / "ei_out.pt"
+    train_bc(
+        data_path=npz_p,
+        out_path=out_p,
+        init_ckpt=init_p,
+        epochs=2,
+        open_epochs=1,
+        batch_size=32,
+        lr=1e-4,
+        kl_coef=0.1,
+        device="cpu",
+    )
+    m_after, o_after, _, _, meta_after = load_gen6_bundle(out_p, device="cpu")
+    assert o_after is not None
+    assert "train_kl" in meta_after["main_metrics"] and "val_pol_loss" in meta_after["main_metrics"]
+    assert torch.allclose(o_after.val_wdl_head[-1].weight, open_wdl_before)
+
+    # 3. PPO update with wdl_coef=0.0 skips open_model WDL head; main_model calibrates detached WDL on wdl_extra_samples
+    open_wdl_pre = o_after.val_wdl_head[-1].weight.detach().clone()
+    opt_o = torch.optim.AdamW(o_after.parameters(), lr=1e-4)
+    ppo_s = [
+        {
+            "p_cnt": len(enc.planet_ids),
+            "f_cnt": len(enc.fleet_ids),
+            "tok": enc.tok.astype(np.float16),
+            "coords": enc.coords.astype(np.float16),
+            "ftgt": enc.ftgt.astype(np.int16),
+            "glob": enc.glob.astype(np.float32),
+            "act_idx": int(a_idx),
+            "pct_bucket": int(pct_b),
+            "has_pct": int(has_pct),
+            "sel_t": (sel_t > 0.5).astype(np.uint8),
+            "sel_ex": sel_ex.astype(np.float16),
+            "legal_s": legal_s.astype(np.uint8),
+            "old_lp_act": -1.0,
+            "old_lp_pct": -1.0,
+            "old_lp_sel": np.zeros(enc.tok.shape[0], dtype=np.float16),
+            "val": 0.0,
+            "reward": 0.0,
+            "is_open": 1,
+            "opp_spec": "ours:easy",
+            "adv": 1.0 if i % 2 == 0 else -1.0,
+            "ret": 0.0,
+            "wdl": 2 if i % 2 == 0 else 0,
+        }
+        for i in range(32)
+    ]
+    uo = _ppo_update_model(o_after, copy.deepcopy(o_after).eval(), opt_o, copy.deepcopy(ppo_s), ppo_epochs=1, batch_size=64, wdl_coef=0.0, device="cpu")
+    assert uo["wdl"] == 0.0
+    assert torch.allclose(o_after.val_wdl_head[-1].weight, open_wdl_pre)
+
+    opt_m = torch.optim.AdamW(m_after.parameters(), lr=1e-4)
+    um = _ppo_update_model(
+        m_after,
+        copy.deepcopy(m_after).eval(),
+        opt_m,
+        copy.deepcopy(ppo_s),
+        ppo_epochs=1,
+        batch_size=64,
+        wdl_coef=0.5,
+        detach_val_input=True,
+        wdl_extra_samples=copy.deepcopy(ppo_s),
+        device="cpu",
+    )
+    assert np.isfinite(um["wdl"]) and um["wdl"] > 0.0
+
+    # 3b. _ppo_rollout_worker evaluates GAE critic with main_model during opening ticks (t < swap_t)
+    roll_tr, roll_st = _ppo_rollout_worker(
+        {
+            "ckpt_path": str(init_p),
+            "episodes": [
+                {
+                    "seed": 4100,
+                    "seat": 1,
+                    "opp_spec": "ours:easy",
+                    "num_planets": 16,
+                    "width": 480.0,
+                    "height": 320.0,
+                    "max_ticks": 50,
+                    "allow_redirect": True,
+                }
+            ],
+            "rng_seed": 19,
+            "arena_root": "/nonexistent",
+            "temperature": 0.58,
+        }
+    )
+    assert roll_st["games"] == 1 and any(s["is_open"] == 1 for s in roll_tr) and any(s["is_open"] == 0 for s in roll_tr)
+    assert all(np.isfinite(s["val"]) and np.isfinite(s["adv"]) for s in roll_tr)
+
+    # 4. _collect_game_chunk with win_only_policy=True keeps policy only on non-losing games & retains losing oracle WDL ticks
+    specs = [
+        {
+            "seed": 4200 + i,
+            "num_planets": 16,
+            "width": 480.0,
+            "height": 320.0,
+            "symmetric": True,
+            "max_ticks": 60,
+            "allow_redirect": True,
+            "bot1": "ours:easy",
+            "bot2": "ours:easy",
+            "oracle": None,
+            "policy_seats": [1],
+            "coherent": True,
+            "win_only_policy": True,
+        }
+        for i in range(4)
+    ]
+    part_samples, part_stats = _collect_game_chunk({"game_specs": specs, "rng_seed": 7, "arena_root": "/nonexistent"})
+    assert part_stats["games"] == 4
+    assert part_stats["oracle_wins"] + part_stats["oracle_draws"] + part_stats["oracle_losses"] == 4
+    for s in part_samples:
+        if int(s["has_policy"]) == 1:
+            assert int(s["wdl_target"]) in (1, 2)
+
+    # 5. Diagnostics Rule A & Rule D guards: always retain counter; don't drop search_t 2.0->0.0 on stagnation=1
+    dials = json.loads((Path(__file__).resolve().parent.parent / "configs" / "colab_gen6_dials.json").read_text())
+    probe_v22 = {
+        "arena:wafflenn": {
+            "w": 0, "d": 0, "l": 16, "win_pct": 0.0, "mean_len": 110.0,
+            "ours": {"open": {"hold_pct": 19.0, "snd_per_t": 0.70, "rdr_per_t": 0.97, "avg_pct": 70.0},
+                     "mid": {"hold_pct": 53.0, "snd_per_t": 0.54, "rdr_per_t": 0.19, "avg_pct": 70.0}},
+            "opp": {"open": {"hold_pct": 22.0, "snd_per_t": 1.08, "rdr_per_t": 0.96, "avg_pct": 78.0},
+                    "mid": {"hold_pct": 56.0, "snd_per_t": 0.86, "rdr_per_t": 0.15, "avg_pct": 76.0}},
+            "ticks": {"20": {"prod_d": -82.0}, "40": {"prod_d": -169.0, "our_val": -0.64}, "80": {"prod_d": -183.0}},
+        },
+        "arena:waffleopt": {
+            "w": 5, "d": 0, "l": 11, "win_pct": 31.2, "mean_len": 151.0,
+            "ours": {"open": {"hold_pct": 15.0, "snd_per_t": 0.79, "rdr_per_t": 1.76, "avg_pct": 72.0},
+                     "mid": {"hold_pct": 30.0, "snd_per_t": 0.79, "rdr_per_t": 1.68, "avg_pct": 72.0}},
+            "opp": {"open": {"hold_pct": 9.0, "snd_per_t": 0.87, "rdr_per_t": 1.37, "avg_pct": 78.0},
+                    "mid": {"hold_pct": 12.0, "snd_per_t": 0.97, "rdr_per_t": 1.66, "avg_pct": 75.0}},
+            "ticks": {"20": {"prod_d": -28.0}, "30": {"prod_d": -66.0}, "40": {"prod_d": -15.0, "our_val": -0.37}, "80": {"prod_d": -29.0}},
+        },
+    }
+    reps_high_cnt = {
+        "pure_26r_40k": {"results": [{"opponent": "counter", "w": 19, "d": 0, "l": 1}, {"opponent": "waffleopt", "w": 7, "d": 0, "l": 13}]},
+        "pure_26r_50k": {"results": [{"opponent": "counter", "w": 17, "d": 0, "l": 3}, {"opponent": "waffleopt", "w": 10, "d": 0, "l": 10}]},
+    }
+    res1 = analyze_and_steer(dials, probe=probe_v22, summary={"pure_26r_avg": 1651.2, "pure_16r_40k": 1190.9}, reports=reps_high_cnt, history=[], current_promoted=False)
+    assert "counter" in res1["next_dials"]["ppo"]["opponents"].split(",")
+    assert res1["next_dials"]["ei"]["oracle_search_start_t"] == 2.0
+    assert res1["next_dials"]["ei"]["open_epochs"] == 1
+
