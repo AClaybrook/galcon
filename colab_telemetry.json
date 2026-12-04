@@ -1,0 +1,163 @@
+{
+  "updated_utc": "2026-12-04 22:57:58 UTC",
+  "tag": "gen6_v22",
+  "status": "rejected",
+  "workers": 12,
+  "elapsed_h": 0.35,
+  "active_dials": {
+    "schema_version": 1,
+    "pause_after_wave": false,
+    "auto_steer": true,
+    "max_hours": 3.0,
+    "num_waves": 10,
+    "scale_up_gen65": true,
+    "phase0": {
+      "target_layers": 5,
+      "target_d_model": 192,
+      "target_heads": 6,
+      "target_dim_ff": 384,
+      "search_games_g4": 1600,
+      "search_games_l4": 800,
+      "waffleopt_games_g4": 800,
+      "waffleopt_games_l4": 400,
+      "epochs": 14,
+      "open_epochs": 8,
+      "lr": 0.0012
+    },
+    "ei": {
+      "every_n_waves": 1,
+      "games_g4": 960,
+      "games_l4": 480,
+      "epochs": 3,
+      "open_epochs": 2,
+      "lr": 8e-05,
+      "s16_frac": 0.15,
+      "gate_tol": 0.015,
+      "oracle_search_start_t": 2.0
+    },
+    "ppo": {
+      "iters_g4": 14,
+      "iters_l4": 10,
+      "episodes_g4": 128,
+      "episodes_l4": 64,
+      "ppo_epochs": 2,
+      "lr": 2e-05,
+      "open_lr_scale": 0.3,
+      "open_lr_scale_even_only": false,
+      "kl_coef": 0.15,
+      "target_kl": 0.15,
+      "max_kl": 0.45,
+      "patience": 5,
+      "temperature": 0.45,
+      "s16_frac": 0.18,
+      "eval_seed_base": 35000,
+      "opponents": "waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn",
+      "noredir_every_n_waves": 4
+    },
+    "gate": {
+      "work_pure_margin": 2.0,
+      "work_search_margin": 4.0,
+      "pr_pure_margin": 3.0,
+      "pr_search_margin": 5.0,
+      "min_noredir_elo": 1530.0,
+      "min_s16_elo": 1140.0,
+      "pr_on_every_wave": false
+    },
+    "diagnostics": {
+      "enabled": true,
+      "probe_seeds": 8,
+      "push_telemetry_branch": true,
+      "probe_opponents": [
+        "arena:wafflenn",
+        "arena:waffleopt"
+      ]
+    }
+  },
+  "next_dials": {
+    "schema_version": 1,
+    "pause_after_wave": false,
+    "auto_steer": true,
+    "max_hours": 3.0,
+    "num_waves": 10,
+    "scale_up_gen65": true,
+    "phase0": {
+      "target_layers": 5,
+      "target_d_model": 192,
+      "target_heads": 6,
+      "target_dim_ff": 384,
+      "search_games_g4": 1600,
+      "search_games_l4": 800,
+      "waffleopt_games_g4": 800,
+      "waffleopt_games_l4": 400,
+      "epochs": 14,
+      "open_epochs": 8,
+      "lr": 0.0012
+    },
+    "ei": {
+      "every_n_waves": 1,
+      "games_g4": 960,
+      "games_l4": 480,
+      "epochs": 3,
+      "open_epochs": 2,
+      "lr": 8e-05,
+      "s16_frac": 0.15,
+      "gate_tol": 0.015,
+      "oracle_search_start_t": 0.0
+    },
+    "ppo": {
+      "iters_g4": 14,
+      "iters_l4": 10,
+      "episodes_g4": 128,
+      "episodes_l4": 64,
+      "ppo_epochs": 2,
+      "lr": 2e-05,
+      "open_lr_scale": 0.35,
+      "open_lr_scale_even_only": false,
+      "kl_coef": 0.15,
+      "target_kl": 0.15,
+      "max_kl": 0.45,
+      "patience": 5,
+      "temperature": 0.45,
+      "s16_frac": 0.18,
+      "eval_seed_base": 35000,
+      "opponents": "waffleopt,waffleopt,waffleopt,waffle,waffle,sparkyn,hivemind,wafflenn",
+      "noredir_every_n_waves": 4
+    },
+    "gate": {
+      "work_pure_margin": 2.0,
+      "work_search_margin": 4.0,
+      "pr_pure_margin": 3.0,
+      "pr_search_margin": 5.0,
+      "min_noredir_elo": 1530.0,
+      "min_s16_elo": 1140.0,
+      "pr_on_every_wave": false
+    },
+    "diagnostics": {
+      "enabled": true,
+      "probe_seeds": 8,
+      "push_telemetry_branch": true,
+      "probe_opponents": [
+        "arena:wafflenn",
+        "arena:waffleopt"
+      ]
+    }
+  },
+  "history": [
+    {
+      "wave": "v22",
+      "arch": "L5_D192",
+      "promoted": false,
+      "pr_opened": false,
+      "pr": "",
+      "greedy_eval": 0.375,
+      "pure_26r_40k": 1654.8,
+      "pure_26r_50k": 1647.6,
+      "pure_26nr_40k": 1634.0,
+      "pure_16r_40k": 1190.9,
+      "search_26r_40k": 1734.2,
+      "search_26r_50k": 1716.9,
+      "pure_26r_avg": 1651.1999999999998,
+      "search_26r_avg": 1725.5500000000002
+    }
+  ]
+}
