@@ -5136,14 +5136,34 @@ def test_gen6_diagnostics_autosteer() -> None:
         {"wave": "v21", "promoted": True, "greedy_eval": 0.45, "pure_26r_avg": 1660.0},
         {"wave": "v22", "promoted": False, "greedy_eval": 0.46, "pure_26r_avg": 1658.0},
     ]
-    res = analyze_and_steer(dials, probe=probe, summary=summary, reports=reports, history=history, ckpt_meta={"best_greedy_eval": 0.49}, current_promoted=False)
+    # 1. With auto-rotation enabled (default in dials), eval_overfit uses same-seed within-wave gain without mutating base seed
+    res = analyze_and_steer(
+        dials,
+        probe=probe,
+        summary=summary,
+        reports=reports,
+        history=history,
+        ckpt_meta={"init_greedy_eval": 0.41, "best_greedy_eval": 0.49},
+        current_promoted=False,
+    )
     nd = res["next_dials"]
     assert res["flags"]["opening_hole"] and res["flags"]["eval_overfit"] and res["flags"]["s16_dip"]
     assert res["flags"]["stagnation_waves"] == 2
     assert nd["ppo"]["open_lr_scale"] >= 0.35 and nd["ei"]["oracle_search_start_t"] == 0.0
-    assert nd["ppo"]["s16_frac"] >= 0.24 and nd["ppo"]["eval_seed_base"] == 36000
+    assert nd["ppo"]["s16_frac"] >= 0.28 and nd["ei"]["s16_frac"] >= 0.25
+    assert nd["ppo"]["eval_seed_base"] == dials["ppo"]["eval_seed_base"]
+    assert nd["ppo"]["kl_coef"] > dials["ppo"]["kl_coef"] and nd["ppo"]["lr"] < dials["ppo"]["lr"]
     assert nd["ppo"]["opponents"].count("wafflenn") == 2 and nd["ppo"]["temperature"] > dials["ppo"]["temperature"]
+    assert nd["ei"]["every_n_waves"] == dials["ei"]["every_n_waves"]  # Rule E does not override EI cadence
     assert "Steered dials for next wave" in format_diagnostics_markdown("v23", probe, res, dials)
+
+    # 2. With rotate_eval_seeds=False (legacy fixed-seed mode), Rule C rotates eval_seed_base 35000 -> 36000
+    d_fix = copy.deepcopy(dials)
+    d_fix["ppo"]["rotate_eval_seeds"] = False
+    res_fix = analyze_and_steer(
+        d_fix, probe=probe, summary=summary, reports=reports, history=history, ckpt_meta={"best_greedy_eval": 0.49}, current_promoted=False
+    )
+    assert res_fix["flags"]["eval_overfit"] and res_fix["next_dials"]["ppo"]["eval_seed_base"] == 36000
 
     d_off = copy.deepcopy(dials)
     d_off["auto_steer"] = False
@@ -5429,4 +5449,166 @@ def test_gen6_v23_detached_wdl_kl_ei_and_diagnostics(tmp_path) -> None:
     assert "counter" in res1["next_dials"]["ppo"]["opponents"].split(",")
     assert res1["next_dials"]["ei"]["oracle_search_start_t"] == 2.0
     assert res1["next_dials"]["ei"]["open_epochs"] == 1
+
+
+def test_gen6_v32_rotation_ei_eval_and_s16_fixes(tmp_path) -> None:
+    """Verify v32+ eval seed rotation, eval-mode warm EI + 1-draw WDL guard, ladder-aligned eval, and s16/Rule-E fixes."""
+    import copy
+    import json
+    from pathlib import Path
+    import numpy as np
+    import torch
+
+    from galcon.gen6_diagnostics import analyze_and_steer, resolve_wave_eval_seed_base
+    from galcon.gen6_model import (
+        build_galcon_gen6_transformer,
+        extract_gen6_state,
+        load_gen6_bundle,
+        save_gen6_checkpoint,
+    )
+    from galcon.gen6_train import (
+        _build_ppo_greedy_eval_episodes,
+        _orders_to_gen6_label,
+        _pack_fixed,
+        _ppo_update_model,
+        train_bc,
+        train_ppo,
+    )
+    from galcon.sim import GalconSim, SendOrder, generate_galcon_map
+
+    # 1. resolve_wave_eval_seed_base yields 40 disjoint rotated blocks in [35100, 39000], excluding 35000/40k/50k
+    dials = json.loads((Path(__file__).resolve().parent.parent / "configs" / "colab_gen6_dials.json").read_text())
+    ppo_cfg = dials["ppo"]
+    sbs = [resolve_wave_eval_seed_base(ppo_cfg, wv) for wv in range(30, 70)]
+    assert len(set(sbs)) == 40
+    assert min(sbs) == 35100 and max(sbs) == 39000
+    assert 35000 not in sbs and 40000 not in sbs and 50000 not in sbs
+    assert resolve_wave_eval_seed_base({**ppo_cfg, "rotate_eval_seeds": False}, 32) == 35000
+
+    # 2. Ladder-aligned greedy eval: 96g Redir-ON (68g s26 + 28g s16 w/ hiv16 & spk16, 0 hiv26) and 40g Redir-OFF
+    eps_on = _build_ppo_greedy_eval_episodes(has_arena=True, eval_seed_base=36100, noredir_only=False)
+    assert len(eps_on) == 96
+    tags_on = [e["tag"] for e in eps_on]
+    assert "hiv26" not in tags_on
+    assert tags_on.count("hiv16") == 6 and tags_on.count("spk16") == 6
+    assert sum(1 for e in eps_on if e["num_planets"] == 16) == 28
+    assert sum(1 for e in eps_on if e["num_planets"] == 26) == 68
+    assert all(36100 <= e["seed"] < 36200 for e in eps_on)
+
+    eps_nr = _build_ppo_greedy_eval_episodes(has_arena=True, eval_seed_base=36100, noredir_only=True)
+    assert len(eps_nr) == 40 and all(not e["allow_redirect"] for e in eps_nr)
+
+    # 3. Warm-start train_bc uses model.eval() (0.0 dropout KL at lr=0) and ignores rare (<2%) draw class in WDL balancing
+    torch.manual_seed(32)
+    m_drop = build_galcon_gen6_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64, dropout=0.15)
+    p26 = generate_galcon_map(seed=132, num_planets=26, width=618.0, height=412.0, symmetric=True)
+    sim = GalconSim(p26, [], width=618.0, height=412.0, max_ticks=240, allow_redirect=True, use_cpp=True)
+    p1 = next(p.id for p in sim.planets.values() if p.owner == 1)
+    n0 = next(p.id for p in sim.planets.values() if p.owner == 0)
+    enc = extract_gen6_state(sim, 1, mirror_x=False, mirror_y=False)
+    a_idx, pct_b, has_pct, sel_t, sel_ex, legal_s = _orders_to_gen6_label(sim, enc, [SendOrder(p1, n0, 50)])
+
+    # Include 1 rare draw sample out of 120 (<2%) so WDL weighting does not blow up w_draw=4.0
+    packed = []
+    for k in range(120):
+        wdl_k = 1 if k == 0 else (2 if k % 3 != 0 else 0)
+        packed.append(_pack_fixed(enc, a_idx, pct_b, has_pct, 1, sel_t, sel_ex, legal_s, wdl_k, 60))
+    npz_p = tmp_path / "ei_v32.npz"
+    offs = np.zeros(len(packed) + 1, dtype=np.int64)
+    for i, s in enumerate(packed):
+        offs[i + 1] = offs[i] + s["tok"].shape[0]
+    np.savez_compressed(
+        str(npz_p),
+        offsets=offs,
+        p_cnt=np.array([s["p_cnt"] for s in packed], dtype=np.int16),
+        f_cnt=np.array([s["f_cnt"] for s in packed], dtype=np.int16),
+        tok_flat=np.concatenate([s["tok"] for s in packed], axis=0),
+        coords_flat=np.concatenate([s["coords"] for s in packed], axis=0),
+        ftgt_flat=np.concatenate([s["ftgt"] for s in packed], axis=0),
+        sel_t_flat=np.concatenate([s["sel_target"] for s in packed], axis=0),
+        sel_ex_flat=np.concatenate([s["sel_extra"] for s in packed], axis=0),
+        legal_flat=np.concatenate([s["legal_sel"] for s in packed], axis=0),
+        glob=np.stack([s["glob"] for s in packed], axis=0),
+        act_idx=np.array([s["act_idx"] for s in packed], dtype=np.int16),
+        pct_bucket=np.array([s["pct_bucket"] for s in packed], dtype=np.int16),
+        has_pct=np.array([s["has_pct"] for s in packed], dtype=np.int8),
+        has_policy=np.array([s["has_policy"] for s in packed], dtype=np.int8),
+        wdl_target=np.array([s["wdl_target"] for s in packed], dtype=np.int8),
+        ticks=np.array([s["tick"] for s in packed], dtype=np.int16),
+    )
+    init_p = tmp_path / "init_v32.pt"
+    save_gen6_checkpoint(init_p, m_drop, opening_model=copy.deepcopy(m_drop), opening_swap_t=10.0, meta={"best_greedy_eval": 0.99})
+    out_bc = tmp_path / "out_bc_v32.pt"
+    train_bc(data_path=npz_p, out_path=out_bc, init_ckpt=init_p, epochs=1, open_epochs=0, batch_size=32, lr=0.0, kl_coef=0.5, device="cpu")
+    _, _, _, _, bc_meta = load_gen6_bundle(out_bc, device="cpu")
+    assert bc_meta["main_metrics"]["train_kl"] == 0.0
+
+    # 4. Mode+opponent stratified advantage centering zeroes s16 and s26 means independently for the same opponent
+    s_mix = []
+    for mode_i, base_adv in ((0, 3.0), (1, -3.0)):
+        for j in range(34):
+            s_mix.append(
+                {
+                    "p_cnt": len(enc.planet_ids),
+                    "f_cnt": len(enc.fleet_ids),
+                    "tok": enc.tok.astype(np.float16),
+                    "coords": enc.coords.astype(np.float16),
+                    "ftgt": enc.ftgt.astype(np.int16),
+                    "glob": enc.glob.astype(np.float32),
+                    "act_idx": int(a_idx),
+                    "pct_bucket": int(pct_b),
+                    "has_pct": int(has_pct),
+                    "sel_t": (sel_t > 0.5).astype(np.uint8),
+                    "sel_ex": sel_ex.astype(np.float16),
+                    "legal_s": legal_s.astype(np.uint8),
+                    "old_lp_act": -1.0,
+                    "old_lp_pct": -1.0,
+                    "old_lp_sel": np.zeros(enc.tok.shape[0], dtype=np.float16),
+                    "val": 0.0,
+                    "reward": 0.0,
+                    "is_open": 0,
+                    "is_s16": mode_i,
+                    "opp_spec": "arena:counter",
+                    "adv": base_adv + (0.5 if j % 2 == 0 else -0.5),
+                    "ret": base_adv,
+                    "wdl": 2 if mode_i == 0 else 0,
+                }
+            )
+    opt_mix = torch.optim.AdamW(m_drop.parameters(), lr=1e-5)
+    _ppo_update_model(m_drop, copy.deepcopy(m_drop).eval(), opt_mix, s_mix, ppo_epochs=1, batch_size=32, device="cpu")
+    assert abs(float(np.mean([s["adv"] for s in s_mix[:34]]))) < 1e-4
+    assert abs(float(np.mean([s["adv"] for s in s_mix[34:]]))) < 1e-4
+
+    # 5. train_ppo overwrites stale best_greedy_eval on ppo_init and stamps init_greedy_eval + eval_seed_base
+    out_ppo = tmp_path / "out_ppo_v32.pt"
+    train_ppo(
+        init_ckpt=init_p,
+        out_path=out_ppo,
+        iters=0,
+        episodes_per_iter=2,
+        workers=1,
+        eval_seed_base=36200,
+        arena_root=tmp_path / "no_arena",
+        device="cpu",
+    )
+    _, _, _, _, ppo_meta = load_gen6_bundle(out_ppo, device="cpu")
+    assert ppo_meta["stage"] == "ppo_init"
+    assert ppo_meta["eval_seed_base"] == 36200
+    assert ppo_meta["init_greedy_eval"] == ppo_meta["best_greedy_eval"] == ppo_meta["greedy_eval"]
+    assert ppo_meta["best_greedy_eval"] != 0.99
+
+    # 6. Rule E caps temperature at 0.64 and cools back down toward 0.58 on promotion (stagnation == 0)
+    d_hot = copy.deepcopy(dials)
+    d_hot["ppo"]["temperature"] = 0.64
+    res_cool = analyze_and_steer(
+        d_hot,
+        probe={},
+        summary={"pure_26r_avg": 1680.0, "pure_16r_40k": 1195.0},
+        reports={},
+        history=[],
+        current_promoted=True,
+    )
+    assert res_cool["next_dials"]["ppo"]["temperature"] == 0.61
+    assert res_cool["next_dials"]["ei"]["every_n_waves"] == dials["ei"]["every_n_waves"]
+
 

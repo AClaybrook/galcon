@@ -538,15 +538,18 @@ def collect_bc_dataset(
     n_tot = int(num_games)
     n_noredir = int(round(n_tot * max(0.0, min(1.0, float(noredir_frac)))))
     n_s16 = int(round(n_tot * max(0.0, min(1.0 - float(noredir_frac), float(s16_frac)))))
+    mode_counts = {"nr": 0, "s16": 0, "s26": 0}
     for i in range(n_tot):
         if i < n_noredir:
-            is_26, allow_redir, pool = True, False, opps_off
+            mode_k, is_26, allow_redir, pool = "nr", True, False, opps_off
         elif i < n_noredir + n_s16:
-            is_26, allow_redir, pool = False, True, opps_16
+            mode_k, is_26, allow_redir, pool = "s16", False, True, opps_16
         else:
-            is_26, allow_redir, pool = True, True, opps_on
-        opp_spec = pool[i % len(pool)]
-        seat_a = 1 if (i % 2 == 0) else 2
+            mode_k, is_26, allow_redir, pool = "s26", True, True, opps_on
+        m_i = mode_counts[mode_k]
+        mode_counts[mode_k] = m_i + 1
+        opp_spec = pool[(m_i // 2) % len(pool)]
+        seat_a = 1 if (m_i % 2 == 0) else 2
         b1, b2 = (actor_spec, opp_spec) if seat_a == 1 else (opp_spec, actor_spec)
         game_specs.append(
             {
@@ -824,6 +827,7 @@ def _train_bc_phase(
     wdl_coef: float = 0.5,
     detach_val_input: bool = False,
     select_on_policy: bool = False,
+    use_eval_mode: bool = False,
     on_best: Optional[Any] = None,
 ) -> Dict[str, float]:
     dev = _resolve_device(device)
@@ -844,21 +848,24 @@ def _train_bc_phase(
     non_block = dev.type == "cuda"
 
     lengths = ds.p_cnt.astype(np.int32) + ds.f_cnt.astype(np.int32)
-    # Inverse-frequency WDL class weights to compensate for subsampled loser trajectories
+    # Inverse-frequency WDL class weights for populated classes (>=2% of ticks); keep rare draws at 1.0
+    # so a single draw in 480 games does not clamp w_draw=4.0 and distort label_smoothing=0.05 calibration.
     wdl_tr = ds.wdl_target[np.asarray(train_indices, dtype=np.int64)]
     counts = np.bincount(wdl_tr, minlength=3).astype(np.float64)
-    present = counts > 0
+    min_bal = max(1.0, 0.02 * float(len(wdl_tr)))
+    bal_mask = counts >= min_bal
     w_arr = np.ones(3, dtype=np.float32)
-    if np.any(present):
-        mean_c = counts[present].mean()
-        w_arr[present] = np.clip(mean_c / counts[present], 0.25, 4.0).astype(np.float32)
+    if np.any(bal_mask):
+        mean_c = counts[bal_mask].mean()
+        w_arr[bal_mask] = np.clip(mean_c / counts[bal_mask], 0.25, 4.0).astype(np.float32)
     wdl_weight = torch.from_numpy(w_arr).to(dev)
 
     val_batches = _make_length_bucketed_batches(val_indices, lengths, batch_size, random.Random(seed + 999))
 
     for ep in range(1, epochs + 1):
         t0 = time.perf_counter()
-        model.train()
+        # Disable dropout during warm-start KL-anchored fine-tuning so ref_model.eval() KL measures true weight shift.
+        model.eval() if use_eval_mode else model.train()
         batches = _make_length_bucketed_batches(train_indices, lengths, batch_size, rng)
         tr_loss = tr_tgt = tr_sel = tr_wdl = tr_kl = 0.0
         n_batches = 0
@@ -1111,6 +1118,7 @@ def train_bc(
         wdl_coef=float(wdl_coef),
         detach_val_input=is_warm,
         select_on_policy=is_warm,
+        use_eval_mode=is_warm,
         on_best=_save_main_cb,
     )
 
@@ -1154,6 +1162,7 @@ def train_bc(
             wdl_coef=0.0,
             detach_val_input=True,
             select_on_policy=True,
+            use_eval_mode=(prev_open is not None),
             on_best=_save_open_cb,
         )
 
@@ -1282,6 +1291,7 @@ def _ppo_rollout_worker(task: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dic
                     sel_ex, legal_sel = compute_sel_extra(enc, tslot)
                     if not np.any(legal_sel):
                         act_idx = 0
+                        old_lp_act = float(act_dist.log_prob(torch.tensor(0)).item())
                         pct_b = 9
                         has_pct = 0
                         sel_bits = np.zeros(tn, dtype=np.bool_)
@@ -1340,6 +1350,7 @@ def _ppo_rollout_worker(task: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], Dic
                     "val": val,
                     "reward": step_r,
                     "is_open": is_open,
+                    "is_s16": 1 if int(ep["num_planets"]) <= 16 else 0,
                     "opp_spec": opp_spec,
                 }
             )
@@ -1465,21 +1476,28 @@ def _ppo_update_model(
     model.eval()
     ref_model.eval()
 
-    # Opponent-stratified advantage centering prevents strong opponents (e.g. wafflenn_main) from
-    # assigning uniform negative advantage to good moves across mixed-skill sparring batches.
+    # Opponent-and-mode-stratified advantage centering prevents strong opponents or s16/s26 WR gaps
+    # from assigning uniform negative advantage to good moves across mixed sparring batches.
     raw_advs = np.array([float(s["adv"]) for s in samples], dtype=np.float32)
+    by_mode_opp: Dict[Tuple[str, int], List[int]] = {}
     by_opp_idx: Dict[str, List[int]] = {}
     for idx, s in enumerate(samples):
-        by_opp_idx.setdefault(str(s.get("opp_spec", "")), []).append(idx)
+        opp_k = str(s.get("opp_spec", ""))
+        mode_k = int(s.get("is_s16", 0))
+        by_mode_opp.setdefault((opp_k, mode_k), []).append(idx)
+        by_opp_idx.setdefault(opp_k, []).append(idx)
     centered = raw_advs.copy()
     global_mean = float(raw_advs.mean())
-    for idxs in by_opp_idx.values():
+    opp_means = {
+        k: (float(raw_advs[np.asarray(v, dtype=np.int64)].mean()) if len(v) >= 32 else global_mean)
+        for k, v in by_opp_idx.items()
+    }
+    for (opp_k, _), idxs in by_mode_opp.items():
+        arr_i = np.asarray(idxs, dtype=np.int64)
         if len(idxs) >= 32:
-            arr_i = np.asarray(idxs, dtype=np.int64)
             centered[arr_i] = raw_advs[arr_i] - float(raw_advs[arr_i].mean())
         else:
-            arr_i = np.asarray(idxs, dtype=np.int64)
-            centered[arr_i] = raw_advs[arr_i] - global_mean
+            centered[arr_i] = raw_advs[arr_i] - opp_means[opp_k]
     adv_std = float(centered.std()) + 1e-6
     for idx, s in enumerate(samples):
         s["adv"] = float(centered[idx] / adv_std)
@@ -1671,36 +1689,34 @@ def _ppo_greedy_eval_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     return {"w": w, "d": d, "l": l, "by_opp": by_opp}
 
 
-def _run_ppo_greedy_eval(
-    ckpt_path: Path,
+def _build_ppo_greedy_eval_episodes(
     *,
-    workers: int,
     has_arena: bool,
-    arena_root: Path,
     eval_seed_base: int = 35000,
     noredir_only: bool = False,
-    executor: Optional[ProcessPoolExecutor] = None,
-) -> Tuple[float, str]:
-    """Evaluate a PPO checkpoint deterministically on a fixed multi-mode validation panel."""
+) -> List[Dict[str, Any]]:
+    """Construct the deterministic ladder-aligned validation episode panel for EI/PPO gating."""
     eps: List[Dict[str, Any]] = []
     if has_arena and noredir_only:
+        # 40 balanced Redir-OFF games (5 paired seeds x 4 ladder opponents)
         specs = [
-            ("arena:sparky", 26, 618.0, 412.0, False, "spky", [0, 1, 2]),
-            ("arena:waffle", 26, 618.0, 412.0, False, "waf", [0, 1, 2]),
-            ("arena:waffleopt", 26, 618.0, 412.0, False, "wopt", [0, 1, 2]),
-            ("arena:sparkyn", 26, 618.0, 412.0, False, "spkn", [0, 1, 2]),
+            ("arena:sparky", 26, 618.0, 412.0, False, "spky", [0, 1, 2, 3, 4]),
+            ("arena:waffle", 26, 618.0, 412.0, False, "waf", [0, 1, 2, 3, 4]),
+            ("arena:waffleopt", 26, 618.0, 412.0, False, "wopt", [0, 1, 2, 3, 4]),
+            ("arena:sparkyn", 26, 618.0, 412.0, False, "spkn", [0, 1, 2, 3, 4]),
         ]
     elif has_arena:
-        # 96 balanced games: 80 standard26 Redir-ON (incl. wafflenn & 20g waffleopt) + 16 standard16 Redir-ON
+        # 96 ladder-aligned games: 68 standard26 Redir-ON (70.8%) + 28 standard16 Redir-ON (29.2%, incl. hiv16/spk16)
         specs = [
             ("arena:wafflenn", 26, 618.0, 412.0, True, "wn26", list(range(6))),
             ("arena:waffleopt", 26, 618.0, 412.0, True, "opt26", list(range(10))),
             ("arena:waffle", 26, 618.0, 412.0, True, "waf26", list(range(8))),
             ("arena:sparkyn", 26, 618.0, 412.0, True, "spk26", list(range(6))),
             ("arena:counter", 26, 618.0, 412.0, True, "cnt26", list(range(4))),
-            ("arena:hivemind", 26, 618.0, 412.0, True, "hiv26", list(range(6))),
             ("arena:waffle", 16, 480.0, 320.0, True, "waf16", [20, 21, 22, 23]),
             ("arena:waffleopt", 16, 480.0, 320.0, True, "opt16", [20, 21, 22, 23]),
+            ("arena:hivemind", 16, 480.0, 320.0, True, "hiv16", [20, 21, 22]),
+            ("arena:sparkyn", 16, 480.0, 320.0, True, "spk16", [20, 21, 22]),
         ]
     else:
         specs = [("ours:w30_pure_std", 26, 618.0, 412.0, not noredir_only, "w30", [0, 1, 2])]
@@ -1710,7 +1726,7 @@ def _run_ppo_greedy_eval(
             for seat in (1, 2):
                 eps.append(
                     {
-                        "seed": eval_seed_base + off,
+                        "seed": int(eval_seed_base) + off,
                         "seat": seat,
                         "opp_spec": opp_spec,
                         "num_planets": np_n,
@@ -1721,6 +1737,25 @@ def _run_ppo_greedy_eval(
                         "tag": tag,
                     }
                 )
+    return eps
+
+
+def _run_ppo_greedy_eval(
+    ckpt_path: Path,
+    *,
+    workers: int,
+    has_arena: bool,
+    arena_root: Path,
+    eval_seed_base: int = 35000,
+    noredir_only: bool = False,
+    executor: Optional[ProcessPoolExecutor] = None,
+) -> Tuple[float, str]:
+    """Evaluate a PPO checkpoint deterministically on a ladder-aligned multi-mode validation panel."""
+    eps = _build_ppo_greedy_eval_episodes(
+        has_arena=has_arena,
+        eval_seed_base=eval_seed_base,
+        noredir_only=noredir_only,
+    )
     n_w = max(1, int(workers))
     chunks = [eps[c::n_w] for c in range(n_w) if eps[c::n_w]]
     tasks = [{"ckpt_path": str(ckpt_path), "episodes": ch, "arena_root": str(arena_root)} for ch in chunks]
@@ -1844,10 +1879,11 @@ def train_ppo(
             noredir_only=noredir_only,
             executor=pool_ex,
         )
+        init_eval = float(best_eval)
         print(
             f"[gen6 ppo  0/{iters}] device={dev} open_lr_scale={open_lr_scale:.2f} ppo_ep={ppo_epochs} "
-            f"kl_c={kl_coef:.2f} tgt_kl={target_kl:.2f} max_kl={max_kl:.2f} patience={patience} "
-            f"| INIT greedy_eval={eval0_str} ({time.perf_counter()-t_e0:.1f}s)",
+            f"kl_c={kl_coef:.2f} tgt_kl={target_kl:.3f} max_kl={max_kl:.2f} patience={patience} "
+            f"eval_sb={eval_seed_base} | INIT greedy_eval={eval0_str} ({time.perf_counter()-t_e0:.1f}s)",
             flush=True,
         )
         save_gen6_checkpoint(
@@ -1856,13 +1892,20 @@ def train_ppo(
             opening_model=open_model,
             noredir_model=noredir_model,
             opening_swap_t=swap_t,
-            meta={**meta, "stage": "ppo_init", "greedy_eval": round(best_eval, 4)},
+            meta={
+                **meta,
+                "stage": "ppo_init",
+                "init_greedy_eval": round(init_eval, 4),
+                "best_greedy_eval": round(best_eval, 4),
+                "greedy_eval": round(best_eval, 4),
+                "eval_seed_base": int(eval_seed_base),
+            },
         )
 
         cur_kl_coef = float(kl_coef)
         high_kl_streak = 0
         no_improve_streak = 0
-        ext_cursor = 0
+        ext_cursors = {"nr": 0, "s16": 0, "s26": 0}
         for it in range(1, int(iters) + 1):
             t0 = time.perf_counter()
             save_gen6_checkpoint(cur_ckpt, main_model, opening_model=open_model, noredir_model=noredir_model, opening_swap_t=swap_t)
@@ -1873,25 +1916,25 @@ def train_ppo(
                 if len(snap_pool) > 4:
                     snap_pool.pop(0)
 
-            # Paired-seat schedule: 25% self-play snapshots + 75% evenly cycled arena opponents across modes
+            # Paired-seat schedule: 25% self-play snapshots + 75% evenly cycled arena opponents per mode
             ep_list: List[Dict[str, Any]] = []
             rng = random.Random(seed_base + it * 1009)
             n_pairs = max(1, (int(episodes_per_iter) + 1) // 2)
             n_nr_p = int(round(n_pairs * max(0.0, min(1.0, float(noredir_frac)))))
             n_16_p = int(round(n_pairs * max(0.0, min(1.0 - float(noredir_frac), float(s16_frac)))))
             for pair_i in range(n_pairs):
+                if pair_i < n_nr_p:
+                    mode_k, np_n, w_m, h_m, allow_redir = "nr", 26, 618.0, 412.0, False
+                elif pair_i < n_nr_p + n_16_p:
+                    mode_k, np_n, w_m, h_m, allow_redir = "s16", 16, 480.0, 320.0, True
+                else:
+                    mode_k, np_n, w_m, h_m, allow_redir = "s26", 26, 618.0, 412.0, True
                 use_self = (pair_i % 4 == 0) and len(snap_pool) > 0
                 if use_self:
                     opp_spec = rng.choice(snap_pool)
                 else:
-                    opp_spec = arena_opps[ext_cursor % len(arena_opps)]
-                    ext_cursor += 1
-                if pair_i < n_nr_p:
-                    np_n, w_m, h_m, allow_redir = 26, 618.0, 412.0, False
-                elif pair_i < n_nr_p + n_16_p:
-                    np_n, w_m, h_m, allow_redir = 16, 480.0, 320.0, True
-                else:
-                    np_n, w_m, h_m, allow_redir = 26, 618.0, 412.0, True
+                    opp_spec = arena_opps[ext_cursors[mode_k] % len(arena_opps)]
+                    ext_cursors[mode_k] += 1
                 sd = seed_base + it * 1000 + pair_i
                 for seat in (1, 2):
                     if len(ep_list) >= int(episodes_per_iter):
@@ -2016,7 +2059,16 @@ def train_ppo(
                     opening_model=open_model,
                     noredir_model=noredir_model,
                     opening_swap_t=swap_t,
-                    meta={**meta, "stage": "ppo", "iter": it, "best_greedy_eval": round(best_eval, 4), "rollout_ext": round(ext_sc, 4)},
+                    meta={
+                        **meta,
+                        "stage": "ppo",
+                        "iter": it,
+                        "init_greedy_eval": round(init_eval, 4),
+                        "best_greedy_eval": round(best_eval, 4),
+                        "greedy_eval": round(best_eval, 4),
+                        "eval_seed_base": int(eval_seed_base),
+                        "rollout_ext": round(ext_sc, 4),
+                    },
                 )
             else:
                 no_improve_streak += 1

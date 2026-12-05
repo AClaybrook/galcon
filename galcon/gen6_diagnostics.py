@@ -221,6 +221,17 @@ def run_tick_probe(
     return merged
 
 
+def resolve_wave_eval_seed_base(ppo_cfg: Dict[str, Any], wave_v: int) -> int:
+    """Resolve wave eval_seed_base across 40 disjoint rotated blocks [base+100..base+4000] when rotation is enabled."""
+    base_sb = int(ppo_cfg.get("eval_seed_base", 35000))
+    if not bool(ppo_cfg.get("rotate_eval_seeds", False)):
+        return base_sb
+    stride = max(50, int(ppo_cfg.get("eval_seed_stride", 100)))
+    slots = max(1, int(ppo_cfg.get("eval_seed_slots", 40)))
+    # Start at base_sb + stride so poisoned base_sb (e.g. 35000 memorized by v21..v31) is excluded from rotation
+    return base_sb + stride * (1 + (int(wave_v) % slots))
+
+
 def analyze_and_steer(
     base_dials: Dict[str, Any],
     *,
@@ -247,8 +258,12 @@ def analyze_and_steer(
     flags["search_seed_gap"] = round(abs(search_40 - search_50), 1)
 
     cur_greedy = float((ckpt_meta or {}).get("best_greedy_eval", (ckpt_meta or {}).get("greedy_eval", 0.0)))
+    init_greedy_raw = (ckpt_meta or {}).get("init_greedy_eval", None)
+    init_greedy = float(init_greedy_raw) if init_greedy_raw is not None else None
+    rotate_eval = bool(dials.get("ppo", {}).get("rotate_eval_seeds", False))
+
     prev_greedy = 0.0
-    prev_pure = pure_avg
+    base_pure = pure_avg
     if current_promoted is True:
         stagnation = 0
     else:
@@ -258,10 +273,19 @@ def analyze_and_steer(
                 break
             stagnation += 1
     if history:
-        prev_row = history[-1]
-        prev_greedy = float(prev_row.get("greedy_eval", 0.0))
-        prev_pure = float(prev_row.get("pure_26r_avg", pure_avg))
-    eval_overfit = (cur_greedy > 0.0 and prev_greedy > 0.0 and (cur_greedy - prev_greedy) >= 0.02 and (pure_avg - prev_pure) <= -5.0)
+        # Compare held-out pure against the actual last promoted working champion (fallback to last row)
+        base_row = next((r for r in reversed(list(history)) if r.get("promoted")), history[-1])
+        prev_greedy = float(base_row.get("greedy_eval", 0.0))
+        base_pure = float(base_row.get("pure_26r_avg", pure_avg))
+
+    if init_greedy is not None and init_greedy > 0.0 and cur_greedy > 0.0:
+        # Same-seed within-wave check: valid regardless of eval_seed_base rotation across waves
+        eval_overfit = ((cur_greedy - init_greedy) >= 0.04) and ((pure_avg - base_pure) <= -5.0)
+    elif (not rotate_eval) and cur_greedy > 0.0 and prev_greedy > 0.0:
+        # Legacy cross-wave check when fixed eval_seed_base is used and init_greedy_eval is absent
+        eval_overfit = ((cur_greedy - prev_greedy) >= 0.02) and ((pure_avg - base_pure) <= -5.0)
+    else:
+        eval_overfit = False
     flags["eval_overfit"] = bool(eval_overfit)
     flags["stagnation_waves"] = int(stagnation)
     flags["s16_dip"] = bool(s16_elo < 1180.0)
@@ -322,21 +346,27 @@ def analyze_and_steer(
                 f"ei.search_t={ei.get('oracle_search_start_t', 2.0):.1f}"
             )
 
-        # Rule B: standard16 dip -> boost s16_frac slightly
+        # Rule B: standard16 dip -> boost BOTH ppo.s16_frac and ei.s16_frac
         if flags["s16_dip"]:
-            ppo["s16_frac"] = round(min(0.28, max(float(ppo.get("s16_frac", 0.15)), 0.24)), 2)
-            reasons.append(f"s16_dip ({s16_elo:.1f} < 1180): raised ppo.s16_frac={ppo['s16_frac']}")
+            ppo["s16_frac"] = round(min(0.28, max(float(ppo.get("s16_frac", 0.18)), 0.28)), 2)
+            ei["s16_frac"] = round(min(0.26, max(float(ei.get("s16_frac", 0.15)), 0.25)), 2)
+            reasons.append(f"s16_dip ({s16_elo:.1f} < 1180): raised ppo.s16_frac={ppo['s16_frac']}, ei.s16_frac={ei['s16_frac']}")
 
-        # Rule C: 35k mini-eval overfit -> rotate eval seed block & tighten KL slightly
+        # Rule C: mini-eval overfit -> tighten KL/LR (and rotate fixed eval_seed_base only when auto-rotation is off)
         if eval_overfit:
-            cur_sb = int(ppo.get("eval_seed_base", 35000))
-            next_sb = 35000 + ((cur_sb - 35000 + 1000) % 3000)
-            ppo["eval_seed_base"] = next_sb
             ppo["kl_coef"] = round(min(0.35, float(ppo.get("kl_coef", 0.15)) + 0.05), 3)
             ppo["lr"] = round(max(1.0e-5, float(ppo.get("lr", 2.0e-5)) * 0.85), 7)
+            g_ref = init_greedy if (init_greedy is not None and init_greedy > 0.0) else prev_greedy
+            if not rotate_eval:
+                cur_sb = int(ppo.get("eval_seed_base", 35000))
+                next_sb = 35000 + ((cur_sb - 35000 + 1000) % 3000)
+                ppo["eval_seed_base"] = next_sb
+                sb_note = f"rotated eval_seed_base={next_sb}, "
+            else:
+                sb_note = ""
             reasons.append(
-                f"eval_overfit (greedy {prev_greedy*100:.1f}%->{cur_greedy*100:.1f}% while pure {prev_pure:.1f}->{pure_avg:.1f}): "
-                f"rotated eval_seed_base={next_sb}, kl_coef={ppo['kl_coef']}, lr={ppo['lr']:.2e}"
+                f"eval_overfit (greedy {g_ref*100:.1f}%->{cur_greedy*100:.1f}% while pure {base_pure:.1f}->{pure_avg:.1f}): "
+                f"{sb_note}kl_coef={ppo['kl_coef']}, lr={ppo['lr']:.2e}"
             )
 
         # Rule D: Dynamic opponent mix tuned to real held-out H2H win rates
@@ -360,11 +390,18 @@ def analyze_and_steer(
                 ppo["opponents"] = new_opps
                 reasons.append(f"dynamic_opponents (wn={wn_wr:.0f}%, wopt={wopt_wr:.0f}%, waf={waf_wr:.0f}%): {new_opps}")
 
-        # Rule E: Stagnation exploration nudge after 2+ flat waves
+        # Rule E: Bounded stagnation exploration nudge (cap 0.64, never override ei.every_n_waves) + post-promotion cooldown
+        cur_temp = float(ppo.get("temperature", 0.58))
         if stagnation >= 2:
-            ppo["temperature"] = round(min(0.68, float(ppo.get("temperature", 0.55)) + 0.05), 3)
-            ei["every_n_waves"] = 1
-            reasons.append(f"stagnation ({stagnation} flat waves): nudged temperature={ppo['temperature']} + ensured EI active")
+            new_temp = round(min(0.64, cur_temp + 0.03), 3)
+            if new_temp > cur_temp:
+                ppo["temperature"] = new_temp
+                reasons.append(f"stagnation ({stagnation} flat waves): nudged temperature={ppo['temperature']}")
+            else:
+                reasons.append(f"stagnation ({stagnation} flat waves): temperature already at cap {cur_temp:.2f}")
+        elif stagnation == 0 and cur_temp > 0.58:
+            ppo["temperature"] = round(max(0.58, cur_temp - 0.03), 3)
+            reasons.append(f"post_promotion_cooldown: decayed temperature {cur_temp:.2f}->{ppo['temperature']:.2f}")
 
         if not reasons:
             reasons.append("healthy progression — keeping remote base dials unchanged")
