@@ -1,30 +1,30 @@
-# Colab Telemetry — `gen6_v31` (rejected)
+# Colab Telemetry — `gen6_v32` (rejected)
 
-- **Updated:** `2026-12-05 23:06:24 UTC` | **Workers:** `32` | **Elapsed:** `0.15h`
+- **Updated:** `2026-12-05 23:13:55 UTC` | **Workers:** `32` | **Elapsed:** `0.27h`
 
 ## Latest Held-Out Benchmark
 
 | Suite | Elo | Rank | W-D-L (Score) | Latency | Key H2H |
 |---|---:|---:|---:|---:|---|
-| `pure_26r_40k` | **1668.4 ± 73.8** | #3/14 | 90-0-70 (56.2%) | 4.6 ms/t | wafflenn:2-18 waffleopt:5-15 waffle:16-4 counter:18-2 |
-| `pure_26r_50k` | **1615.0 ± 73.2** | #4/14 | 83-0-77 (51.9%) | 4.4 ms/t | wafflenn:0-20 waffleopt:9-11 waffle:10-10 counter:16-4 |
-| `pure_26nr_40k` | **1634.0 ± 72.7** | #3/14 | 72-0-68 (51.4%) | 2.2 ms/t | wafflenn:2-18 waffleopt:14-6 waffle:8-12 counter:16-4 |
-| `pure_16r_40k` | **1190.8 ± 42.9** | #6/26 | 57-0-71 (44.5%) | 3.5 ms/t | wafflenn:2-14 waffleopt:9-7 waffle:10-6 hivemind:6-10 counter:10-6 |
-| `search_26r_40k` | **1763.3 ± 75.5** | #3/14 | 101-0-59 (63.1%) | 16.7 ms/t | wafflenn:2-18 waffleopt:12-8 waffle:14-6 counter:19-1 |
-| `search_26r_50k` | **1726.4 ± 74.8** | #3/14 | 97-0-63 (60.6%) | 16.2 ms/t | wafflenn:0-20 waffleopt:12-8 waffle:16-4 counter:16-4 |
+| `pure_26r_40k` | **1701.3 ± 74.3** | #3/14 | 94-0-66 (58.8%) | 4.6 ms/t | wafflenn:1-19 waffleopt:9-11 waffle:16-4 counter:19-1 |
+| `pure_26r_50k` | **1646.4 ± 73.4** | #4/14 | 88-0-72 (55.0%) | 4.5 ms/t | wafflenn:0-20 waffleopt:9-11 waffle:11-9 counter:18-2 |
+| `pure_26nr_40k` | **1623.3 ± 72.7** | #5/14 | 70-0-70 (50.0%) | 2.2 ms/t | wafflenn:1-19 waffleopt:15-5 waffle:11-9 counter:16-4 |
+| `pure_16r_40k` | **1183.8 ± 42.9** | #6/26 | 56-0-72 (43.8%) | 3.6 ms/t | wafflenn:2-14 waffleopt:8-8 waffle:11-5 hivemind:5-11 counter:11-5 |
+| `search_26r_40k` | **1850.2 ± 77.6** | #3/14 | 110-0-50 (68.8%) | 16.8 ms/t | wafflenn:4-16 waffleopt:16-4 waffle:17-3 counter:20-0 |
+| `search_26r_50k` | **1725.8 ± 74.7** | #3/14 | 97-0-63 (60.6%) | 16.1 ms/t | wafflenn:1-19 waffleopt:11-9 waffle:16-4 counter:19-1 |
 
-### Wave `gen6_v31` Automated Diagnostics & Self-Steering
+### Wave `gen6_v32` Automated Diagnostics & Self-Steering
 
-- **Health flags:** `opening_hole=True` (`wn t40 prod_d=-162`, `wo t30=-3`), `midgame_passive=True` (`wn mid rdr/t=0.13`), `eval_overfit=True`, `s16_dip=False`, `seed_gap(pure/search)=53.4/36.9`, `stagnation=1`
-- **Auto-steer decisions:** opening_hole (wn t40 prod_d=-162, wo t30=-3): set open_lr_scale=0.35, ei.open_epochs=1, ei.search_t=2.0 ; eval_overfit (greedy 44.8%->49.0% while pure 1681.8->1641.7): kl_coef=0.15, lr=2.13e-05
+- **Health flags:** `opening_hole=False` (`wn t40 prod_d=-79`, `wo t30=+14`), `midgame_passive=True` (`wn mid rdr/t=0.19`), `eval_overfit=True`, `s16_dip=False`, `seed_gap(pure/search)=54.9/124.4`, `stagnation=2`
+- **Auto-steer decisions:** eval_overfit (greedy 49.0%->54.2% while pure 1681.8->1673.8): kl_coef=0.2, lr=1.81e-05 ; stagnation (2 flat waves): nudged temperature=0.61
 
 | Probe Opp | Record (Len) | Open Tempo (`hold` / `snd/t` / `rdr/t`) | Mid Tempo (`hold` / `snd/t` / `rdr/t`) | `t=20` prod | `t=40` prod (`val`) | `t=80` prod |
 |---|---:|---|---|---:|---:|---:|
-| `arena:wafflenn` | 2-0-14 (111t) | 24%/0.73/0.46 (opp 23%/1.07/0.69) | 58%/0.48/0.13 (opp 55%/0.79/0.41) | -56 | -162 (`-0.60`) | -50 |
-| `arena:waffleopt` | 4-0-12 (158t) | 16%/0.80/1.25 (opp 12%/0.80/1.55) | 31%/0.61/0.40 (opp 2%/1.12/3.71) | -37 | -9 (`-0.26`) | -64 |
+| `arena:wafflenn` | 1-0-15 (130t) | 20%/0.75/0.70 (opp 21%/1.15/0.98) | 49%/0.58/0.19 (opp 48%/0.82/0.44) | -65 | -79 (`-0.37`) | -76 |
+| `arena:waffleopt` | 6-0-10 (191t) | 16%/0.80/1.22 (opp 10%/0.81/1.59) | 30%/0.59/0.60 (opp 6%/1.04/2.04) | -37 | -28 (`-0.12`) | -20 |
 
-**Active dials used this wave:** `lr=2.5e-05`, `open_lr_scale=0.35`, `kl_coef=0.1`, `temp=0.58`, `s16_frac=0.28`, `eval_seed=35000`, `ei_open_ep=1`, `ei_search_t=2.0`, `opps=waffleopt,waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn`
-**Steered dials for next wave:** `lr=2.13e-05`, `open_lr_scale=0.35`, `kl_coef=0.15`, `temp=0.58`, `s16_frac=0.28`, `eval_seed=35000`, `ei_open_ep=1`, `ei_search_t=2.0`, `opps=waffleopt,waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn`
+**Active dials used this wave:** `lr=2.13e-05`, `open_lr_scale=0.35`, `kl_coef=0.15`, `temp=0.58`, `s16_frac=0.28`, `eval_seed=35000`, `ei_open_ep=1`, `ei_search_t=2.0`, `opps=waffleopt,waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn`
+**Steered dials for next wave:** `lr=1.81e-05`, `open_lr_scale=0.35`, `kl_coef=0.2`, `temp=0.61`, `s16_frac=0.28`, `eval_seed=35000`, `ei_open_ep=1`, `ei_search_t=2.0`, `opps=waffleopt,waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn`
 
 ## Session Wave History
 
@@ -32,3 +32,4 @@
 |---|---|---:|---:|---:|---:|---:|
 | `v30` | PR_OPEN | 1681.8 (1718.4/1645.3) | 1787.0 | 1634.0 | 1175.6 | 58.3% |
 | `v31` | rejected | 1641.7 (1668.4/1615.0) | 1744.8 | 1634.0 | 1190.8 | 49.0% |
+| `v32` | rejected | 1673.8 (1701.3/1646.4) | 1788.0 | 1623.3 | 1183.8 | 54.2% |

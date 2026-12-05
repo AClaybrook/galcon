@@ -1,84 +1,10 @@
 {
-  "updated_utc": "2026-12-05 23:06:24 UTC",
-  "tag": "gen6_v31",
+  "updated_utc": "2026-12-05 23:13:55 UTC",
+  "tag": "gen6_v32",
   "status": "rejected",
   "workers": 32,
-  "elapsed_h": 0.148,
+  "elapsed_h": 0.273,
   "active_dials": {
-    "schema_version": 1,
-    "pause_after_wave": false,
-    "auto_steer": true,
-    "max_hours": 3.0,
-    "num_waves": 10,
-    "scale_up_gen65": true,
-    "phase0": {
-      "target_layers": 5,
-      "target_d_model": 192,
-      "target_heads": 6,
-      "target_dim_ff": 384,
-      "search_games_g4": 1600,
-      "search_games_l4": 800,
-      "waffleopt_games_g4": 800,
-      "waffleopt_games_l4": 400,
-      "epochs": 14,
-      "open_epochs": 8,
-      "lr": 0.0012
-    },
-    "ei": {
-      "every_n_waves": 2,
-      "games_g4": 640,
-      "games_l4": 360,
-      "epochs": 1,
-      "open_epochs": 1,
-      "lr": 1.5e-05,
-      "kl_coef": 0.5,
-      "win_only_policy": true,
-      "s16_frac": 0.25,
-      "gate_tol": 0.015,
-      "oracle_search_start_t": 2.0
-    },
-    "ppo": {
-      "iters_g4": 14,
-      "iters_l4": 10,
-      "episodes_g4": 128,
-      "episodes_l4": 128,
-      "ppo_epochs": 2,
-      "lr": 2.5e-05,
-      "open_lr_scale": 0.35,
-      "open_lr_scale_even_only": false,
-      "kl_coef": 0.1,
-      "target_kl": 0.025,
-      "max_kl": 0.12,
-      "patience": 5,
-      "temperature": 0.58,
-      "s16_frac": 0.28,
-      "eval_seed_base": 35000,
-      "rotate_eval_seeds": true,
-      "eval_seed_stride": 100,
-      "eval_seed_slots": 40,
-      "opponents": "waffleopt,waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn",
-      "noredir_every_n_waves": 4
-    },
-    "gate": {
-      "work_pure_margin": 2.0,
-      "work_search_margin": 4.0,
-      "pr_pure_margin": 3.0,
-      "pr_search_margin": 5.0,
-      "min_noredir_elo": 1530.0,
-      "min_s16_elo": 1150.0,
-      "pr_on_every_wave": false
-    },
-    "diagnostics": {
-      "enabled": true,
-      "probe_seeds": 8,
-      "push_telemetry_branch": true,
-      "probe_opponents": [
-        "arena:wafflenn",
-        "arena:waffleopt"
-      ]
-    }
-  },
-  "next_dials": {
     "schema_version": 1,
     "pause_after_wave": false,
     "auto_steer": true,
@@ -152,6 +78,80 @@
       ]
     }
   },
+  "next_dials": {
+    "schema_version": 1,
+    "pause_after_wave": false,
+    "auto_steer": true,
+    "max_hours": 3.0,
+    "num_waves": 10,
+    "scale_up_gen65": true,
+    "phase0": {
+      "target_layers": 5,
+      "target_d_model": 192,
+      "target_heads": 6,
+      "target_dim_ff": 384,
+      "search_games_g4": 1600,
+      "search_games_l4": 800,
+      "waffleopt_games_g4": 800,
+      "waffleopt_games_l4": 400,
+      "epochs": 14,
+      "open_epochs": 8,
+      "lr": 0.0012
+    },
+    "ei": {
+      "every_n_waves": 2,
+      "games_g4": 640,
+      "games_l4": 360,
+      "epochs": 1,
+      "open_epochs": 1,
+      "lr": 1.5e-05,
+      "kl_coef": 0.5,
+      "win_only_policy": true,
+      "s16_frac": 0.25,
+      "gate_tol": 0.015,
+      "oracle_search_start_t": 2.0
+    },
+    "ppo": {
+      "iters_g4": 14,
+      "iters_l4": 10,
+      "episodes_g4": 128,
+      "episodes_l4": 128,
+      "ppo_epochs": 2,
+      "lr": 1.81e-05,
+      "open_lr_scale": 0.35,
+      "open_lr_scale_even_only": false,
+      "kl_coef": 0.2,
+      "target_kl": 0.025,
+      "max_kl": 0.12,
+      "patience": 5,
+      "temperature": 0.61,
+      "s16_frac": 0.28,
+      "eval_seed_base": 35000,
+      "rotate_eval_seeds": true,
+      "eval_seed_stride": 100,
+      "eval_seed_slots": 40,
+      "opponents": "waffleopt,waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn",
+      "noredir_every_n_waves": 4
+    },
+    "gate": {
+      "work_pure_margin": 2.0,
+      "work_search_margin": 4.0,
+      "pr_pure_margin": 3.0,
+      "pr_search_margin": 5.0,
+      "min_noredir_elo": 1530.0,
+      "min_s16_elo": 1150.0,
+      "pr_on_every_wave": false
+    },
+    "diagnostics": {
+      "enabled": true,
+      "probe_seeds": 8,
+      "push_telemetry_branch": true,
+      "probe_opponents": [
+        "arena:wafflenn",
+        "arena:waffleopt"
+      ]
+    }
+  },
   "history": [
     {
       "wave": "v30",
@@ -190,6 +190,25 @@
       "search_26r_50k": 1726.4,
       "pure_26r_avg": 1641.7,
       "search_26r_avg": 1744.85
+    },
+    {
+      "wave": "v32",
+      "arch": "L5_D192",
+      "promoted": false,
+      "noop_skipped": false,
+      "pr_opened": false,
+      "pr": "",
+      "eval_seed_base": 38300,
+      "init_greedy_eval": 0.4896,
+      "greedy_eval": 0.5417,
+      "pure_26r_40k": 1701.3,
+      "pure_26r_50k": 1646.4,
+      "pure_26nr_40k": 1623.3,
+      "pure_16r_40k": 1183.8,
+      "search_26r_40k": 1850.2,
+      "search_26r_50k": 1725.8,
+      "pure_26r_avg": 1673.85,
+      "search_26r_avg": 1788.0
     }
   ]
 }
