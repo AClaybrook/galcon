@@ -1,9 +1,9 @@
 {
-  "updated_utc": "2026-12-05 23:36:11 UTC",
-  "tag": "gen6_v38",
+  "updated_utc": "2026-12-05 23:40:02 UTC",
+  "tag": "gen6_v39",
   "status": "rejected",
   "workers": 32,
-  "elapsed_h": 0.644,
+  "elapsed_h": 0.708,
   "active_dials": {
     "schema_version": 1,
     "pause_after_wave": false,
@@ -43,10 +43,10 @@
       "episodes_g4": 128,
       "episodes_l4": 128,
       "ppo_epochs": 2,
-      "lr": 1.54e-05,
+      "lr": 1.31e-05,
       "open_lr_scale": 0.35,
       "open_lr_scale_even_only": false,
-      "kl_coef": 0.25,
+      "kl_coef": 0.3,
       "target_kl": 0.025,
       "max_kl": 0.12,
       "patience": 5,
@@ -323,6 +323,25 @@
       "search_26r_50k": 1792.6,
       "pure_26r_avg": 1666.45,
       "search_26r_avg": 1795.4499999999998
+    },
+    {
+      "wave": "v39",
+      "arch": "L5_D192",
+      "promoted": false,
+      "noop_skipped": false,
+      "pr_opened": false,
+      "pr": "",
+      "eval_seed_base": 39000,
+      "init_greedy_eval": 0.526,
+      "greedy_eval": 0.5625,
+      "pure_26r_40k": 1684.5,
+      "pure_26r_50k": 1653.2,
+      "pure_26nr_40k": 1634.0,
+      "pure_16r_40k": 1221.1,
+      "search_26r_40k": 1805.0,
+      "search_26r_50k": 1793.2,
+      "pure_26r_avg": 1668.85,
+      "search_26r_avg": 1799.1
     }
   ]
 }
