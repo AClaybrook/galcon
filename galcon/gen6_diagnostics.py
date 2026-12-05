@@ -232,6 +232,60 @@ def resolve_wave_eval_seed_base(ppo_cfg: Dict[str, Any], wave_v: int) -> int:
     return base_sb + stride * (1 + (int(wave_v) % slots))
 
 
+def evaluate_wave_gate(
+    summary: Dict[str, float],
+    gate_cfg: Dict[str, Any],
+    *,
+    main_pure_base: float,
+    main_search_base: float,
+    work_pure_avg: float,
+    work_search_avg: float,
+    pr_gate_pure: float,
+    pr_gate_search: float,
+    opening_hole: bool = False,
+) -> Dict[str, Any]:
+    """Evaluate working-champion advancement and Draft PR promotion with main-anchored cross-metric floors."""
+    pure = float(summary.get("pure_26r_avg", 0.0))
+    search = float(summary.get("search_26r_avg", 0.0))
+    nr = float(summary.get("pure_26nr_40k", 0.0))
+    s16 = float(summary.get("pure_16r_40k", 0.0))
+
+    guard_ok = (
+        nr >= float(gate_cfg.get("min_noredir_elo", 1530.0))
+        and s16 >= float(gate_cfg.get("min_s16_elo", 1180.0))
+    )
+    require_no_hole = bool(gate_cfg.get("require_no_opening_hole", True))
+    pr_health_ok = guard_ok and ((not opening_hole) if require_no_hole else True)
+
+    work_pure_ok = pure > work_pure_avg + float(gate_cfg.get("work_pure_margin", 2.0))
+    work_search_ok = (
+        search > work_search_avg + float(gate_cfg.get("work_search_margin", 4.0))
+        and pure >= main_pure_base - float(gate_cfg.get("work_search_pure_tol", 10.0))
+    )
+    work_improved = guard_ok and (work_pure_ok or work_search_ok)
+
+    pr_pure_ok = (
+        pure > pr_gate_pure + float(gate_cfg.get("pr_pure_margin", 3.0))
+        and search >= main_search_base - float(gate_cfg.get("pr_pure_search_tol", 20.0))
+    )
+    pr_search_ok = (
+        search > pr_gate_search + float(gate_cfg.get("pr_search_margin", 5.0))
+        and pure >= main_pure_base - float(gate_cfg.get("pr_search_pure_tol", 8.0))
+    )
+    beats_main = pr_health_ok and (pr_pure_ok or pr_search_ok)
+
+    return {
+        "guard_ok": bool(guard_ok),
+        "pr_health_ok": bool(pr_health_ok),
+        "work_improved": bool(work_improved),
+        "beats_main": bool(beats_main),
+        "work_pure_ok": bool(work_pure_ok),
+        "work_search_ok": bool(work_search_ok),
+        "pr_pure_ok": bool(pr_pure_ok),
+        "pr_search_ok": bool(pr_search_ok),
+    }
+
+
 def analyze_and_steer(
     base_dials: Dict[str, Any],
     *,
@@ -352,7 +406,7 @@ def analyze_and_steer(
             ei["s16_frac"] = round(min(0.26, max(float(ei.get("s16_frac", 0.15)), 0.25)), 2)
             reasons.append(f"s16_dip ({s16_elo:.1f} < 1180): raised ppo.s16_frac={ppo['s16_frac']}, ei.s16_frac={ei['s16_frac']}")
 
-        # Rule C: mini-eval overfit -> tighten KL/LR (and rotate fixed eval_seed_base only when auto-rotation is off)
+        # Rule C: mini-eval overfit -> tighten KL/LR (and gently relax KL back toward 0.20 after clean promotions)
         if eval_overfit:
             ppo["kl_coef"] = round(min(0.35, float(ppo.get("kl_coef", 0.15)) + 0.05), 3)
             ppo["lr"] = round(max(1.0e-5, float(ppo.get("lr", 2.0e-5)) * 0.85), 7)
@@ -368,6 +422,10 @@ def analyze_and_steer(
                 f"eval_overfit (greedy {g_ref*100:.1f}%->{cur_greedy*100:.1f}% while pure {base_pure:.1f}->{pure_avg:.1f}): "
                 f"{sb_note}kl_coef={ppo['kl_coef']}, lr={ppo['lr']:.2e}"
             )
+        elif stagnation == 0 and float(ppo.get("kl_coef", 0.15)) > 0.20:
+            old_kl = float(ppo["kl_coef"])
+            ppo["kl_coef"] = round(max(0.20, old_kl - 0.03), 3)
+            reasons.append(f"post_promotion_kl_relax: decayed kl_coef {old_kl:.2f}->{ppo['kl_coef']:.2f}")
 
         # Rule D: Dynamic opponent mix tuned to real held-out H2H win rates
         if h2h_wr:
