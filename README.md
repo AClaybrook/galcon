@@ -51,12 +51,12 @@ Across 33 training and search waves (full wave-by-wave log, 3,976-game tables, a
 
 Gen 6.5 (`galcon/gen6_model.py`, `galcon/gen6_train.py`, `galcon/gen6_diagnostics.py`) scales the Joint Planet+Fleet relational self-attention transformer to **`L=5, D=192, H=6, ff=384` (`2.58M` params/net, stored compactly as `12.04 MB` fp16 at `checkpoints/galcon_gen6_pure.pt`)** with C99 reverse-Dijkstra multi-hop reachability, coordinated target-first `/SEND` + `/REDIR` decoding, dedicated opening + Redir-OFF specialist slots, and a lightweight `FastGalconCppSim` 1-ply value-guided lookahead wrapper (`gen6_search`).
 
-Held-out calibrated Elo benchmarks (`scripts/eval_arena_elo.py` vs. `esparano/galcon-bot-arena`, `seed_base=40000` / `50000`, Wave `v21`):
+Held-out calibrated Elo benchmarks (`scripts/eval_arena_elo.py` vs. `esparano/galcon-bot-arena`, `seed_base=40000` / `50000`, Wave `v29`):
 
 | Mode | `standard26` Redir-ON (320g avg) | `standard26` Redir-OFF (`40k`) | `standard16` Redir-ON (`40k`) | Latency (1-CPU) |
 |---|---:|---:|---:|---:|
-| **`gen6_pure`** (`checkpoints/galcon_gen6_pure.pt`, Wave `v21`) | **`1659.1`** *(Rank `#4/14`: `1654.4` 40k / `1663.7` 50k; `27-13` vs `waffle`, `35-5` vs `counter`)* | **`1640.0 ± 72.7`** *(Rank `#3/14`, `14-6` vs `waffleopt`)* | **`1190.9 ± 42.9`** *(Rank `#6/26`, `9-7` vs `waffleopt`, `10-6` vs `waffle`)* | `~10.0 ms/t` (`5.6 ms/t` Redir-OFF) |
-| **`gen6_search`** (`GalconGen6SearchAgent`, Wave `v21`) | **`1725.6`** *(Rank `#3/14` on both: `1734.2` 40k / `1716.9` 50k; `3-37` vs `wafflenn`, `24-16` vs `waffleopt`, `28-12` vs `waffle`, `37-3` vs `counter`)* | — | — | `~35 ms/t` (`~20 ms/t` Xeon) |
+| **`gen6_pure`** (`checkpoints/galcon_gen6_pure.pt`, Wave `v29`) | **`1667.0`** *(Rank `#3–#4/14`: `1661.1` 40k / `1673.0` 50k; `29-11` vs `waffle`, `36-4` vs `counter`)* | **`1634.0 ± 72.7`** *(Rank `#3/14`, `14-6` vs `waffleopt`)* | **`1168.6 ± 42.9`** *(Rank `#6/26`, `11-5` vs `waffle`, `10-6` vs `counter`)* | `~11 ms/t` (`7.0 ms/t` Redir-OFF) |
+| **`gen6_search`** (`GalconGen6SearchAgent`, Wave `v29`) | **`1791.5`** *(Rank `#3/14` on both: `1760.4` 40k / **`1822.6`** 50k; `27-13` vs `waffleopt`, `32-8` vs `waffle`, `30-10` vs `sparkyn`, `39-1` vs `counter`, `3-37` vs `wafflenn`)* | — | — | `~39 ms/t` (`~20 ms/t` Xeon) |
 
 ### Moving to Google Colab for GPU Training
 
@@ -91,8 +91,8 @@ pytest -q tests/test_galcon.py       # full test suite
 
 ```bash
 # Play locally in your browser (zero extra deps — real 20Hz C++ multi-ship swarm physics + 60fps UI):
-python3 -m galcon.play --bot gen6_pure    # Gen 6.5 Pure neural (v21, 1659.1 arena Elo, ~10 ms/t)
-python3 -m galcon.play --bot gen6_search  # Gen 6.5 1-ply Search (v21, 1725.6 arena Elo, ~35 ms/t)
+python3 -m galcon.play --bot gen6_pure    # Gen 6.5 Pure neural (v29, 1667.0 arena Elo, ~11 ms/t)
+python3 -m galcon.play --bot gen6_search  # Gen 6.5 1-ply Search (v29, 1791.5 arena Elo, ~39 ms/t)
 python3 -m galcon.play --bot random       # Sandbox (~590 Elo, great for first games)
 python3 -m galcon.play --bot easy         # Macro heuristic (~1193 Elo, steady beginner bot)
 python3 -m galcon.play --bot medium       # Gen 3 Pure neural (~1513 Elo)
