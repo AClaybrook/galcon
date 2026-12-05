@@ -1,9 +1,9 @@
 {
-  "updated_utc": "2026-12-05 23:22:38 UTC",
-  "tag": "gen6_v35",
-  "status": "WORK_UP",
+  "updated_utc": "2026-12-05 23:28:04 UTC",
+  "tag": "gen6_v36",
+  "status": "rejected",
   "workers": 32,
-  "elapsed_h": 0.419,
+  "elapsed_h": 0.509,
   "active_dials": {
     "schema_version": 1,
     "pause_after_wave": false,
@@ -50,7 +50,7 @@
       "target_kl": 0.025,
       "max_kl": 0.12,
       "patience": 5,
-      "temperature": 0.64,
+      "temperature": 0.61,
       "s16_frac": 0.28,
       "eval_seed_base": 35000,
       "rotate_eval_seeds": true,
@@ -117,10 +117,10 @@
       "episodes_g4": 128,
       "episodes_l4": 128,
       "ppo_epochs": 2,
-      "lr": 1.81e-05,
+      "lr": 1.54e-05,
       "open_lr_scale": 0.35,
       "open_lr_scale_even_only": false,
-      "kl_coef": 0.2,
+      "kl_coef": 0.25,
       "target_kl": 0.025,
       "max_kl": 0.12,
       "patience": 5,
@@ -130,7 +130,7 @@
       "rotate_eval_seeds": true,
       "eval_seed_stride": 100,
       "eval_seed_slots": 40,
-      "opponents": "waffleopt,waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn",
+      "opponents": "waffleopt,waffleopt,waffleopt,waffle,waffle,sparkyn,counter,hivemind,wafflenn",
       "noredir_every_n_waves": 4
     },
     "gate": {
@@ -266,6 +266,25 @@
       "search_26r_50k": 1764.0,
       "pure_26r_avg": 1684.25,
       "search_26r_avg": 1750.25
+    },
+    {
+      "wave": "v36",
+      "arch": "L5_D192",
+      "promoted": false,
+      "noop_skipped": false,
+      "pr_opened": false,
+      "pr": "",
+      "eval_seed_base": 38700,
+      "init_greedy_eval": 0.4688,
+      "greedy_eval": 0.5417,
+      "pure_26r_40k": 1690.7,
+      "pure_26r_50k": 1666.7,
+      "pure_26nr_40k": 1623.2,
+      "pure_16r_40k": 1214.8,
+      "search_26r_40k": 1790.5,
+      "search_26r_50k": 1793.8,
+      "pure_26r_avg": 1678.7,
+      "search_26r_avg": 1792.15
     }
   ]
 }
