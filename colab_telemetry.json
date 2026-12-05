@@ -1,9 +1,9 @@
 {
-  "updated_utc": "2026-12-05 18:10:55 UTC",
-  "tag": "gen6_v30",
+  "updated_utc": "2026-12-05 18:26:25 UTC",
+  "tag": "gen6_v31",
   "status": "noop_skipped",
   "workers": 12,
-  "elapsed_h": 2.842,
+  "elapsed_h": 3.101,
   "active_dials": {
     "schema_version": 1,
     "pause_after_wave": false,
@@ -285,6 +285,23 @@
     },
     {
       "wave": "v30",
+      "arch": "L5_D192",
+      "promoted": false,
+      "noop_skipped": true,
+      "pr_opened": false,
+      "pr": "",
+      "greedy_eval": 0.4896,
+      "pure_26r_40k": 1661.1,
+      "pure_26r_50k": 1673.0,
+      "pure_26nr_40k": 1634.0,
+      "pure_16r_40k": 1168.6,
+      "search_26r_40k": 1760.4,
+      "search_26r_50k": 1822.6,
+      "pure_26r_avg": 1667.05,
+      "search_26r_avg": 1791.5
+    },
+    {
+      "wave": "v31",
       "arch": "L5_D192",
       "promoted": false,
       "noop_skipped": true,

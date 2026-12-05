@@ -1,6 +1,6 @@
-# Colab Telemetry — `gen6_v30` (noop_skipped)
+# Colab Telemetry — `gen6_v31` (noop_skipped)
 
-- **Updated:** `2026-12-05 18:10:55 UTC` | **Workers:** `12` | **Elapsed:** `2.84h`
+- **Updated:** `2026-12-05 18:26:25 UTC` | **Workers:** `12` | **Elapsed:** `3.10h`
 
 ## Latest Held-Out Benchmark
 
@@ -13,10 +13,10 @@
 | `search_26r_40k` | **1760.4 ± 75.4** | #3/14 | 101-0-59 (63.1%) | 39.4 ms/t | wafflenn:3-17 waffleopt:13-7 waffle:14-6 counter:20-0 |
 | `search_26r_50k` | **1822.6 ± 77.1** | #3/14 | 107-0-53 (66.9%) | 38.2 ms/t | wafflenn:0-20 waffleopt:14-6 waffle:18-2 counter:19-1 |
 
-### Wave `gen6_v30` Automated Diagnostics & Self-Steering
+### Wave `gen6_v31` Automated Diagnostics & Self-Steering
 
-- **Health flags:** `opening_hole=False` (`wn t40 prod_d=-85`, `wo t30=-1`), `midgame_passive=True` (`wn mid rdr/t=0.11`), `eval_overfit=False`, `s16_dip=True`, `seed_gap(pure/search)=11.9/62.2`, `stagnation=1`
-- **Auto-steer decisions:** s16_dip (1168.6 < 1180): raised ppo.s16_frac=0.24
+- **Health flags:** `opening_hole=False` (`wn t40 prod_d=-85`, `wo t30=-1`), `midgame_passive=True` (`wn mid rdr/t=0.11`), `eval_overfit=False`, `s16_dip=True`, `seed_gap(pure/search)=11.9/62.2`, `stagnation=2`
+- **Auto-steer decisions:** s16_dip (1168.6 < 1180): raised ppo.s16_frac=0.24 ; stagnation (2 flat waves): nudged temperature=0.68 + ensured EI active
 
 | Probe Opp | Record (Len) | Open Tempo (`hold` / `snd/t` / `rdr/t`) | Mid Tempo (`hold` / `snd/t` / `rdr/t`) | `t=20` prod | `t=40` prod (`val`) | `t=80` prod |
 |---|---:|---|---|---:|---:|---:|
@@ -38,3 +38,4 @@
 | `v28` | noop_skip | 1668.9 (1708.5/1629.3) | 1742.8 | 1634.0 | 1168.4 | 42.7% |
 | `v29` | PR_OPEN | 1667.0 (1661.1/1673.0) | 1791.5 | 1634.0 | 1168.6 | 49.0% |
 | `v30` | noop_skip | 1667.0 (1661.1/1673.0) | 1791.5 | 1634.0 | 1168.6 | 49.0% |
+| `v31` | noop_skip | 1667.0 (1661.1/1673.0) | 1791.5 | 1634.0 | 1168.6 | 49.0% |
