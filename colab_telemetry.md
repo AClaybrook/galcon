@@ -1,27 +1,27 @@
-# Colab Telemetry — `gen6_v28` (noop_skipped)
+# Colab Telemetry — `gen6_v29` (PR_OPEN)
 
-- **Updated:** `2026-12-05 17:28:01 UTC` | **Workers:** `12` | **Elapsed:** `2.13h`
+- **Updated:** `2026-12-05 17:56:15 UTC` | **Workers:** `12` | **Elapsed:** `2.60h`
 
 ## Latest Held-Out Benchmark
 
 | Suite | Elo | Rank | W-D-L (Score) | Latency | Key H2H |
 |---|---:|---:|---:|---:|---|
-| `pure_26r_40k` | **1708.5 ± 74.4** | #3/14 | 95-0-65 (59.4%) | 11.6 ms/t | wafflenn:3-17 waffleopt:10-10 waffle:15-5 counter:20-0 |
-| `pure_26r_50k` | **1629.3 ± 73.3** | #4/14 | 85-0-75 (53.1%) | 11.3 ms/t | wafflenn:0-20 waffleopt:9-11 waffle:14-6 counter:17-3 |
-| `pure_26nr_40k` | **1634.0 ± 72.7** | #3/14 | 72-0-68 (51.4%) | 7.1 ms/t | wafflenn:2-18 waffleopt:14-6 waffle:8-12 counter:16-4 |
-| `pure_16r_40k` | **1168.4 ± 42.9** | #6/26 | 54-0-74 (42.2%) | 9.6 ms/t | wafflenn:1-15 waffleopt:7-9 waffle:11-5 hivemind:6-10 counter:10-6 |
-| `search_26r_40k` | **1754.5 ± 75.3** | #3/14 | 100-0-60 (62.5%) | 38.3 ms/t | wafflenn:1-19 waffleopt:12-8 waffle:14-6 counter:19-1 |
-| `search_26r_50k` | **1731.0 ± 74.8** | #3/14 | 98-0-62 (61.3%) | 38.2 ms/t | wafflenn:0-20 waffleopt:10-10 waffle:15-5 counter:18-2 |
+| `pure_26r_40k` | **1661.1 ± 73.7** | #4/14 | 89-0-71 (55.6%) | 11.5 ms/t | wafflenn:2-18 waffleopt:4-16 waffle:16-4 counter:19-1 |
+| `pure_26r_50k` | **1673.0 ± 73.8** | #3/14 | 91-0-69 (56.9%) | 11.2 ms/t | wafflenn:0-20 waffleopt:10-10 waffle:13-7 counter:17-3 |
+| `pure_26nr_40k` | **1634.0 ± 72.7** | #3/14 | 72-0-68 (51.4%) | 7.0 ms/t | wafflenn:2-18 waffleopt:14-6 waffle:8-12 counter:16-4 |
+| `pure_16r_40k` | **1168.6 ± 42.9** | #6/26 | 54-0-74 (42.2%) | 9.5 ms/t | wafflenn:2-14 waffleopt:6-10 waffle:11-5 hivemind:6-10 counter:10-6 |
+| `search_26r_40k` | **1760.4 ± 75.4** | #3/14 | 101-0-59 (63.1%) | 39.4 ms/t | wafflenn:3-17 waffleopt:13-7 waffle:14-6 counter:20-0 |
+| `search_26r_50k` | **1822.6 ± 77.1** | #3/14 | 107-0-53 (66.9%) | 38.2 ms/t | wafflenn:0-20 waffleopt:14-6 waffle:18-2 counter:19-1 |
 
-### Wave `gen6_v28` Automated Diagnostics & Self-Steering
+### Wave `gen6_v29` Automated Diagnostics & Self-Steering
 
-- **Health flags:** `opening_hole=False` (`wn t40 prod_d=-88`, `wo t30=+26`), `midgame_passive=True` (`wn mid rdr/t=0.09`), `eval_overfit=False`, `s16_dip=True`, `seed_gap(pure/search)=79.2/23.5`, `stagnation=5`
-- **Auto-steer decisions:** s16_dip (1168.4 < 1180): raised ppo.s16_frac=0.24 ; stagnation (5 flat waves): nudged temperature=0.68 + ensured EI active
+- **Health flags:** `opening_hole=False` (`wn t40 prod_d=-85`, `wo t30=-1`), `midgame_passive=True` (`wn mid rdr/t=0.11`), `eval_overfit=False`, `s16_dip=True`, `seed_gap(pure/search)=11.9/62.2`, `stagnation=0`
+- **Auto-steer decisions:** s16_dip (1168.6 < 1180): raised ppo.s16_frac=0.24
 
 | Probe Opp | Record (Len) | Open Tempo (`hold` / `snd/t` / `rdr/t`) | Mid Tempo (`hold` / `snd/t` / `rdr/t`) | `t=20` prod | `t=40` prod (`val`) | `t=80` prod |
 |---|---:|---|---|---:|---:|---:|
-| `arena:wafflenn` | 3-0-13 (121t) | 21%/0.70/0.75 (opp 22%/1.07/0.96) | 50%/0.63/0.09 (opp 40%/1.04/0.46) | -66 | -88 (`-0.30`) | -42 |
-| `arena:waffleopt` | 7-0-9 (171t) | 14%/0.82/1.57 (opp 9%/0.80/1.22) | 27%/0.69/1.14 (opp 7%/1.03/2.15) | -37 | -5 (`-0.08`) | +6 |
+| `arena:wafflenn` | 2-0-14 (124t) | 18%/0.79/0.68 (opp 18%/1.16/1.13) | 57%/0.56/0.11 (opp 44%/1.01/0.43) | -62 | -85 (`-0.43`) | -128 |
+| `arena:waffleopt` | 3-0-13 (142t) | 16%/0.80/1.49 (opp 10%/0.82/1.41) | 35%/0.58/1.10 (opp 4%/1.08/2.40) | -28 | -95 (`-0.37`) | -120 |
 
 **Active dials used this wave:** `lr=2.5e-05`, `open_lr_scale=0.35`, `kl_coef=0.1`, `temp=0.68`, `s16_frac=0.24`, `eval_seed=35000`, `ei_open_ep=1`, `ei_search_t=2.0`, `opps=waffleopt,waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn`
 
@@ -36,3 +36,4 @@
 | `v26` | noop_skip | 1668.9 (1708.5/1629.3) | 1742.8 | 1634.0 | 1168.4 | 42.7% |
 | `v27` | noop_skip | 1668.9 (1708.5/1629.3) | 1742.8 | 1634.0 | 1168.4 | 42.7% |
 | `v28` | noop_skip | 1668.9 (1708.5/1629.3) | 1742.8 | 1634.0 | 1168.4 | 42.7% |
+| `v29` | PR_OPEN | 1667.0 (1661.1/1673.0) | 1791.5 | 1634.0 | 1168.6 | 49.0% |

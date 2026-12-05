@@ -1,9 +1,9 @@
 {
-  "updated_utc": "2026-12-05 17:28:01 UTC",
-  "tag": "gen6_v28",
-  "status": "noop_skipped",
+  "updated_utc": "2026-12-05 17:56:15 UTC",
+  "tag": "gen6_v29",
+  "status": "PR_OPEN",
   "workers": 12,
-  "elapsed_h": 2.127,
+  "elapsed_h": 2.598,
   "active_dials": {
     "schema_version": 1,
     "pause_after_wave": false,
@@ -265,6 +265,23 @@
       "search_26r_50k": 1731.0,
       "pure_26r_avg": 1668.9,
       "search_26r_avg": 1742.75
+    },
+    {
+      "wave": "v29",
+      "arch": "L5_D192",
+      "promoted": true,
+      "noop_skipped": false,
+      "pr_opened": true,
+      "pr": "https://github.com/AClaybrook/galcon/pull/37",
+      "greedy_eval": 0.4896,
+      "pure_26r_40k": 1661.1,
+      "pure_26r_50k": 1673.0,
+      "pure_26nr_40k": 1634.0,
+      "pure_16r_40k": 1168.6,
+      "search_26r_40k": 1760.4,
+      "search_26r_50k": 1822.6,
+      "pure_26r_avg": 1667.05,
+      "search_26r_avg": 1791.5
     }
   ]
 }
