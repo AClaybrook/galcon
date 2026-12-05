@@ -5612,3 +5612,120 @@ def test_gen6_v32_rotation_ei_eval_and_s16_fixes(tmp_path) -> None:
     assert res_cool["next_dials"]["ei"]["every_n_waves"] == dials["ei"]["every_n_waves"]
 
 
+def test_gen6_v40_tactical_redir_search_and_wave_gate(tmp_path) -> None:
+    """Verify v40+ redirect-aware search proposals, main-anchored wave gate, and Rule-C KL recovery."""
+    import copy
+    import json
+    from pathlib import Path
+    import torch
+
+    from galcon.gen6_diagnostics import analyze_and_steer, evaluate_wave_gate
+    from galcon.gen6_model import (
+        GalconGen6SearchAgent,
+        _make_t1_tactical_variant,
+        _make_tactical_candidates,
+        build_galcon_gen6_transformer,
+        save_gen6_checkpoint,
+    )
+    from galcon.sim import Fleet, GalconSim, Planet, RedirOrder, SendOrder, generate_galcon_map
+
+    # 1. Tactical redirect proposals in _make_t1_tactical_variant and _make_tactical_candidates
+    planets = [
+        Planet(id=1, owner=1, ships=40.0, x=80.0, y=100.0, production=100, radius=24.0),   # safe own home
+        Planet(id=2, owner=1, ships=10.0, x=220.0, y=100.0, production=90, radius=22.0),   # threatened own front
+        Planet(id=3, owner=2, ships=30.0, x=480.0, y=100.0, production=100, radius=24.0),  # enemy home
+        Planet(id=4, owner=0, ships=12.0, x=280.0, y=160.0, production=70, radius=20.0),   # nearby neutral
+    ]
+    fleets = [
+        # Surplus friendly fleet flying back to already-safe home planet 1, right beside threatened planet 2
+        Fleet(id=10, owner=1, ships=22.0, x=200.0, y=110.0, source=4, target=1, radius=10.0),
+        # Enemy attack fleet threatening planet 2 (deficit = 35 - 10 = 25)
+        Fleet(id=11, owner=2, ships=35.0, x=260.0, y=100.0, source=3, target=2, radius=10.0),
+    ]
+    sim_on = GalconSim(copy.deepcopy(planets), copy.deepcopy(fleets), width=618.0, height=412.0, allow_redirect=True, use_cpp=False)
+
+    # Send-only t1 -> variant proposes adding a RedirOrder for surplus fleet 10 toward target 2
+    t1_send = [SendOrder(src_id=1, dst_id=2, percent=50)]
+    var_add = _make_t1_tactical_variant(sim_on, t1_send, player=1)
+    assert any(isinstance(o, RedirOrder) and o.fleet_id == 10 and o.dst_id == 2 for o in var_add)
+    assert any(isinstance(o, SendOrder) and o.src_id == 1 and o.dst_id == 2 for o in var_add)
+
+    # Combined send+redir t1 -> variant still tests dropping the redirect
+    var_drop = _make_t1_tactical_variant(sim_on, var_add, player=1)
+    assert var_drop == t1_send
+
+    # Tactical candidates include fleet-redirect rescue AND pure surplus redirect when allow_redirect=True
+    cands_on = _make_tactical_candidates(sim_on, player=1)
+    assert any(any(isinstance(o, RedirOrder) and o.fleet_id == 10 and o.dst_id == 2 for o in c) for c in cands_on)
+    assert any(all(isinstance(o, RedirOrder) for o in c) and len(c) >= 1 for c in cands_on)
+
+    # Redir-OFF emits zero RedirOrders anywhere
+    sim_off = GalconSim(copy.deepcopy(planets), copy.deepcopy(fleets), width=618.0, height=412.0, allow_redirect=False, use_cpp=False)
+    var_off = _make_t1_tactical_variant(sim_off, t1_send, player=1)
+    assert all(not isinstance(o, RedirOrder) for o in var_off)
+    cands_off = _make_tactical_candidates(sim_off, player=1)
+    assert all(not isinstance(o, RedirOrder) for c in cands_off for o in c)
+
+    # 2. GalconGen6SearchAgent executes cleanly end-to-end on a midgame state with active fleets
+    torch.manual_seed(40)
+    m = build_galcon_gen6_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64)
+    ck = tmp_path / "v40_search.pt"
+    save_gen6_checkpoint(ck, m, opening_model=copy.deepcopy(m), opening_swap_t=10.0)
+    sim26 = GalconSim(generate_galcon_map(seed=4040, num_planets=26), [], width=618.0, height=412.0, allow_redirect=True, use_cpp=True)
+    p1 = next(p.id for p in sim26.planets.values() if p.owner == 1)
+    n0 = next(p.id for p in sim26.planets.values() if p.owner == 0)
+    sim26.step({1: [SendOrder(p1, n0, 50)], 2: []})
+    for _ in range(12):
+        sim26.step({})
+    agent = GalconGen6SearchAgent(ck, search_start_t=0.0, conf_skip_prob=1.0, device="cpu")
+    orders = agent.act(sim26, 1)
+    assert isinstance(orders, list)
+    for o in orders:
+        if isinstance(o, RedirOrder):
+            assert o.fleet_id in sim26.fleets and sim26.fleets[o.fleet_id].owner == 1
+            assert o.dst_id in sim26.planets and sim26.fleets[o.fleet_id].target != o.dst_id
+
+    # 3. evaluate_wave_gate: replays v30 (opening_hole), v35 (pure work_up, search dip), and v39 (all-around search record)
+    dials = json.loads((Path(__file__).resolve().parent.parent / "configs" / "colab_gen6_dials.json").read_text())
+    gcfg = dials["gate"]
+    base_kw = dict(main_pure_base=1667.0, main_search_base=1791.5)
+
+    # v30 with opening_hole=True blocked from Draft PR even if s16 passes
+    g_v30 = evaluate_wave_gate(
+        {"pure_26r_avg": 1681.8, "search_26r_avg": 1787.0, "pure_26nr_40k": 1634.0, "pure_16r_40k": 1200.0},
+        gcfg, work_pure_avg=1667.0, work_search_avg=1791.5, pr_gate_pure=1667.0, pr_gate_search=1791.5,
+        opening_hole=True, **base_kw,
+    )
+    assert g_v30["work_improved"] is True and g_v30["beats_main"] is False
+
+    # v35 advances working champion (pure 1684.2) but holds Draft PR because search dipped -41.3 below main
+    g_v35 = evaluate_wave_gate(
+        {"pure_26r_avg": 1684.2, "search_26r_avg": 1750.2, "pure_26nr_40k": 1634.0, "pure_16r_40k": 1205.5},
+        gcfg, work_pure_avg=1667.0, work_search_avg=1791.5, pr_gate_pure=1667.0, pr_gate_search=1791.5,
+        opening_hole=False, **base_kw,
+    )
+    assert g_v35["work_improved"] is True and g_v35["beats_main"] is False
+
+    # v39 promotes BOTH work champion and Draft PR after v35 raised work_pure_avg=1684.2 (main-anchored pure floor!)
+    g_v39 = evaluate_wave_gate(
+        {"pure_26r_avg": 1668.8, "search_26r_avg": 1799.1, "pure_26nr_40k": 1634.0, "pure_16r_40k": 1221.1},
+        gcfg, work_pure_avg=1684.2, work_search_avg=1791.5, pr_gate_pure=1667.0, pr_gate_search=1791.5,
+        opening_hole=False, **base_kw,
+    )
+    assert g_v39["work_improved"] is True and g_v39["beats_main"] is True
+
+    # 4. Rule C gently relaxes kl_coef back toward 0.20 after clean promotion without eval_overfit
+    d_tight = copy.deepcopy(dials)
+    d_tight["ppo"]["kl_coef"] = 0.30
+    res_rel = analyze_and_steer(
+        d_tight,
+        probe={},
+        summary={"pure_26r_avg": 1685.0, "pure_16r_40k": 1220.0},
+        reports={},
+        history=[],
+        current_promoted=True,
+    )
+    assert res_rel["next_dials"]["ppo"]["kl_coef"] == 0.27
+
+
+

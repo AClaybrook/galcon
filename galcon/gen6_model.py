@@ -1392,13 +1392,80 @@ def _combine_disjoint_orders(primary: Sequence[Order], secondary: Sequence[Order
     return combined
 
 
-def _make_t1_tactical_variant(sim: GalconSim, orders_t1: Sequence[Order]) -> List[Order]:
+def _compute_incoming_ships(sim: GalconSim, player: int) -> Tuple[Dict[int, float], Dict[int, float]]:
+    opp = 2 if player == 1 else 1
+    inc_my: Dict[int, float] = {}
+    inc_en: Dict[int, float] = {}
+    for fl in sim.fleets.values():
+        if fl.owner == player:
+            inc_my[fl.target] = inc_my.get(fl.target, 0.0) + float(fl.ships)
+        elif fl.owner == opp:
+            inc_en[fl.target] = inc_en.get(fl.target, 0.0) + float(fl.ships)
+    return inc_my, inc_en
+
+
+def _divertible_own_fleets(
+    sim: GalconSim,
+    player: int,
+    dst_id: int,
+    inc_my: Dict[int, float],
+    inc_en: Dict[int, float],
+    *,
+    max_eta: float = 9.0,
+    surplus_only: bool = False,
+) -> List[Tuple[float, Any]]:
+    """Return own flying fleets eligible to redirect toward ``dst_id`` without abandoning critical fights."""
+    if not sim.allow_redirect or dst_id not in sim.planets:
+        return []
+    dst_p = sim.planets[dst_id]
+    speed = max(1.0, float(sim.fleet_speed))
+    out: List[Tuple[float, Any]] = []
+    for fl in sim.fleets.values():
+        if fl.owner != player or fl.target == dst_id or float(fl.ships) < 3.0:
+            continue
+        cur_p = sim.planets.get(fl.target)
+        if cur_p is None:
+            continue
+        eta_new = max(0.0, math.hypot(dst_p.x - fl.x, dst_p.y - fl.y) - float(dst_p.radius) - SHIP_RADIUS) / speed
+        if eta_new > max_eta:
+            continue
+        eta_cur = max(0.0, math.hypot(cur_p.x - fl.x, cur_p.y - fl.y) - float(cur_p.radius) - SHIP_RADIUS) / speed
+        fl_s = float(fl.ships)
+        cur_my = inc_my.get(cur_p.id, 0.0)
+        cur_en = inc_en.get(cur_p.id, 0.0)
+        is_safe_own = (cur_p.owner == player) and (float(cur_p.ships) + cur_my - cur_en - fl_s >= 5.0)
+        is_overkill_non_own = (cur_p.owner != player) and (
+            (cur_my - fl_s) > (float(cur_p.ships) + (cur_en if cur_p.owner != 0 else 0.0) + 8.0)
+        )
+        is_faster_pivot = (
+            (not surplus_only)
+            and (eta_new + 1.0 < eta_cur)
+            and (cur_p.owner != player or (float(cur_p.ships) + cur_my - cur_en >= fl_s))
+        )
+        if is_safe_own or is_overkill_non_own or is_faster_pivot:
+            out.append((eta_new, fl))
+    out.sort(key=lambda item: (item[0], -float(item[1].ships)))
+    return out
+
+
+def _make_t1_tactical_variant(sim: GalconSim, orders_t1: Sequence[Order], player: Optional[int] = None) -> List[Order]:
     if not orders_t1:
         return []
     sends = [o for o in orders_t1 if isinstance(o, SendOrder)]
     redirs = [o for o in orders_t1 if isinstance(o, RedirOrder)]
     if sim.allow_redirect and sends and redirs:
         return list(sends)
+    if sim.allow_redirect and sends and not redirs:
+        pl = player
+        if pl is None:
+            src_p = sim.planets.get(sends[0].src_id)
+            pl = int(src_p.owner) if src_p is not None else 0
+        dst_id = sends[0].dst_id
+        if pl in (1, 2) and all(o.dst_id == dst_id for o in sends):
+            inc_my, inc_en = _compute_incoming_ships(sim, pl)
+            div = _divertible_own_fleets(sim, pl, dst_id, inc_my, inc_en, max_eta=8.0, surplus_only=False)
+            if div:
+                return list(orders_t1) + [RedirOrder(fleet_id=fl.id, dst_id=dst_id) for _, fl in div[:2]]
     if sends:
         pct = int(sends[0].percent)
         alt_pct = max(20, (pct // 10) * 5) if pct >= 65 else min(100, pct + 30)
@@ -1422,21 +1489,15 @@ def _py_heuristic_fallback(sim: GalconSim, player: int) -> float:
 
 
 def _make_tactical_candidates(sim: GalconSim, player: int) -> List[List[Order]]:
-    """Fast (<0.1ms) tactical rescue & high-ROI capture proposals evaluated strictly by C++ lookahead + WDL critic."""
+    """Fast (<0.1ms) tactical rescue, high-ROI capture, and midgame fleet-redirect proposals judged strictly by C++ lookahead + WDL critic."""
     opp = 2 if player == 1 else 1
     my_p = [p for p in sim.planets.values() if p.owner == player]
     if not my_p:
         return []
-    inc_my: Dict[int, float] = {}
-    inc_en: Dict[int, float] = {}
-    for fl in sim.fleets.values():
-        if fl.owner == player:
-            inc_my[fl.target] = inc_my.get(fl.target, 0.0) + float(fl.ships)
-        elif fl.owner == opp:
-            inc_en[fl.target] = inc_en.get(fl.target, 0.0) + float(fl.ships)
+    inc_my, inc_en = _compute_incoming_ships(sim, player)
 
     out: List[List[Order]] = []
-    # 1. Threatened-planet rescue candidate
+    # 1. Threatened-planet rescue candidate (diverts nearby own fleets first when redirects are enabled)
     worst_p = None
     worst_score = 0.0
     for p in my_p:
@@ -1448,10 +1509,16 @@ def _make_tactical_candidates(sim: GalconSim, player: int) -> List[List[Order]]:
                 worst_p = p
     if worst_p is not None:
         need = inc_en.get(worst_p.id, 0.0) - (float(worst_p.ships) + inc_my.get(worst_p.id, 0.0)) + 4.0
-        donors = [p for p in my_p if p.id != worst_p.id and p.ships >= 6.0 and inc_en.get(p.id, 0.0) < p.ships * 0.5]
-        donors.sort(key=lambda p: math.hypot(p.x - worst_p.x, p.y - worst_p.y))
         ords: List[Order] = []
         sent = 0.0
+        if sim.allow_redirect:
+            for _, fl in _divertible_own_fleets(sim, player, worst_p.id, inc_my, inc_en, max_eta=8.0, surplus_only=False)[:2]:
+                if sent >= need:
+                    break
+                ords.append(RedirOrder(fleet_id=fl.id, dst_id=worst_p.id))
+                sent += float(fl.ships)
+        donors = [p for p in my_p if p.id != worst_p.id and p.ships >= 6.0 and inc_en.get(p.id, 0.0) < p.ships * 0.5]
+        donors.sort(key=lambda p: math.hypot(p.x - worst_p.x, p.y - worst_p.y))
         for d in donors[:4]:
             if sent >= need:
                 break
@@ -1501,6 +1568,14 @@ def _make_tactical_candidates(sim: GalconSim, player: int) -> List[List[Order]]:
             sent += float(d.ships) * pct / 100.0
         if sent >= need * 0.85 and ords:
             out.append(ords)
+
+    # 3. Pure surplus midgame fleet-redirect candidate (diverts over-supplied/overkilled fleets to highest-priority front)
+    if sim.allow_redirect and sim.fleets:
+        redir_dst = worst_p if worst_p is not None else (best_tgt[0] if best_tgt is not None else None)
+        if redir_dst is not None:
+            surplus = _divertible_own_fleets(sim, player, redir_dst.id, inc_my, inc_en, max_eta=9.0, surplus_only=True)
+            if surplus:
+                out.append([RedirOrder(fleet_id=fl.id, dst_id=redir_dst.id) for _, fl in surplus[:3]])
     return out
 
 
@@ -1736,10 +1811,10 @@ class GalconGen6SearchAgent(GalconGen6Agent):
             if len(comp) > len(o1):
                 _add_cand(comp, max(lp1, lp2) - self.multi_target_prior_penalty)
 
-        # Tactical variant of top-1 target (send-only without redirect, or alternative send %)
+        # Tactical variant of top-1 target (drop redirect, add divertible fleet redirect, or alternative send %)
         if self.enable_t1_variant and len(non_hold_decoded) >= 1:
             _, o1, lp1 = non_hold_decoded[0]
-            var = _make_t1_tactical_variant(sim, o1)
+            var = _make_t1_tactical_variant(sim, o1, player=player)
             if var:
                 _add_cand(var, lp1 - 0.15)
 

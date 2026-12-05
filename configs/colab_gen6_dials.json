@@ -37,10 +37,10 @@
     "episodes_g4": 128,
     "episodes_l4": 128,
     "ppo_epochs": 2,
-    "lr": 0.000025,
+    "lr": 0.00002,
     "open_lr_scale": 0.35,
     "open_lr_scale_even_only": false,
-    "kl_coef": 0.1,
+    "kl_coef": 0.15,
     "target_kl": 0.025,
     "max_kl": 0.12,
     "patience": 5,
@@ -56,10 +56,14 @@
   "gate": {
     "work_pure_margin": 2.0,
     "work_search_margin": 4.0,
+    "work_search_pure_tol": 10.0,
     "pr_pure_margin": 3.0,
     "pr_search_margin": 5.0,
+    "pr_search_pure_tol": 8.0,
+    "pr_pure_search_tol": 20.0,
     "min_noredir_elo": 1530.0,
-    "min_s16_elo": 1150.0,
+    "min_s16_elo": 1180.0,
+    "require_no_opening_hole": true,
     "pr_on_every_wave": false
   },
   "diagnostics": {
