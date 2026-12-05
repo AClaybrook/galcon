@@ -1,6 +1,6 @@
-# Colab Telemetry — `gen6_v24` (noop_skipped)
+# Colab Telemetry — `gen6_v25` (noop_skipped)
 
-- **Updated:** `2026-12-05 16:26:09 UTC` | **Workers:** `12` | **Elapsed:** `1.10h`
+- **Updated:** `2026-12-05 16:41:07 UTC` | **Workers:** `12` | **Elapsed:** `1.35h`
 
 ## Latest Held-Out Benchmark
 
@@ -13,10 +13,10 @@
 | `search_26r_40k` | **1754.5 ± 75.3** | #3/14 | 100-0-60 (62.5%) | 38.3 ms/t | wafflenn:1-19 waffleopt:12-8 waffle:14-6 counter:19-1 |
 | `search_26r_50k` | **1731.0 ± 74.8** | #3/14 | 98-0-62 (61.3%) | 38.2 ms/t | wafflenn:0-20 waffleopt:10-10 waffle:15-5 counter:18-2 |
 
-### Wave `gen6_v24` Automated Diagnostics & Self-Steering
+### Wave `gen6_v25` Automated Diagnostics & Self-Steering
 
-- **Health flags:** `opening_hole=False` (`wn t40 prod_d=-88`, `wo t30=+26`), `midgame_passive=True` (`wn mid rdr/t=0.09`), `eval_overfit=False`, `s16_dip=True`, `seed_gap(pure/search)=79.2/23.5`, `stagnation=1`
-- **Auto-steer decisions:** s16_dip (1168.4 < 1180): raised ppo.s16_frac=0.24
+- **Health flags:** `opening_hole=False` (`wn t40 prod_d=-88`, `wo t30=+26`), `midgame_passive=True` (`wn mid rdr/t=0.09`), `eval_overfit=False`, `s16_dip=True`, `seed_gap(pure/search)=79.2/23.5`, `stagnation=2`
+- **Auto-steer decisions:** s16_dip (1168.4 < 1180): raised ppo.s16_frac=0.24 ; stagnation (2 flat waves): nudged temperature=0.63 + ensured EI active
 
 | Probe Opp | Record (Len) | Open Tempo (`hold` / `snd/t` / `rdr/t`) | Mid Tempo (`hold` / `snd/t` / `rdr/t`) | `t=20` prod | `t=40` prod (`val`) | `t=80` prod |
 |---|---:|---|---|---:|---:|---:|
@@ -24,6 +24,7 @@
 | `arena:waffleopt` | 7-0-9 (171t) | 14%/0.82/1.57 (opp 9%/0.80/1.22) | 27%/0.69/1.14 (opp 7%/1.03/2.15) | -37 | -5 (`-0.08`) | +6 |
 
 **Active dials used this wave:** `lr=2.5e-05`, `open_lr_scale=0.35`, `kl_coef=0.1`, `temp=0.58`, `s16_frac=0.24`, `eval_seed=35000`, `ei_open_ep=1`, `ei_search_t=2.0`, `opps=waffleopt,waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn`
+**Steered dials for next wave:** `lr=2.5e-05`, `open_lr_scale=0.35`, `kl_coef=0.1`, `temp=0.63`, `s16_frac=0.24`, `eval_seed=35000`, `ei_open_ep=1`, `ei_search_t=2.0`, `opps=waffleopt,waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn`
 
 ## Session Wave History
 
@@ -32,3 +33,4 @@
 | `v22` | rejected | 1647.7 (1661.1/1634.3) | 1770.8 | 1634.0 | 1177.1 | 40.6% |
 | `v23` | PR_OPEN | 1668.9 (1708.5/1629.3) | 1742.8 | 1634.0 | 1168.4 | 42.7% |
 | `v24` | noop_skip | 1668.9 (1708.5/1629.3) | 1742.8 | 1634.0 | 1168.4 | 42.7% |
+| `v25` | noop_skip | 1668.9 (1708.5/1629.3) | 1742.8 | 1634.0 | 1168.4 | 42.7% |
