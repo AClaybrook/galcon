@@ -1,9 +1,9 @@
 {
-  "updated_utc": "2026-12-05 23:15:26 UTC",
-  "tag": "gen6_v33",
-  "status": "noop_skipped",
+  "updated_utc": "2026-12-05 23:19:47 UTC",
+  "tag": "gen6_v34",
+  "status": "rejected",
   "workers": 32,
-  "elapsed_h": 0.299,
+  "elapsed_h": 0.371,
   "active_dials": {
     "schema_version": 1,
     "pause_after_wave": false,
@@ -50,7 +50,7 @@
       "target_kl": 0.025,
       "max_kl": 0.12,
       "patience": 5,
-      "temperature": 0.61,
+      "temperature": 0.64,
       "s16_frac": 0.28,
       "eval_seed_base": 35000,
       "rotate_eval_seeds": true,
@@ -228,6 +228,25 @@
       "search_26r_50k": 1755.5,
       "pure_26r_avg": 1681.85,
       "search_26r_avg": 1786.95
+    },
+    {
+      "wave": "v34",
+      "arch": "L5_D192",
+      "promoted": false,
+      "noop_skipped": false,
+      "pr_opened": false,
+      "pr": "",
+      "eval_seed_base": 38500,
+      "init_greedy_eval": 0.5104,
+      "greedy_eval": 0.5104,
+      "pure_26r_40k": 1699.6,
+      "pure_26r_50k": 1611.3,
+      "pure_26nr_40k": 1634.0,
+      "pure_16r_40k": 1244.5,
+      "search_26r_40k": 1819.6,
+      "search_26r_50k": 1735.8,
+      "pure_26r_avg": 1655.4499999999998,
+      "search_26r_avg": 1777.6999999999998
     }
   ]
 }
