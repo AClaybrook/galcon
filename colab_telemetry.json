@@ -1,9 +1,9 @@
 {
-  "updated_utc": "2026-12-05 23:28:04 UTC",
-  "tag": "gen6_v36",
+  "updated_utc": "2026-12-05 23:31:04 UTC",
+  "tag": "gen6_v37",
   "status": "rejected",
   "workers": 32,
-  "elapsed_h": 0.509,
+  "elapsed_h": 0.559,
   "active_dials": {
     "schema_version": 1,
     "pause_after_wave": false,
@@ -43,10 +43,10 @@
       "episodes_g4": 128,
       "episodes_l4": 128,
       "ppo_epochs": 2,
-      "lr": 1.81e-05,
+      "lr": 1.54e-05,
       "open_lr_scale": 0.35,
       "open_lr_scale_even_only": false,
-      "kl_coef": 0.2,
+      "kl_coef": 0.25,
       "target_kl": 0.025,
       "max_kl": 0.12,
       "patience": 5,
@@ -56,7 +56,7 @@
       "rotate_eval_seeds": true,
       "eval_seed_stride": 100,
       "eval_seed_slots": 40,
-      "opponents": "waffleopt,waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn",
+      "opponents": "waffleopt,waffleopt,waffleopt,waffle,waffle,sparkyn,counter,hivemind,wafflenn",
       "noredir_every_n_waves": 4
     },
     "gate": {
@@ -124,13 +124,13 @@
       "target_kl": 0.025,
       "max_kl": 0.12,
       "patience": 5,
-      "temperature": 0.61,
+      "temperature": 0.64,
       "s16_frac": 0.28,
       "eval_seed_base": 35000,
       "rotate_eval_seeds": true,
       "eval_seed_stride": 100,
       "eval_seed_slots": 40,
-      "opponents": "waffleopt,waffleopt,waffleopt,waffle,waffle,sparkyn,counter,hivemind,wafflenn",
+      "opponents": "waffleopt,waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn",
       "noredir_every_n_waves": 4
     },
     "gate": {
@@ -285,6 +285,25 @@
       "search_26r_50k": 1793.8,
       "pure_26r_avg": 1678.7,
       "search_26r_avg": 1792.15
+    },
+    {
+      "wave": "v37",
+      "arch": "L5_D192",
+      "promoted": false,
+      "noop_skipped": false,
+      "pr_opened": false,
+      "pr": "",
+      "eval_seed_base": 38800,
+      "init_greedy_eval": 0.6354,
+      "greedy_eval": 0.6562,
+      "pure_26r_40k": 1701.4,
+      "pure_26r_50k": 1666.9,
+      "pure_26nr_40k": 1634.0,
+      "pure_16r_40k": 1154.7,
+      "search_26r_40k": 1770.9,
+      "search_26r_50k": 1763.2,
+      "pure_26r_avg": 1684.15,
+      "search_26r_avg": 1767.0500000000002
     }
   ]
 }
