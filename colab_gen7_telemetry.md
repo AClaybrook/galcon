@@ -1,25 +1,23 @@
-# Gen 7 PFSP Self-Play Telemetry - `gen7_b16` (NEW_BEST)
+# Gen 7 PFSP Self-Play Telemetry - `gen7_b17` (CHECKPOINT)
 
-- **Updated:** `2026-12-06 20:40:51 UTC` | **Elapsed:** `0.39h`
+- **Updated:** `2026-12-06 21:00:33 UTC` | **Elapsed:** `0.72h`
 
 ## Latest Held-Out Benchmark
 
 | Suite | Elo | Rank | W-D-L (Score) | Latency | Key H2H |
 |---|---:|---:|---:|---:|---|
-| `pure_26r_40k` | **1463.9 +/- 72.4** | #7/15 | 63-0-97 (39.4%) | 7.9 ms/t | wafflenn:1-19 waffleopt:8-12 waffle:8-12 counter:9-11 |
-| `pure_26r_50k` | **1582.7 +/- 72.8** | #6/15 | 79-0-81 (49.4%) | 7.7 ms/t | wafflenn:1-19 waffleopt:7-13 waffle:11-9 counter:11-9 |
-| `pure_16r_40k` | **1078.1 +/- 43.3** | #10/27 | 41-2-85 (32.8%) | 6.3 ms/t | wafflenn:0-16 waffleopt:6-10 waffle:7-9 hivemind:3-11 counter:9-7 |
-| `search_26r_40k` | **1513.0 +/- 72.6** | #7/15 | 69-0-91 (43.1%) | 28.3 ms/t | wafflenn:1-19 waffleopt:5-15 waffle:6-14 counter:14-6 |
-| `search_26r_50k` | **1635.2 +/- 73.2** | #5/15 | 86-0-74 (53.8%) | 28.9 ms/t | wafflenn:0-20 waffleopt:10-10 waffle:13-7 counter:14-6 |
+| `pure_26r_40k` | **1395.3 +/- 73.1** | #8/15 | 53-0-107 (33.1%) | 7.5 ms/t | wafflenn:1-19 waffleopt:3-17 waffle:7-13 counter:8-12 |
+| `pure_26r_50k` | **1544.8 +/- 72.5** | #7/15 | 74-0-86 (46.2%) | 7.7 ms/t | wafflenn:0-20 waffleopt:11-9 waffle:8-12 counter:12-8 |
+| `pure_16r_40k` | **1062.6 +/- 43.5** | #13/27 | 40-0-88 (31.2%) | 6.3 ms/t | wafflenn:2-14 waffleopt:10-6 waffle:7-9 hivemind:2-14 counter:8-8 |
 
-### Wave `gen7_b16` Automated Diagnostics & Self-Steering
+### Wave `gen7_b17` Automated Diagnostics & Self-Steering
 
-- **Health flags:** `opening_hole=True` (`wn t40 prod_d=-130`, `wo t30=-33`), `midgame_passive=False` (`wn mid rdr/t=0.92`), `eval_overfit=False`, `s16_dip=False`, `seed_gap(pure/search)=0.0/0.0`, `stagnation=0`
+- **Health flags:** `opening_hole=True` (`wn t40 prod_d=-160`, `wo t30=-63`), `midgame_passive=False` (`wn mid rdr/t=1.22`), `eval_overfit=False`, `s16_dip=False`, `seed_gap(pure/search)=0.0/0.0`, `stagnation=0`
 
 | Probe Opp | Record (Len) | Open Tempo (`hold` / `snd/t` / `rdr/t`) | Mid Tempo (`hold` / `snd/t` / `rdr/t`) | `t=20` prod | `t=40` prod (`val`) | `t=80` prod |
 |---|---:|---|---|---:|---:|---:|
-| `arena:wafflenn` | 1-0-15 (123t) | 29%/1.15/2.15 (opp 15%/1.07/0.97) | 59%/0.70/0.92 (opp 34%/0.96/0.99) | -1 | -130 (`-0.57`) | -106 |
-| `arena:waffleopt` | 6-0-10 (134t) | 29%/1.17/1.78 (opp 7%/1.05/1.79) | 37%/0.61/1.32 (opp 12%/1.22/2.06) | +14 | -41 (`-0.24`) | -214 |
+| `arena:wafflenn` | 1-0-15 (113t) | 22%/1.18/1.93 (opp 18%/1.03/0.93) | 61%/0.46/1.22 (opp 50%/0.67/0.56) | +19 | -160 (`-0.61`) | -108 |
+| `arena:waffleopt` | 1-0-15 (95t) | 27%/1.18/1.86 (opp 4%/1.11/1.50) | 55%/0.41/0.82 (opp 16%/1.17/0.63) | +22 | -152 (`-0.73`) | -258 |
 
 ## Progression
 
@@ -41,3 +39,4 @@
 | `gen7_b14` | 36,288 | 1492.0 (1431.7/1552.2) | 0.0 | 1088.8 | CHECKPOINT |
 | `gen7_b15` | 38,880 | 1422.7 (1424.7/1420.6) | 0.0 | 1069.4 | CHECKPOINT |
 | `gen7_b16` | 42,272 | 1523.3 (1463.9/1582.7) | 1574.1 | 1078.1 | NEW_BEST |
+| `gen7_b17` | 45,664 | 1470.0 (1395.3/1544.8) | 0.0 | 1062.6 | CHECKPOINT |
