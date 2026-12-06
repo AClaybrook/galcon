@@ -1,9 +1,9 @@
 {
-  "updated_utc": "2026-12-06 02:43:12 UTC",
-  "tag": "gen6_v44",
-  "status": "PR_OPEN",
+  "updated_utc": "2026-12-06 02:57:53 UTC",
+  "tag": "gen6_v45",
+  "status": "rejected",
   "workers": 12,
-  "elapsed_h": 1.753,
+  "elapsed_h": 1.997,
   "active_dials": {
     "schema_version": 1,
     "pause_after_wave": false,
@@ -43,10 +43,10 @@
       "episodes_g4": 128,
       "episodes_l4": 128,
       "ppo_epochs": 2,
-      "lr": 2e-05,
+      "lr": 1.7e-05,
       "open_lr_scale": 0.35,
       "open_lr_scale_even_only": false,
-      "kl_coef": 0.15,
+      "kl_coef": 0.2,
       "target_kl": 0.025,
       "max_kl": 0.12,
       "patience": 5,
@@ -121,10 +121,10 @@
       "episodes_g4": 128,
       "episodes_l4": 128,
       "ppo_epochs": 2,
-      "lr": 1.7e-05,
+      "lr": 1.44e-05,
       "open_lr_scale": 0.35,
       "open_lr_scale_even_only": false,
-      "kl_coef": 0.2,
+      "kl_coef": 0.25,
       "target_kl": 0.025,
       "max_kl": 0.12,
       "patience": 5,
@@ -134,7 +134,7 @@
       "rotate_eval_seeds": true,
       "eval_seed_stride": 100,
       "eval_seed_slots": 40,
-      "opponents": "waffleopt,waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn",
+      "opponents": "waffleopt,waffleopt,waffleopt,waffle,waffle,sparkyn,counter,hivemind,wafflenn",
       "noredir_every_n_waves": 4
     },
     "gate": {
@@ -255,6 +255,25 @@
       "search_26r_50k": 1814.0,
       "pure_26r_avg": 1679.0500000000002,
       "search_26r_avg": 1822.05
+    },
+    {
+      "wave": "v45",
+      "arch": "L5_D192",
+      "promoted": false,
+      "noop_skipped": false,
+      "pr_opened": false,
+      "pr": "",
+      "eval_seed_base": 35600,
+      "init_greedy_eval": 0.5365,
+      "greedy_eval": 0.5938,
+      "pure_26r_40k": 1653.5,
+      "pure_26r_50k": 1643.0,
+      "pure_26nr_40k": 1636.3,
+      "pure_16r_40k": 1214.0,
+      "search_26r_40k": 1779.8,
+      "search_26r_50k": 1788.6,
+      "pure_26r_avg": 1648.25,
+      "search_26r_avg": 1784.1999999999998
     }
   ]
 }
