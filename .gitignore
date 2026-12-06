@@ -34,6 +34,7 @@ checkpoints/*
 !checkpoints/galcon_gen5_w29_pure_c6.pt
 !checkpoints/galcon_gen5_w30_pure.pt
 !checkpoints/galcon_gen6_pure.pt
+!checkpoints/galcon_gen7_pure.pt
 !checkpoints/galcon_wave14_kd.pt
 
 # IDE / OS
