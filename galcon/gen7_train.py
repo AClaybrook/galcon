@@ -66,14 +66,67 @@ from galcon.gen7_model import (
 from galcon.gen7_vec_env import EnvSpec, Gen7VecEnv, gen7_potential, make_env_spec
 from galcon.sim import GalconSim, Order, RedirOrder, SendOrder, generate_galcon_map
 
-# Strictly algorithmic sparring anchors (zero neural / wafflenn distillation or sparring)
+# Fast classic algorithmic sparring anchors (zero external NN / zero wafflenn!)
 GEN7_ALGORITHMIC_ANCHORS: Tuple[str, ...] = (
     "arena:waffleopt",
     "arena:waffle",
     "arena:sparkyn",
     "arena:hivemind",
-    "arena:counter",
 )
+
+# Our own high-tier previous champions (auto-enabled when checkpoints/galcon_gen6_pure.pt exists;
+# 100% our own models, zero external NN / zero wafflenn!)
+GEN7_OWN_MODEL_ANCHORS: Tuple[str, ...] = (
+    "ours:gen6_pure",    # 1679.1 s26 / 1214.0 s16 (~6-11 ms/t)
+    "ours:gen6_search",  # 1822.0 s26 (~17 ms/t Xeon C++ 1-ply lookahead)
+)
+
+# Relative per-episode wall-clock cost weights for LPT worker bin-packing
+_ANCHOR_COST_WEIGHTS: Dict[str, float] = {
+    "ours:gen6_search": 4.0,
+    "arena:hivemind": 2.0,
+    "ours:gen6_pure": 1.6,
+}
+
+
+def _resolve_gen7_anchors(
+    arena_root: Path = DEFAULT_ARENA_ROOT,
+    *,
+    include_own_models: bool = True,
+    repo_root: Optional[Path] = None,
+) -> Tuple[str, ...]:
+    """Return active Gen 7 sparring anchors (strictly zero wafflenn / external NNs)."""
+    anchors: List[str] = []
+    if arena_root.is_dir():
+        anchors.extend(GEN7_ALGORITHMIC_ANCHORS)
+    if include_own_models:
+        root = repo_root if repo_root is not None else Path(__file__).resolve().parent.parent
+        if (root / "checkpoints" / "galcon_gen6_pure.pt").is_file():
+            anchors.extend(GEN7_OWN_MODEL_ANCHORS)
+    for a in anchors:
+        if "wafflenn" in a.lower():
+            raise RuntimeError(f"External NN {a!r} is strictly forbidden in Gen 7 sparring anchors.")
+    return tuple(anchors)
+
+
+def _pack_anchor_chunks(episodes: Sequence[Dict[str, Any]], num_workers: int) -> List[List[Dict[str, Any]]]:
+    """Greedy LPT bin-packing so slow anchor bots get dedicated 1-game CPU workers."""
+    if not episodes:
+        return []
+    n_bins = max(1, min(int(num_workers), len(episodes)))
+
+    def _ep_cost(ep: Dict[str, Any]) -> float:
+        base = float(_ANCHOR_COST_WEIGHTS.get(str(ep.get("opp_spec", "")), 0.6))
+        return base * (0.75 if int(ep.get("num_planets", 26)) <= 16 else 1.0)
+
+    ordered = sorted(episodes, key=_ep_cost, reverse=True)
+    bins: List[List[Dict[str, Any]]] = [[] for _ in range(n_bins)]
+    loads: List[float] = [0.0] * n_bins
+    for ep in ordered:
+        b = min(range(n_bins), key=lambda idx: (loads[idx], len(bins[idx]), idx))
+        bins[b].append(ep)
+        loads[b] += _ep_cost(ep)
+    return [ch for ch in bins if ch]
 
 
 # ---------------------------------------------------------------------------
@@ -1405,14 +1458,16 @@ def train_selfplay(
             pass
 
     n_params = sum(p.numel() for p in main_model.parameters())
-    has_arena = arena_root.is_dir()
-    use_anchors = bool(anchor_episodes > 0 and has_arena)
+    active_anchors = _resolve_gen7_anchors(arena_root)
+    use_anchors = bool(anchor_episodes > 0 and len(active_anchors) > 0)
+    anc_names = ",".join(a.split(":", 1)[-1] for a in active_anchors)
 
     print(
         f"[gen7 selfplay] L={main_model.n_layers} D={main_model.d_model} ({n_params:,} params) | "
         f"device={dev} | envs={n_envs} x {rollout_steps}t | ppo_ep={ppo_epochs} bs={batch_size} | "
         f"lr={lr:.1e}->{lr_end:.1e} ent={ent_coef_start:.4f}->{ent_coef_end:.4f} | "
-        f"sp_frac={selfplay_frac:.2f} {pfsp_pool.summary_str()} | anchors={anchor_episodes if use_anchors else 0} | "
+        f"sp_frac={selfplay_frac:.2f} {pfsp_pool.summary_str()} | anchors={anchor_episodes if use_anchors else 0}"
+        f"{f' [{anc_names}]' if use_anchors else ''} | "
         f"start_iter={start_iter} prior_games={total_games:,}",
         flush=True,
     )
@@ -1466,7 +1521,7 @@ def train_selfplay(
                 )
                 dt_roll = time.perf_counter() - t_r0
 
-                # 2. Optional Algorithmic Anchor Sparring (strictly zero wafflenn!)
+                # 2. Optional High-Tier Anchor Sparring (fast classic bots + our own Gen 6 champions; strictly zero wafflenn!)
                 anc_str = ""
                 anc_games = 0
                 if use_anchors and (local_it % max(1, int(anchor_every_iters)) == 0):
@@ -1475,7 +1530,7 @@ def train_selfplay(
                     n_pairs = max(1, (n_anc + 1) // 2)
                     ep_list: List[Dict[str, Any]] = []
                     for pi in range(n_pairs):
-                        opp_s = GEN7_ALGORITHMIC_ANCHORS[(it * 7 + pi) % len(GEN7_ALGORITHMIC_ANCHORS)]
+                        opp_s = active_anchors[(it * 7 + pi) % len(active_anchors)]
                         is_s16 = (pi % 5 == 0)
                         sd = seed_cursor
                         seed_cursor += 1
@@ -1495,7 +1550,7 @@ def train_selfplay(
                                 }
                             )
                     nw = max(1, int(anchor_workers))
-                    chunks = [ep_list[c::nw] for c in range(nw) if ep_list[c::nw]]
+                    chunks = _pack_anchor_chunks(ep_list, nw)
                     tasks = [
                         {
                             "ckpt_path": str(anc_ckpt_tmp),
