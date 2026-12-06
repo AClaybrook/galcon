@@ -10,8 +10,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -3517,3 +3520,945 @@ int32_t sim_pick_bot_action(
 }
 
 } // extern "C"
+
+// ============================================================================
+// Gen 7 Native C++17 Parallel Batch Observation Extractor & Stepper
+// ============================================================================
+
+struct SimBatchPool {
+    int32_t n_threads;
+    std::vector<std::thread> workers;
+    std::mutex mtx;
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
+    bool stop = false;
+    uint64_t job_gen = 0;
+    int32_t total_items = 0;
+    int32_t active_workers = 0;
+    void (*fn)(int32_t, int32_t, void*) = nullptr;
+    void* ctx = nullptr;
+
+    explicit SimBatchPool(int32_t nt) : n_threads(nt < 1 ? 1 : (nt > 64 ? 64 : nt)) {
+        if (n_threads > 1) {
+            workers.reserve((size_t)n_threads);
+            for (int32_t tid = 0; tid < n_threads; ++tid) {
+                workers.emplace_back([this, tid]() { worker_loop(tid); });
+            }
+        }
+    }
+
+    ~SimBatchPool() {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            stop = true;
+            ++job_gen;
+        }
+        cv_work.notify_all();
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+    }
+
+    void worker_loop(int32_t tid) {
+        uint64_t my_gen = 0;
+        for (;;) {
+            void (*local_fn)(int32_t, int32_t, void*) = nullptr;
+            void* local_ctx = nullptr;
+            int32_t start = 0, end = 0;
+            {
+                std::unique_lock<std::mutex> lk(mtx);
+                cv_work.wait(lk, [&]() { return stop || job_gen != my_gen; });
+                if (stop) return;
+                my_gen = job_gen;
+                local_fn = fn;
+                local_ctx = ctx;
+                const int32_t n = total_items;
+                const int32_t chunk = (n + n_threads - 1) / n_threads;
+                start = tid * chunk;
+                end = start + chunk;
+                if (end > n) end = n;
+            }
+            if (local_fn && start < end) {
+                local_fn(start, end, local_ctx);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                --active_workers;
+                if (active_workers == 0) {
+                    cv_done.notify_one();
+                }
+            }
+        }
+    }
+
+    void parallel_for(int32_t n, void (*job_fn)(int32_t, int32_t, void*), void* job_ctx) {
+        if (n <= 0) return;
+        if (n_threads <= 1 || n < 4) {
+            job_fn(0, n, job_ctx);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            fn = job_fn;
+            ctx = job_ctx;
+            total_items = n;
+            active_workers = n_threads;
+            ++job_gen;
+        }
+        cv_work.notify_all();
+        {
+            std::unique_lock<std::mutex> lk(mtx);
+            cv_done.wait(lk, [&]() { return active_workers == 0; });
+        }
+    }
+};
+
+struct Gen7ExtractScratch {
+    double g_mat[SIM_MAX_PLANETS * SIM_MAX_PLANETS];
+    double p_dist[SIM_MAX_PLANETS * SIM_MAX_PLANETS];
+    uint8_t has_cache[SIM_MAX_PLANETS];
+    double to_p_cache[SIM_MAX_PLANETS][2][SIM_MAX_PLANETS];
+    double ta_p_cache[SIM_MAX_PLANETS][2][SIM_MAX_PLANETS];
+    double ca_p_cache[SIM_MAX_PLANETS][2][SIM_MAX_PLANETS];
+    int32_t f_ord[SIM_MAX_FLEETS];
+    int32_t f_id[SIM_MAX_FLEETS];
+    int32_t f_tgt[SIM_MAX_FLEETS];
+    uint8_t f_mine[SIM_MAX_FLEETS];
+    double f_ships[SIM_MAX_FLEETS];
+    double f_x[SIM_MAX_FLEETS];
+    double f_y[SIM_MAX_FLEETS];
+    double f_r[SIM_MAX_FLEETS];
+    double f_e0[SIM_MAX_FLEETS];
+    double f_eta[SIM_MAX_FLEETS];
+    double f_e1[SIM_MAX_FLEETS];
+    int32_t own_idx[SIM_MAX_FLEETS];
+    int32_t en_idx[SIM_MAX_FLEETS];
+    int32_t pick[SIM_MAX_FLEETS];
+};
+
+static inline Gen7ExtractScratch& get_gen7_scratch() {
+    static thread_local Gen7ExtractScratch s;
+    return s;
+}
+
+static inline void gen7_reach_dijkstra(
+    int32_t P,
+    const double* g_mat,
+    const int32_t* p_rel,
+    const double* p_ships,
+    int32_t target,
+    int32_t side,
+    int32_t own_only,
+    double hop_overhead,
+    double* dist,
+    double* cost
+) {
+    uint8_t vis[SIM_MAX_PLANETS];
+    for (int32_t i = 0; i < P; ++i) {
+        dist[i] = 1e9;
+        cost[i] = 0.0;
+        vis[i] = 0;
+    }
+    dist[target] = 0.0;
+    for (int32_t it = 0; it < P; ++it) {
+        int32_t u = -1;
+        double best = 1e9;
+        for (int32_t i = 0; i < P; ++i) {
+            if (!vis[i] && dist[i] < best) {
+                best = dist[i];
+                u = i;
+            }
+        }
+        if (u < 0 || best >= 1e8) break;
+        vis[u] = 1;
+        double hop = 0.0;
+        double ucost = 0.0;
+        if (u != target) {
+            if (own_only && p_rel[u] != side) continue;
+            hop = hop_overhead;
+            ucost = cost[u] + ((p_rel[u] == side) ? 0.0 : p_ships[u]);
+        }
+        const double base_t = best + hop;
+        for (int32_t v = 0; v < P; ++v) {
+            if (vis[v]) continue;
+            const double nt = base_t + g_mat[v * P + u];
+            if (nt < dist[v]) {
+                dist[v] = nt;
+                cost[v] = ucost;
+            }
+        }
+    }
+}
+
+static inline void sort_planet_order(const SimState* st, int32_t* p_ord) {
+    const int32_t np = st->n_planets;
+    for (int32_t i = 0; i < np; ++i) p_ord[i] = i;
+    for (int32_t a = 1; a < np; ++a) {
+        const int32_t key = p_ord[a];
+        const int32_t kid = st->p_id[key];
+        int32_t b = a - 1;
+        while (b >= 0 && st->p_id[p_ord[b]] > kid) {
+            p_ord[b + 1] = p_ord[b];
+            --b;
+        }
+        p_ord[b + 1] = key;
+    }
+}
+
+static inline double sim_potential_one(const SimState* st, int32_t player) {
+    const int32_t opp = (player == 1) ? 2 : 1;
+    double ms = 0.0, es = 0.0, mp = 0.0, ep = 0.0;
+    for (int32_t i = 0; i < st->n_planets; ++i) {
+        if (st->p_owner[i] == player) {
+            ms += st->p_ships[i];
+            mp += st->p_prod[i];
+        } else if (st->p_owner[i] == opp) {
+            es += st->p_ships[i];
+            ep += st->p_prod[i];
+        }
+    }
+    for (int32_t f = 0; f < st->n_fleets; ++f) {
+        if (st->fl_owner[f] == player) {
+            ms += st->fl_ships[f];
+        } else if (st->fl_owner[f] == opp) {
+            es += st->fl_ships[f];
+        }
+    }
+    const double s_den = (ms + es > 30.0) ? (ms + es) : 30.0;
+    const double p_den = (mp + ep > 40.0) ? (mp + ep) : 40.0;
+    return 0.45 * ((ms - es) / s_den) + 0.55 * ((mp - ep) / p_den);
+}
+
+static void extract_gen7_obs_one(
+    const SimState* st,
+    int32_t player,
+    int32_t mirror_x,
+    int32_t mirror_y,
+    int32_t max_p,
+    int32_t max_f,
+    int32_t fleet_row_offset,
+    int32_t row_stride,
+    float* out_tok,            // (row_stride, 40)
+    float* out_coords,         // (row_stride, 2)
+    int32_t* out_ftgt,         // (row_stride,)
+    uint8_t* out_sel_mask,     // (row_stride,)
+    uint8_t* out_tok_mask,     // (row_stride,) optional
+    uint8_t* out_planet_mask,  // (max_p,) optional
+    uint8_t* out_legal_tgt,    // (max_p,) optional
+    float* out_glob,           // (12,)
+    float* out_raw_ships,      // (row_stride,)
+    float* out_raw_x,          // (row_stride,)
+    float* out_raw_y,          // (row_stride,)
+    float* out_raw_p_rad,      // (max_p,)
+    float* out_raw_p_ships,    // (max_p,)
+    float* out_raw_p_own_sign, // (max_p,)
+    int32_t* out_p_ids,        // (max_p,) optional
+    int32_t* out_f_ids,        // (max_f,) optional
+    int32_t* out_p_cnt,
+    int32_t* out_f_cnt
+) {
+    constexpr double GEN7_SHAPE_K = 1.75;
+    constexpr double GEN7_HOP = 0.25;
+    constexpr double GEN7_OPEN_SWAP_T = 10.0;
+    constexpr double HORIZONS[4] = {1.0, 3.0, 8.0, 15.0};
+
+    std::memset(out_tok, 0, (size_t)row_stride * 40u * sizeof(float));
+    std::memset(out_coords, 0, (size_t)row_stride * 2u * sizeof(float));
+    for (int32_t r = 0; r < row_stride; ++r) out_ftgt[r] = -1;
+    std::memset(out_sel_mask, 0, (size_t)row_stride);
+    if (out_tok_mask) std::memset(out_tok_mask, 0, (size_t)row_stride);
+    if (out_planet_mask) std::memset(out_planet_mask, 0, (size_t)max_p);
+    if (out_legal_tgt) std::memset(out_legal_tgt, 0, (size_t)max_p);
+    std::memset(out_raw_ships, 0, (size_t)row_stride * sizeof(float));
+    std::memset(out_raw_x, 0, (size_t)row_stride * sizeof(float));
+    std::memset(out_raw_y, 0, (size_t)row_stride * sizeof(float));
+    std::memset(out_raw_p_rad, 0, (size_t)max_p * sizeof(float));
+    std::memset(out_raw_p_ships, 0, (size_t)max_p * sizeof(float));
+    std::memset(out_raw_p_own_sign, 0, (size_t)max_p * sizeof(float));
+    if (out_p_ids) std::memset(out_p_ids, 0, (size_t)max_p * sizeof(int32_t));
+    if (out_f_ids) std::memset(out_f_ids, 0, (size_t)max_f * sizeof(int32_t));
+
+    const double width = (st->width > 1.0) ? st->width : 1.0;
+    const double height = (st->height > 1.0) ? st->height : 1.0;
+    const double diag_raw = std::sqrt(width * width + height * height);
+    const double diag = (diag_raw > 1.0) ? diag_raw : 1.0;
+    const double speed = (st->fleet_speed > 1e-3) ? st->fleet_speed : 1e-3;
+    const double match_t = (double)st->tick * st->tick_dt;
+    const double max_t_sec = ((double)st->max_ticks * st->tick_dt > 1.0) ? ((double)st->max_ticks * st->tick_dt) : 1.0;
+    const bool allow_redir = (st->allow_redirect != 0);
+
+    int32_t p_ord[SIM_MAX_PLANETS];
+    sort_planet_order(st, p_ord);
+    const int32_t p_cnt = (st->n_planets < max_p) ? st->n_planets : max_p;
+
+    int32_t raw_to_slot[SIM_MAX_PLANETS];
+    for (int32_t i = 0; i < st->n_planets; ++i) raw_to_slot[i] = -1;
+
+    double px[SIM_MAX_PLANETS];
+    double py[SIM_MAX_PLANETS];
+    double p_ships[SIM_MAX_PLANETS];
+    double p_prod[SIM_MAX_PLANETS];
+    double p_rad[SIM_MAX_PLANETS];
+    int32_t p_rel[SIM_MAX_PLANETS];
+    float p_own_sign[SIM_MAX_PLANETS];
+
+    double w_sum = 0.0, cx_sum = 0.0, cy_sum = 0.0;
+    double my_ships = 0.0, en_ships = 0.0, my_prod = 0.0, en_prod = 0.0;
+    int32_t my_n = 0, en_n = 0;
+
+    for (int32_t i = 0; i < p_cnt; ++i) {
+        const int32_t ri = p_ord[i];
+        raw_to_slot[ri] = i;
+        if (out_p_ids) out_p_ids[i] = st->p_id[ri];
+        px[i] = st->p_x[ri];
+        py[i] = st->p_y[ri];
+        p_ships[i] = st->p_ships[ri];
+        p_prod[i] = st->p_prod[ri];
+        p_rad[i] = st->p_radius[ri];
+        const int32_t own = st->p_owner[ri];
+        if (own == player) {
+            p_rel[i] = 0;
+            p_own_sign[i] = 1.0f;
+            const double w = p_prod[i] + 1.0;
+            w_sum += w;
+            cx_sum += px[i] * w;
+            cy_sum += py[i] * w;
+            my_ships += p_ships[i];
+            my_prod += p_prod[i];
+            ++my_n;
+        } else if (own == 0) {
+            p_rel[i] = 2;
+            p_own_sign[i] = 0.0f;
+        } else {
+            p_rel[i] = 1;
+            p_own_sign[i] = -1.0f;
+            en_ships += p_ships[i];
+            en_prod += p_prod[i];
+            ++en_n;
+        }
+    }
+
+    const bool use_mx = (mirror_x < 0) ? ((w_sum > 0.0) && ((cx_sum / w_sum) > width * 0.5)) : (mirror_x != 0);
+    const bool use_my = (mirror_y < 0) ? ((w_sum > 0.0) && ((cy_sum / w_sum) > height * 0.5)) : (mirror_y != 0);
+
+    Gen7ExtractScratch& sc = get_gen7_scratch();
+    int32_t nf_raw = 0;
+    for (int32_t f = 0; f < st->n_fleets; ++f) {
+        const int32_t rti = st->fl_target_idx[f];
+        if (rti >= 0 && rti < st->n_planets && raw_to_slot[rti] >= 0) {
+            sc.f_ord[nf_raw++] = f;
+        }
+    }
+    // Sort fleets ascending by fl_id to match Python sorted(sim.fleets.keys())
+    for (int32_t a = 1; a < nf_raw; ++a) {
+        const int32_t key = sc.f_ord[a];
+        const int32_t kid = st->fl_id[key];
+        int32_t b = a - 1;
+        while (b >= 0 && st->fl_id[sc.f_ord[b]] > kid) {
+            sc.f_ord[b + 1] = sc.f_ord[b];
+            --b;
+        }
+        sc.f_ord[b + 1] = key;
+    }
+
+    double inc0[SIM_MAX_PLANETS];
+    double inc1[SIM_MAX_PLANETS];
+    double eta0[SIM_MAX_PLANETS];
+    double eta1[SIM_MAX_PLANETS];
+    double arr[SIM_MAX_PLANETS][8];
+    for (int32_t i = 0; i < p_cnt; ++i) {
+        inc0[i] = 0.0;
+        inc1[i] = 0.0;
+        eta0[i] = 1e9;
+        eta1[i] = 1e9;
+        for (int32_t h = 0; h < 8; ++h) arr[i][h] = 0.0;
+    }
+
+    int32_t n_own_fl = 0, n_en_fl = 0;
+    for (int32_t k = 0; k < nf_raw; ++k) {
+        const int32_t f = sc.f_ord[k];
+        const int32_t ti = raw_to_slot[st->fl_target_idx[f]];
+        const double fx = st->fl_cx[f];
+        const double fy = st->fl_cy[f];
+        const double dx = px[ti] - fx;
+        const double dy = py[ti] - fy;
+        double dist = std::sqrt(dx * dx + dy * dy) - p_rad[ti] - st->ship_radius;
+        if (dist < 0.0) dist = 0.0;
+        const double rad = st->fl_radius[f];
+        const double sh = st->fl_ships[f];
+        const uint8_t mine = (st->fl_owner[f] == player) ? 1u : 0u;
+        const double e0_raw = dist - GEN7_SHAPE_K * rad;
+        const double e0 = (e0_raw > 0.0 ? e0_raw : 0.0) / speed;
+        const double e1_raw = dist + GEN7_SHAPE_K * rad;
+        const double e1 = (e1_raw > 0.0 ? e1_raw : 0.0) / speed;
+        const double eta = dist / speed;
+
+        sc.f_id[k] = st->fl_id[f];
+        sc.f_tgt[k] = ti;
+        sc.f_mine[k] = mine;
+        sc.f_ships[k] = sh;
+        sc.f_x[k] = fx;
+        sc.f_y[k] = fy;
+        sc.f_r[k] = rad;
+        sc.f_e0[k] = e0;
+        sc.f_eta[k] = eta;
+        sc.f_e1[k] = e1;
+
+        const double span = e1 - e0;
+        const int32_t base_h = mine ? 0 : 4;
+        for (int32_t h = 0; h < 4; ++h) {
+            double frac;
+            if (span < 1e-3) {
+                frac = (HORIZONS[h] >= e0) ? 1.0 : 0.0;
+            } else {
+                frac = (HORIZONS[h] - e0) / span;
+                if (frac < 0.0) frac = 0.0;
+                else if (frac > 1.0) frac = 1.0;
+            }
+            arr[ti][base_h + h] += sh * frac;
+        }
+        if (mine) {
+            inc0[ti] += sh;
+            if (eta < eta0[ti]) eta0[ti] = eta;
+            my_ships += sh;
+            sc.own_idx[n_own_fl++] = k;
+        } else {
+            inc1[ti] += sh;
+            if (eta < eta1[ti]) eta1[ti] = eta;
+            en_ships += sh;
+            sc.en_idx[n_en_fl++] = k;
+        }
+    }
+
+    int32_t f_cnt = 0;
+    if (n_own_fl + n_en_fl > max_f) {
+        auto sort_desc_ships = [&](int32_t* idxs, int32_t cnt) {
+            for (int32_t a = 1; a < cnt; ++a) {
+                const int32_t key = idxs[a];
+                const double ks = sc.f_ships[key];
+                int32_t b = a - 1;
+                while (b >= 0 && sc.f_ships[idxs[b]] < ks) {
+                    idxs[b + 1] = idxs[b];
+                    --b;
+                }
+                idxs[b + 1] = key;
+            }
+        };
+        sort_desc_ships(sc.own_idx, n_own_fl);
+        sort_desc_ships(sc.en_idx, n_en_fl);
+        const int32_t half_f = max_f / 2;
+        const int32_t want_own = (half_f > (max_f - n_en_fl)) ? half_f : (max_f - n_en_fl);
+        const int32_t n_own_keep = (n_own_fl < want_own) ? n_own_fl : want_own;
+        const int32_t rem = max_f - n_own_keep;
+        const int32_t n_en_keep = (n_en_fl < rem) ? n_en_fl : rem;
+        for (int32_t i = 0; i < n_own_keep; ++i) sc.pick[f_cnt++] = sc.own_idx[i];
+        for (int32_t i = 0; i < n_en_keep; ++i) sc.pick[f_cnt++] = sc.en_idx[i];
+    } else {
+        for (int32_t i = 0; i < n_own_fl; ++i) sc.pick[f_cnt++] = sc.own_idx[i];
+        for (int32_t i = 0; i < n_en_fl; ++i) sc.pick[f_cnt++] = sc.en_idx[i];
+    }
+
+    // Planet pairwise distances + nearest mine/enemy
+    for (int32_t i = 0; i < p_cnt; ++i) {
+        sc.p_dist[i * p_cnt + i] = 0.0;
+        sc.g_mat[i * p_cnt + i] = 0.0;
+        for (int32_t j = i + 1; j < p_cnt; ++j) {
+            const double dx = px[i] - px[j];
+            const double dy = py[i] - py[j];
+            const double d = std::sqrt(dx * dx + dy * dy);
+            sc.p_dist[i * p_cnt + j] = d;
+            sc.p_dist[j * p_cnt + i] = d;
+            const double gap = d - p_rad[i] - p_rad[j];
+            const double g = (gap > 0.0) ? (gap / speed) : 0.0;
+            sc.g_mat[i * p_cnt + j] = g;
+            sc.g_mat[j * p_cnt + i] = g;
+        }
+    }
+
+    double ex_px[SIM_MAX_PLANETS];
+    double ex_py[SIM_MAX_PLANETS];
+    int32_t n_sendable_planets = 0;
+    for (int32_t i = 0; i < p_cnt; ++i) {
+        ex_px[i] = use_mx ? (width - px[i]) : px[i];
+        ex_py[i] = use_my ? (height - py[i]) : py[i];
+        double dmy = diag;
+        double den = diag;
+        if (my_n > 0) {
+            double bm = 1e9;
+            for (int32_t j = 0; j < p_cnt; ++j) {
+                if (j != i && p_rel[j] == 0 && sc.p_dist[i * p_cnt + j] < bm) {
+                    bm = sc.p_dist[i * p_cnt + j];
+                }
+            }
+            dmy = (bm < diag) ? bm : diag;
+        }
+        if (en_n > 0) {
+            double be = 1e9;
+            for (int32_t j = 0; j < p_cnt; ++j) {
+                if (j != i && p_rel[j] == 1 && sc.p_dist[i * p_cnt + j] < be) {
+                    be = sc.p_dist[i * p_cnt + j];
+                }
+            }
+            den = (be < diag) ? be : diag;
+        }
+
+        const double bal = ((p_rel[i] == 0) ? p_ships[i] : -p_ships[i]) + inc0[i] - inc1[i];
+        float* row = out_tok + (size_t)i * 40u;
+        row[0] = 1.0f;
+        row[2] = (p_rel[i] == 0) ? 1.0f : 0.0f;
+        row[3] = (p_rel[i] == 1) ? 1.0f : 0.0f;
+        row[4] = (p_rel[i] == 2) ? 1.0f : 0.0f;
+        row[5] = (float)(ex_px[i] / width);
+        row[6] = (float)(ex_py[i] / height);
+        row[7] = (float)(p_prod[i] / 100.0);
+        row[8] = (float)(p_ships[i] / 100.0);
+        row[9] = (float)(std::log1p(p_ships[i] > 0.0 ? p_ships[i] : 0.0) / 5.0);
+        row[10] = (float)(p_rad[i] / 30.0);
+        row[11] = (float)(inc0[i] / 100.0);
+        row[12] = (float)(inc1[i] / 100.0);
+        row[13] = (float)(((eta0[i] < 20.0) ? eta0[i] : 20.0) / 20.0);
+        row[14] = (float)(((eta1[i] < 20.0) ? eta1[i] : 20.0) / 20.0);
+        row[15] = (float)(bal / 100.0);
+        row[16] = (float)(dmy / diag);
+        row[17] = (float)(den / diag);
+        for (int32_t h = 0; h < 8; ++h) row[18 + h] = (float)(arr[i][h] / 100.0);
+
+        out_coords[i * 2 + 0] = (float)(ex_px[i] / diag);
+        out_coords[i * 2 + 1] = (float)(ex_py[i] / diag);
+        out_ftgt[i] = -1;
+        out_raw_ships[i] = (float)p_ships[i];
+        out_raw_x[i] = (float)px[i];
+        out_raw_y[i] = (float)py[i];
+        out_raw_p_rad[i] = (float)p_rad[i];
+        out_raw_p_ships[i] = (float)p_ships[i];
+        out_raw_p_own_sign[i] = p_own_sign[i];
+        const uint8_t can_send = (p_rel[i] == 0 && p_ships[i] >= 1.0 - 1e-9) ? 1u : 0u;
+        out_sel_mask[i] = can_send;
+        if (can_send) ++n_sendable_planets;
+        if (out_tok_mask) out_tok_mask[i] = 1u;
+        if (out_planet_mask) out_planet_mask[i] = 1u;
+    }
+
+    int32_t n_redir_fleets = 0;
+    int32_t own_fl_to_tgt[SIM_MAX_PLANETS];
+    for (int32_t i = 0; i < p_cnt; ++i) own_fl_to_tgt[i] = 0;
+
+    if (f_cnt > 0) {
+        for (int32_t j = 0; j < p_cnt; ++j) sc.has_cache[j] = 0;
+        for (int32_t ks = 0; ks < f_cnt; ++ks) {
+            const int32_t f_idx = sc.pick[ks];
+            const int32_t ti = sc.f_tgt[f_idx];
+            const int32_t r = fleet_row_offset + ks;
+            if (out_f_ids) out_f_ids[ks] = sc.f_id[f_idx];
+
+            const double fx = sc.f_x[f_idx];
+            const double fy = sc.f_y[f_idx];
+            const double ex_fx = use_mx ? (width - fx) : fx;
+            const double ex_fy = use_my ? (height - fy) : fy;
+            const double sh = sc.f_ships[f_idx];
+            const double fr = sc.f_r[f_idx];
+            const double feta = sc.f_eta[f_idx];
+            const double fe0 = sc.f_e0[f_idx];
+            const double fe1 = sc.f_e1[f_idx];
+            const uint8_t mine = sc.f_mine[f_idx];
+
+            float* row = out_tok + (size_t)r * 40u;
+            row[1] = 1.0f;
+            row[2] = mine ? 1.0f : 0.0f;
+            row[3] = mine ? 0.0f : 1.0f;
+            row[5] = (float)(ex_fx / width);
+            row[6] = (float)(ex_fy / height);
+            row[8] = (float)(sh / 100.0);
+            row[9] = (float)(std::log1p(sh > 0.0 ? sh : 0.0) / 5.0);
+            row[10] = (float)(fr / 30.0);
+            row[26] = (float)(ex_px[ti] / width);
+            row[27] = (float)(ex_py[ti] / height);
+            row[28] = (float)(((feta < 20.0) ? feta : 20.0) / 20.0);
+            row[29] = p_own_sign[ti];
+            row[30] = (float)(p_ships[ti] / 100.0);
+            row[31] = (float)(p_prod[ti] / 100.0);
+            row[32] = (float)(((fe0 < 20.0) ? fe0 : 20.0) / 20.0);
+            row[33] = (float)(((fe1 < 20.0) ? fe1 : 20.0) / 20.0);
+
+            if (!sc.has_cache[ti]) {
+                for (int32_t sd = 0; sd < 2; ++sd) {
+                    double dummy_c[SIM_MAX_PLANETS];
+                    gen7_reach_dijkstra(p_cnt, sc.g_mat, p_rel, p_ships, ti, sd, 1, GEN7_HOP, sc.to_p_cache[ti][sd], dummy_c);
+                    gen7_reach_dijkstra(p_cnt, sc.g_mat, p_rel, p_ships, ti, sd, 0, GEN7_HOP, sc.ta_p_cache[ti][sd], sc.ca_p_cache[ti][sd]);
+                }
+                sc.has_cache[ti] = 1;
+            }
+            const double dls[3] = {fe0, feta, fe1};
+            for (int32_t sd = 0; sd < 2; ++sd) {
+                const double* to_p = sc.to_p_cache[ti][sd];
+                const double* ta_p = sc.ta_p_cache[ti][sd];
+                const double* ca_p = sc.ca_p_cache[ti][sd];
+                double rv[3] = {0.0, 0.0, 0.0};
+                for (int32_t i = 0; i < p_cnt; ++i) {
+                    if (i == ti || p_rel[i] != sd) continue;
+                    const double ps = p_ships[i];
+                    double net_any = ps - ca_p[i];
+                    if (net_any < 0.0) net_any = 0.0;
+                    for (int32_t d_i = 0; d_i < 3; ++d_i) {
+                        const double v_own = (to_p[i] <= dls[d_i]) ? ps : 0.0;
+                        const double v_any = (ta_p[i] <= dls[d_i]) ? net_any : 0.0;
+                        rv[d_i] += (v_own > v_any) ? v_own : v_any;
+                    }
+                }
+                for (int32_t q = 0; q < nf_raw; ++q) {
+                    if (q == f_idx) continue;
+                    const int32_t q_sd = sc.f_mine[q] ? 0 : 1;
+                    if (q_sd != sd) continue;
+                    double best_to = 1e9, best_ta = 1e9, best_ca = 0.0;
+                    const double qx = sc.f_x[q], qy = sc.f_y[q];
+                    for (int32_t u = 0; u < p_cnt; ++u) {
+                        const double ddx = px[u] - qx;
+                        const double ddy = py[u] - qy;
+                        double fg = std::sqrt(ddx * ddx + ddy * ddy) - p_rad[u] - st->ship_radius;
+                        fg = (fg > 0.0) ? (fg / speed) : 0.0;
+                        const double hop_u = (u == ti) ? 0.0 : GEN7_HOP;
+                        if (u == ti || p_rel[u] == sd) {
+                            const double cand_to = fg + hop_u + to_p[u];
+                            if (cand_to < best_to) best_to = cand_to;
+                        }
+                        const double cand_ta = fg + hop_u + ta_p[u];
+                        if (cand_ta < best_ta) {
+                            best_ta = cand_ta;
+                            best_ca = ca_p[u] + ((u != ti && p_rel[u] != sd) ? p_ships[u] : 0.0);
+                        }
+                    }
+                    const double qs = sc.f_ships[q];
+                    double net_any = qs - best_ca;
+                    if (net_any < 0.0) net_any = 0.0;
+                    for (int32_t d_i = 0; d_i < 3; ++d_i) {
+                        const double v_own = (best_to <= dls[d_i]) ? qs : 0.0;
+                        const double v_any = (best_ta <= dls[d_i]) ? net_any : 0.0;
+                        rv[d_i] += (v_own > v_any) ? v_own : v_any;
+                    }
+                }
+                for (int32_t d_i = 0; d_i < 3; ++d_i) {
+                    row[34 + sd * 3 + d_i] = (float)(rv[d_i] / 100.0);
+                }
+            }
+
+            out_coords[r * 2 + 0] = (float)(ex_fx / diag);
+            out_coords[r * 2 + 1] = (float)(ex_fy / diag);
+            out_ftgt[r] = ti;
+            out_raw_ships[r] = (float)sh;
+            out_raw_x[r] = (float)fx;
+            out_raw_y[r] = (float)fy;
+            const uint8_t can_redir = (allow_redir && mine) ? 1u : 0u;
+            out_sel_mask[r] = can_redir;
+            if (can_redir) {
+                ++n_redir_fleets;
+                ++own_fl_to_tgt[ti];
+            }
+            if (out_tok_mask) out_tok_mask[r] = 1u;
+        }
+    }
+
+    if (out_legal_tgt) {
+        for (int32_t j = 0; j < p_cnt; ++j) {
+            const int32_t other_p = n_sendable_planets - (out_sel_mask[j] ? 1 : 0);
+            const int32_t other_f = n_redir_fleets - own_fl_to_tgt[j];
+            out_legal_tgt[j] = (other_p > 0 || other_f > 0) ? 1u : 0u;
+        }
+    }
+
+    const double t_frac = match_t / max_t_sec;
+    out_glob[0] = (float)(t_frac < 1.0 ? t_frac : 1.0);
+    out_glob[1] = (match_t < GEN7_OPEN_SWAP_T) ? 1.0f : 0.0f;
+    out_glob[2] = allow_redir ? 1.0f : 0.0f;
+    out_glob[3] = (float)(my_ships / 500.0);
+    out_glob[4] = (float)(en_ships / 500.0);
+    out_glob[5] = (float)(my_prod / 500.0);
+    out_glob[6] = (float)(en_prod / 500.0);
+    out_glob[7] = (float)((double)my_n / 26.0);
+    out_glob[8] = (float)((double)en_n / 26.0);
+    out_glob[9] = (float)((my_ships + 1.0) / (my_ships + en_ships + 2.0));
+    out_glob[10] = (float)((my_prod + 1.0) / (my_prod + en_prod + 2.0));
+    out_glob[11] = (float)((double)f_cnt / (double)(max_f > 1 ? max_f : 1));
+
+    if (out_p_cnt) *out_p_cnt = p_cnt;
+    if (out_f_cnt) *out_f_cnt = f_cnt;
+}
+
+static inline void apply_gen7_action_one(
+    SimState* st,
+    int32_t player,
+    const int32_t* p_ord,
+    int32_t p_cnt,
+    int32_t max_p,
+    int32_t tgt_slot,
+    int32_t pct_bucket,
+    const uint8_t* sel_row,
+    const int32_t* fids_row,
+    int32_t f_cnt,
+    int32_t* out_sends,
+    int32_t* out_redirs
+) {
+    int32_t n_s = 0, n_r = 0;
+    if (tgt_slot >= 0 && tgt_slot < p_cnt) {
+        const int32_t dst_raw = p_ord[tgt_slot];
+        const int32_t dst_id = st->p_id[dst_raw];
+        int32_t pct = (pct_bucket + 1) * 5;
+        if (pct < 5) pct = 5;
+        else if (pct > 100) pct = 100;
+        for (int32_t i = 0; i < p_cnt; ++i) {
+            if (i == tgt_slot || !sel_row[i]) continue;
+            const int32_t src_id = st->p_id[p_ord[i]];
+            if (st->apply_send(player, src_id, dst_id, pct) >= 0) {
+                ++n_s;
+            }
+        }
+        if (st->allow_redirect && f_cnt > 0 && fids_row) {
+            for (int32_t k = 0; k < f_cnt; ++k) {
+                if (!sel_row[max_p + k]) continue;
+                const int32_t fid = fids_row[k];
+                for (int32_t f = 0; f < st->n_fleets; ++f) {
+                    if (st->fl_id[f] == fid && st->fl_owner[f] == player && st->fl_target_idx[f] != dst_raw) {
+                        st->fl_target_idx[f] = dst_raw;
+                        ++n_r;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if (out_sends) *out_sends = n_s;
+    if (out_redirs) *out_redirs = n_r;
+}
+
+extern "C" {
+
+SimBatchPool* sim_batch_pool_create(int32_t n_threads) {
+    return new SimBatchPool(n_threads);
+}
+
+void sim_batch_pool_destroy(SimBatchPool* pool) {
+    delete pool;
+}
+
+double sim_potential_cpp(const SimState* st, int32_t player) {
+    if (!st) return 0.0;
+    return sim_potential_one(st, player);
+}
+
+} // extern "C"
+
+struct BatchExtractCtx {
+    SimState* const* sims;
+    const int32_t* players;
+    const int32_t* mirror_xs;
+    const int32_t* mirror_ys;
+    int32_t max_p;
+    int32_t max_f;
+    int32_t max_t;
+    float* out_tok;
+    float* out_coords;
+    int32_t* out_ftgt;
+    uint8_t* out_sel_mask;
+    uint8_t* out_tok_mask;
+    uint8_t* out_planet_mask;
+    uint8_t* out_legal_tgt;
+    float* out_glob;
+    float* out_raw_ships;
+    float* out_raw_x;
+    float* out_raw_y;
+    float* out_raw_p_rad;
+    float* out_raw_p_ships;
+    float* out_raw_p_own_sign;
+    int32_t* out_f_ids;
+    int32_t* out_p_cnts;
+    int32_t* out_f_cnts;
+};
+
+static void batch_extract_worker(int32_t start, int32_t end, void* raw_ctx) {
+    const BatchExtractCtx* c = static_cast<const BatchExtractCtx*>(raw_ctx);
+    const size_t mp = (size_t)c->max_p;
+    const size_t mf = (size_t)c->max_f;
+    const size_t mt = (size_t)c->max_t;
+    for (int32_t i = start; i < end; ++i) {
+        const size_t bi = (size_t)i;
+        extract_gen7_obs_one(
+            c->sims[i],
+            c->players[i],
+            c->mirror_xs[i],
+            c->mirror_ys[i],
+            c->max_p,
+            c->max_f,
+            c->max_p,
+            c->max_t,
+            c->out_tok + bi * mt * 40u,
+            c->out_coords + bi * mt * 2u,
+            c->out_ftgt + bi * mt,
+            c->out_sel_mask + bi * mt,
+            c->out_tok_mask + bi * mt,
+            c->out_planet_mask + bi * mp,
+            c->out_legal_tgt + bi * mp,
+            c->out_glob + bi * 12u,
+            c->out_raw_ships + bi * mt,
+            c->out_raw_x + bi * mt,
+            c->out_raw_y + bi * mt,
+            c->out_raw_p_rad + bi * mp,
+            c->out_raw_p_ships + bi * mp,
+            c->out_raw_p_own_sign + bi * mp,
+            nullptr,
+            c->out_f_ids + bi * mf,
+            c->out_p_cnts + i,
+            c->out_f_cnts + i
+        );
+    }
+}
+
+extern "C" void sim_extract_gen7_batch(
+    SimBatchPool* pool,
+    int32_t n_items,
+    SimState* const* sims,
+    const int32_t* players,
+    const int32_t* mirror_xs,
+    const int32_t* mirror_ys,
+    int32_t max_p,
+    int32_t max_f,
+    float* out_tok,
+    float* out_coords,
+    int32_t* out_ftgt,
+    uint8_t* out_sel_mask,
+    uint8_t* out_tok_mask,
+    uint8_t* out_planet_mask,
+    uint8_t* out_legal_tgt,
+    float* out_glob,
+    float* out_raw_ships,
+    float* out_raw_x,
+    float* out_raw_y,
+    float* out_raw_p_rad,
+    float* out_raw_p_ships,
+    float* out_raw_p_own_sign,
+    int32_t* out_f_ids,
+    int32_t* out_p_cnts,
+    int32_t* out_f_cnts
+) {
+    if (n_items <= 0 || max_p <= 0 || max_p > SIM_MAX_PLANETS || max_f < 0 || max_f > SIM_MAX_FLEETS) return;
+    BatchExtractCtx ctx{
+        sims, players, mirror_xs, mirror_ys, max_p, max_f, max_p + max_f,
+        out_tok, out_coords, out_ftgt, out_sel_mask, out_tok_mask, out_planet_mask, out_legal_tgt,
+        out_glob, out_raw_ships, out_raw_x, out_raw_y, out_raw_p_rad, out_raw_p_ships, out_raw_p_own_sign,
+        out_f_ids, out_p_cnts, out_f_cnts
+    };
+    if (pool) {
+        pool->parallel_for(n_items, &batch_extract_worker, &ctx);
+    } else {
+        batch_extract_worker(0, n_items, &ctx);
+    }
+}
+
+struct BatchStepCtx {
+    SimState* const* sims;
+    int32_t max_p;
+    int32_t max_f;
+    int32_t max_t;
+    const int32_t* p1_tgt;
+    const int32_t* p1_pct;
+    const uint8_t* p1_sel;
+    const int32_t* p1_fids;
+    const int32_t* p1_fcnt;
+    const int32_t* p2_tgt;
+    const int32_t* p2_pct;
+    const uint8_t* p2_sel;
+    const int32_t* p2_fids;
+    const int32_t* p2_fcnt;
+    int32_t* out_done;
+    int32_t* out_winner;
+    int32_t* out_tick;
+    double* out_phi_p1;
+    int32_t* out_sends_p1;
+    int32_t* out_redirs_p1;
+    int32_t* out_sends_p2;
+    int32_t* out_redirs_p2;
+};
+
+static void batch_step_worker(int32_t start, int32_t end, void* raw_ctx) {
+    const BatchStepCtx* c = static_cast<const BatchStepCtx*>(raw_ctx);
+    const size_t mt = (size_t)c->max_t;
+    const size_t mf = (size_t)c->max_f;
+    for (int32_t i = start; i < end; ++i) {
+        SimState* st = c->sims[i];
+        if (!st || st->done) {
+            c->out_done[i] = st ? st->done : 1;
+            c->out_winner[i] = st ? st->winner : 0;
+            c->out_tick[i] = st ? st->tick : 0;
+            c->out_phi_p1[i] = st ? sim_potential_one(st, 1) : 0.0;
+            c->out_sends_p1[i] = 0;
+            c->out_redirs_p1[i] = 0;
+            c->out_sends_p2[i] = 0;
+            c->out_redirs_p2[i] = 0;
+            continue;
+        }
+        int32_t p_ord[SIM_MAX_PLANETS];
+        sort_planet_order(st, p_ord);
+        const int32_t p_cnt = (st->n_planets < c->max_p) ? st->n_planets : c->max_p;
+        const size_t bi = (size_t)i;
+        int32_t s1 = 0, r1 = 0, s2 = 0, r2 = 0;
+        apply_gen7_action_one(
+            st, 1, p_ord, p_cnt, c->max_p,
+            c->p1_tgt[i], c->p1_pct[i], c->p1_sel + bi * mt,
+            c->p1_fids ? (c->p1_fids + bi * mf) : nullptr, c->p1_fcnt ? c->p1_fcnt[i] : 0,
+            &s1, &r1
+        );
+        apply_gen7_action_one(
+            st, 2, p_ord, p_cnt, c->max_p,
+            c->p2_tgt[i], c->p2_pct[i], c->p2_sel + bi * mt,
+            c->p2_fids ? (c->p2_fids + bi * mf) : nullptr, c->p2_fcnt ? c->p2_fcnt[i] : 0,
+            &s2, &r2
+        );
+        st->step_one_tick();
+        c->out_done[i] = st->done;
+        c->out_winner[i] = st->winner;
+        c->out_tick[i] = st->tick;
+        c->out_phi_p1[i] = sim_potential_one(st, 1);
+        c->out_sends_p1[i] = s1;
+        c->out_redirs_p1[i] = r1;
+        c->out_sends_p2[i] = s2;
+        c->out_redirs_p2[i] = r2;
+    }
+}
+
+extern "C" void sim_batch_step_gen7(
+    SimBatchPool* pool,
+    int32_t n_sims,
+    SimState* const* sims,
+    int32_t max_p,
+    int32_t max_f,
+    const int32_t* p1_tgt,
+    const int32_t* p1_pct,
+    const uint8_t* p1_sel,
+    const int32_t* p1_fids,
+    const int32_t* p1_fcnt,
+    const int32_t* p2_tgt,
+    const int32_t* p2_pct,
+    const uint8_t* p2_sel,
+    const int32_t* p2_fids,
+    const int32_t* p2_fcnt,
+    int32_t* out_done,
+    int32_t* out_winner,
+    int32_t* out_tick,
+    double* out_phi_p1,
+    int32_t* out_sends_p1,
+    int32_t* out_redirs_p1,
+    int32_t* out_sends_p2,
+    int32_t* out_redirs_p2
+) {
+    if (n_sims <= 0) return;
+    BatchStepCtx ctx{
+        sims, max_p, max_f, max_p + max_f,
+        p1_tgt, p1_pct, p1_sel, p1_fids, p1_fcnt,
+        p2_tgt, p2_pct, p2_sel, p2_fids, p2_fcnt,
+        out_done, out_winner, out_tick, out_phi_p1,
+        out_sends_p1, out_redirs_p1, out_sends_p2, out_redirs_p2
+    };
+    if (pool) {
+        pool->parallel_for(n_sims, &batch_step_worker, &ctx);
+    } else {
+        batch_step_worker(0, n_sims, &ctx);
+    }
+}

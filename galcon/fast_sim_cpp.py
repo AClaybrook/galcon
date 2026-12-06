@@ -51,7 +51,7 @@ _SIM_MAX_UNITS = 4096
 _SIM_SEARCH_MAX_FLEETS = 400
 _SIM_SEARCH_MAX_UNITS = 3200
 
-_COMPILE_FLAGS = ("-O3", "-march=native", "-ffp-contract=off", "-shared", "-fPIC", "-std=c++17")
+_COMPILE_FLAGS = ("-O3", "-march=native", "-ffp-contract=off", "-shared", "-fPIC", "-std=c++17", "-pthread")
 _C_VP = ctypes.c_void_p
 _C_I32 = ctypes.c_int32
 _C_F64 = ctypes.c_double
@@ -294,6 +294,30 @@ def _load_or_build_lib() -> Optional[ctypes.CDLL]:
             _C_F64, _C_F64, _C_I32, _C_I32, ctypes.c_uint64,
         ]
         lib.sim_pick_bot_action.restype = _C_I32
+
+        lib.sim_batch_pool_create.argtypes = [_C_I32]
+        lib.sim_batch_pool_create.restype = _C_VP
+
+        lib.sim_batch_pool_destroy.argtypes = [_C_VP]
+        lib.sim_batch_pool_destroy.restype = None
+
+        lib.sim_potential_cpp.argtypes = [_C_VP, _C_I32]
+        lib.sim_potential_cpp.restype = _C_F64
+
+        lib.sim_extract_gen7_batch.argtypes = [
+            _C_VP, _C_I32, _C_VP, _C_VP, _C_VP, _C_VP, _C_I32, _C_I32,
+            _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP,
+            _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP,
+        ]
+        lib.sim_extract_gen7_batch.restype = None
+
+        lib.sim_batch_step_gen7.argtypes = [
+            _C_VP, _C_I32, _C_VP, _C_I32, _C_I32,
+            _C_VP, _C_VP, _C_VP, _C_VP, _C_VP,
+            _C_VP, _C_VP, _C_VP, _C_VP, _C_VP,
+            _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP,
+        ]
+        lib.sim_batch_step_gen7.restype = None
 
         return lib
     except Exception:
@@ -1753,10 +1777,53 @@ class EnvCppSimHandle:
         )
 
 
+class SimBatchPool:
+    """Explicit-lifetime native C++17 worker pool for parallel Gen 7 batch extraction & stepping."""
+
+    __slots__ = ("_handle", "_lib", "n_threads")
+
+    def __init__(self, n_threads: int = 8) -> None:
+        if not HAS_FAST_SIM_CPP or _LIB is None:
+            raise RuntimeError("SimBatchPool requires compiled C++ sim_core library (HAS_FAST_SIM_CPP is False)")
+        nt = max(1, min(64, int(n_threads)))
+        handle = _LIB.sim_batch_pool_create(nt)
+        if not handle:
+            raise RuntimeError("sim_batch_pool_create returned null handle")
+        self._handle: Optional[int] = int(handle)
+        self._lib: ctypes.CDLL = _LIB
+        self.n_threads = nt
+
+    def close(self) -> None:
+        handle = self._handle
+        if handle is not None:
+            self._handle = None
+            if self._lib is not None:
+                self._lib.sim_batch_pool_destroy(handle)
+
+    def __enter__(self) -> "SimBatchPool":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    @property
+    def handle(self) -> int:
+        if self._handle is None:
+            raise RuntimeError("SimBatchPool has been closed")
+        return self._handle
+
+
 __all__ = [
     "COrder",
     "EnvCppSimHandle",
     "FastGalconCppSim",
     "HAS_FAST_SIM_CPP",
+    "SimBatchPool",
     "step_physics_cpp",
 ]

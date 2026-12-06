@@ -5728,4 +5728,296 @@ def test_gen6_v40_tactical_redir_search_and_wave_gate(tmp_path) -> None:
     assert res_rel["next_dials"]["ppo"]["kl_coef"] == 0.27
 
 
+def test_gen7_cls_margintarget_and_physics_features(tmp_path) -> None:
+    """Gen 7 [CLS] padding invariance, MarginTarget boundary, exact 1.75/0.25 physics, batch sel_extra parity, and agents."""
+    import copy
+    import numpy as np
+    import torch
+
+    from galcon.gbots_client import list_bots, load_bot
+    from galcon.gen7_model import (
+        GEN7_DEFAULT_HOLD_BIAS,
+        GEN7_DEFAULT_REDIR_THRESHOLD,
+        GEN7_DEFAULT_SEL_THRESHOLD,
+        GEN7_HOP_OVERHEAD,
+        GEN7_SWARM_SHAPE_K,
+        GalconGen7Agent,
+        GalconGen7SearchAgent,
+        build_galcon_gen7_transformer,
+        compute_gen7_sel_extra,
+        compute_gen7_sel_extra_batch,
+        extract_gen7_state,
+        is_gen7_checkpoint,
+        load_gen7_bundle,
+        margin_target_select,
+        save_gen7_checkpoint,
+    )
+    from galcon.gen7_vec_env import Gen7VecEnv, make_env_spec
+    from galcon.sim import GalconSim, RedirOrder, SendOrder, generate_galcon_map
+
+    # 1. Exact physics & unbiased defaults
+    assert GEN7_SWARM_SHAPE_K == 1.75
+    assert GEN7_HOP_OVERHEAD == 0.25
+    assert GEN7_DEFAULT_HOLD_BIAS == 0.0
+    assert GEN7_DEFAULT_SEL_THRESHOLD == 0.50
+    assert GEN7_DEFAULT_REDIR_THRESHOLD == 0.50
+    bots = list_bots()
+    assert "gen7" in bots and "gen7_pure" in bots and "gen7_search" in bots
+
+    # 2. MarginTarget exact mathematical boundary: HOLD iff sum_p exp(logit_p - hold) <= 1.0
+    logits = torch.tensor(
+        [
+            [0.0, -1.0, -1.0, -1.0, -1.0],   # 4 * exp(-1) = 1.4715 > 1 -> act on planet 0 (slot 1)
+            [0.0, -0.6, -2.0, -2.0, -2.0],   # 0.5488 + 3*0.1353 = 0.9548 <= 1 -> HOLD (slot 0)
+            [0.0, 5.0, -2.0, 10.0, -2.0],    # planet 2 masked illegal -> pick planet 0 (slot 1)
+        ],
+        dtype=torch.float32,
+    )
+    lmask = torch.tensor(
+        [
+            [True, True, True, True],
+            [True, True, True, True],
+            [True, True, False, True],
+        ],
+        dtype=torch.bool,
+    )
+    assert margin_target_select(logits, lmask).tolist() == [1, 0, 1]
+    assert margin_target_select(logits[:1], torch.zeros((1, 4), dtype=torch.bool)).tolist() == [0]
+
+    # 3. [CLS] invariance to padded entity tokens
+    torch.manual_seed(7)
+    model = build_galcon_gen7_transformer(d_model=64, n_heads=4, n_layers=2, dim_ff=128)
+    model.eval()
+    assert abs(float(model.sel_head[-1].bias.item()) - (-0.5)) < 1e-6
+
+    sim = GalconSim(generate_galcon_map(seed=701, num_planets=16, width=480.0, height=320.0), [], width=480.0, height=320.0, allow_redirect=True)
+    p1 = next(p.id for p in sim.planets.values() if p.owner == 1)
+    n0 = next(p.id for p in sim.planets.values() if p.owner == 0)
+    sim.step({1: [SendOrder(p1, n0, 60)], 2: []})
+    for _ in range(4):
+        sim.step({})
+    enc = extract_gen7_state(sim, 1, mirror_x=False, mirror_y=False)
+    tn = enc.tok.shape[0]
+    pc = len(enc.planet_ids)
+
+    with torch.inference_mode():
+        hc1, he1 = model.encode(
+            torch.from_numpy(enc.tok).unsqueeze(0),
+            torch.from_numpy(enc.coords).unsqueeze(0),
+            torch.from_numpy(enc.ftgt.astype(np.int64)).unsqueeze(0),
+            torch.from_numpy(enc.glob).unsqueeze(0),
+            torch.ones((1, tn), dtype=torch.bool),
+        )
+        al1, wl1, v1 = model.decode_target_and_value(
+            hc1, he1, torch.ones((1, tn), dtype=torch.bool), torch.ones((1, pc), dtype=torch.bool),
+            legal_target_mask=torch.from_numpy(enc.legal_targets).unsqueeze(0),
+        )
+
+        # Pad with 8 bogus masked-out tokens
+        pad = 8
+        tok_p = np.concatenate([enc.tok, np.full((pad, enc.tok.shape[1]), 99.0, dtype=np.float32)], axis=0)
+        coords_p = np.concatenate([enc.coords, np.full((pad, 2), 99.0, dtype=np.float32)], axis=0)
+        ftgt_p = np.concatenate([enc.ftgt, np.full((pad,), -1, dtype=np.int32)], axis=0)
+        tmask_p = np.array([True] * tn + [False] * pad, dtype=np.bool_)
+        hc2, he2 = model.encode(
+            torch.from_numpy(tok_p).unsqueeze(0),
+            torch.from_numpy(coords_p).unsqueeze(0),
+            torch.from_numpy(ftgt_p.astype(np.int64)).unsqueeze(0),
+            torch.from_numpy(enc.glob).unsqueeze(0),
+            torch.from_numpy(tmask_p).unsqueeze(0),
+        )
+        al2, wl2, v2 = model.decode_target_and_value(
+            hc2, he2, torch.from_numpy(tmask_p).unsqueeze(0), torch.ones((1, pc), dtype=torch.bool),
+            legal_target_mask=torch.from_numpy(enc.legal_targets).unsqueeze(0),
+        )
+    assert torch.allclose(hc1, hc2, atol=1e-4)
+    assert torch.allclose(al1, al2, atol=1e-4)
+    assert torch.allclose(wl1, wl2, atol=1e-4)
+    assert torch.allclose(v1, v2, atol=1e-4)
+
+    # 4. Vectorized compute_gen7_sel_extra_batch matches single-state compute_gen7_sel_extra with active fleets
+    with Gen7VecEnv(4, max_p=26, max_f=64, use_cpp=False) as venv:
+        venv.reset_all([make_env_spec(710 + i, is_s16=(i % 2 == 1)) for i in range(4)])
+        for _ in range(4):
+            obs = venv.extract_both_seats(trim_fleets=True)
+            venv.step_both_seats(
+                np.array([1, 1, 1, 1], dtype=np.int32), np.full(4, 9, dtype=np.int32), obs["sel_mask"][:4].astype(np.uint8),
+                obs["f_ids"][:4], obs["f_cnts"][:4],
+                np.array([2, 2, 2, 2], dtype=np.int32), np.full(4, 9, dtype=np.int32), obs["sel_mask"][4:].astype(np.uint8),
+                obs["f_ids"][4:], obs["f_cnts"][4:],
+            )
+        obs = venv.extract_both_seats(trim_fleets=True)
+        tslots = torch.tensor([3, 3, 3, 3, 4, 4, 4, 4], dtype=torch.long)
+        ex_b, leg_b = compute_gen7_sel_extra_batch(
+            tslots,
+            torch.from_numpy(obs["raw_x"]), torch.from_numpy(obs["raw_y"]), torch.from_numpy(obs["raw_ships"]),
+            torch.from_numpy(obs["raw_p_rad"]), torch.from_numpy(obs["raw_p_ships"]), torch.from_numpy(obs["raw_p_own_sign"]),
+            torch.from_numpy(obs["ftgt"].astype(np.int64)), torch.from_numpy(obs["sel_mask"]),
+            torch.from_numpy(obs["tok"][:, :, 28]), torch.from_numpy(obs["map_diag"]),
+            torch.from_numpy(obs["fleet_speed"]), max_p=26,
+        )
+        for i in range(4):
+            enc_s = extract_gen7_state(venv._py_sims[i], 1, mirror_x=bool(venv.mirror_x[i, 0]), mirror_y=bool(venv.mirror_y[i, 0]))
+            ex_s, leg_s = compute_gen7_sel_extra(enc_s, int(tslots[i].item()))
+            p_c, f_c = len(enc_s.planet_ids), len(enc_s.fleet_ids)
+            assert f_c > 0
+            assert np.allclose(ex_b[i, :p_c].numpy(), ex_s[:p_c], atol=1e-5)
+            assert np.allclose(ex_b[i, 26 : 26 + f_c].numpy(), ex_s[p_c : p_c + f_c], atol=1e-5)
+            assert np.array_equal(leg_b[i, :p_c].numpy(), leg_s[:p_c])
+            assert np.array_equal(leg_b[i, 26 : 26 + f_c].numpy(), leg_s[p_c : p_c + f_c])
+
+    # 5. Checkpoint fp16 save/load, pure & search agents, and gbots_client loading
+    ck = tmp_path / "gen7_unit.pt"
+    save_gen7_checkpoint(ck, model, opening_model=copy.deepcopy(model), fp16=True, meta={"tag": "unit"})
+    assert is_gen7_checkpoint(ck)
+    m_ld, o_ld, nr_ld, sw_t, meta_ld = load_gen7_bundle(ck, device="cpu")
+    assert o_ld is not None and nr_ld is None and sw_t == 10.0 and meta_ld["tag"] == "unit"
+
+    fn_pure = load_bot("gen7", checkpoint=str(ck))
+    fn_search = load_bot("gen7_search", checkpoint=str(ck))
+    for ords in (fn_pure(sim, 1), fn_search(sim, 1), GalconGen7SearchAgent(ck, search_start_t=0.0, conf_skip_prob=1.0).act(sim, 1)):
+        assert isinstance(ords, list)
+        for o in ords:
+            if isinstance(o, SendOrder):
+                assert o.src_id in sim.planets and sim.planets[o.src_id].owner == 1 and o.dst_id in sim.planets
+            elif isinstance(o, RedirOrder):
+                assert o.fleet_id in sim.fleets and sim.fleets[o.fleet_id].owner == 1
+
+
+def test_gen7_vec_env_lockstep_and_cpp_parity() -> None:
+    """Gen7VecEnv active compaction, PBRS antisymmetry, and C++ vs Python parity when C++ is compiled."""
+    import numpy as np
+
+    from galcon.fast_sim_cpp import HAS_FAST_SIM_CPP
+    from galcon.gen7_vec_env import Gen7VecEnv, gen7_potential, make_env_spec
+
+    specs = [make_env_spec(800 + i, is_s16=(i % 2 == 1), max_ticks=20) for i in range(4)]
+    with Gen7VecEnv(4, max_p=26, max_f=64, use_cpp=False) as e_py:
+        e_py.reset_all(specs)
+        # Antisymmetry of potential
+        for i in range(4):
+            p1 = gen7_potential(e_py._py_sims[i], 1)
+            p2 = gen7_potential(e_py._py_sims[i], 2)
+            assert abs(p1 + p2) < 1e-12
+
+        # Active subset extraction & stepping (only slots 1 and 3)
+        act = np.array([1, 3], dtype=np.int64)
+        obs = e_py.extract_both_seats(trim_fleets=True, active_indices=act)
+        assert obs["tok"].shape[0] == 4  # 2 active envs x 2 seats
+        res = e_py.step_both_seats(
+            np.array([1, 1], dtype=np.int32), np.array([9, 9], dtype=np.int32), obs["sel_mask"][:2].astype(np.uint8),
+            obs["f_ids"][:2], obs["f_cnts"][:2],
+            np.array([2, 2], dtype=np.int32), np.array([9, 9], dtype=np.int32), obs["sel_mask"][2:].astype(np.uint8),
+            obs["f_ids"][2:], obs["f_cnts"][2:],
+            active_indices=act,
+        )
+        assert res["tick"].tolist() == [1, 1]
+        assert e_py.tick.tolist() == [0, 1, 0, 1]
+
+    if HAS_FAST_SIM_CPP:
+        with Gen7VecEnv(4, max_p=26, max_f=64, n_threads=2, use_cpp=True) as e_cpp, Gen7VecEnv(
+            4, max_p=26, max_f=64, use_cpp=False
+        ) as e_py:
+            e_cpp.reset_all(specs)
+            e_py.reset_all(specs)
+            for _ in range(5):
+                oc = e_cpp.extract_both_seats(trim_fleets=True)
+                op = e_py.extract_both_seats(trim_fleets=True)
+                assert np.allclose(oc["tok"], op["tok"], atol=1e-4)
+                assert np.allclose(oc["glob"], op["glob"], atol=1e-5)
+                assert np.array_equal(oc["legal_tgt"], op["legal_tgt"])
+                assert np.array_equal(oc["sel_mask"], op["sel_mask"])
+                rc = e_cpp.step_both_seats(
+                    np.array([1, 1, 1, 1], dtype=np.int32), np.full(4, 9, dtype=np.int32), oc["sel_mask"][:4].astype(np.uint8),
+                    oc["f_ids"][:4], oc["f_cnts"][:4],
+                    np.array([2, 2, 2, 2], dtype=np.int32), np.full(4, 9, dtype=np.int32), oc["sel_mask"][4:].astype(np.uint8),
+                    oc["f_ids"][4:], oc["f_cnts"][4:],
+                )
+                rp = e_py.step_both_seats(
+                    np.array([1, 1, 1, 1], dtype=np.int32), np.full(4, 9, dtype=np.int32), op["sel_mask"][:4].astype(np.uint8),
+                    op["f_ids"][:4], op["f_cnts"][:4],
+                    np.array([2, 2, 2, 2], dtype=np.int32), np.full(4, 9, dtype=np.int32), op["sel_mask"][4:].astype(np.uint8),
+                    op["f_ids"][4:], op["f_cnts"][4:],
+                )
+                assert np.allclose(rc["phi_p1"], rp["phi_p1"], atol=1e-6)
+                assert np.array_equal(rc["done"], rp["done"])
+                assert np.array_equal(rc["winner"], rp["winner"])
+
+
+def test_gen7_pfsp_selfplay_opening_and_notebook(tmp_path) -> None:
+    """PFSPPool prioritization/pruning, end-to-end self-play + resume + opening specialist, dials & notebook syntax."""
+    import json
+    import random
+    from pathlib import Path
+    import torch
+
+    from galcon.gen7_model import build_galcon_gen7_transformer, load_gen7_bundle
+    from galcon.gen7_train import PFSPPool, train_opening_specialist, train_selfplay
+
+    # 1. PFSPPool prioritizes hard snapshots & preserves pinned milestones on prune
+    pool_dir = tmp_path / "pfsp_test"
+    pool = PFSPPool(pool_dir, max_pool_size=3, pfsp_power=2.0, min_weight=0.05)
+    m_tiny = build_galcon_gen7_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64)
+    e1 = pool.add_snapshot(m_tiny, iter_idx=1, pinned=True, tag="milestone")
+    e2 = pool.add_snapshot(m_tiny, iter_idx=2, pinned=False, tag="easy")
+    e3 = pool.add_snapshot(m_tiny, iter_idx=3, pinned=False, tag="hard")
+    pool.update_wr(e2["id"], 9, 0, 1)  # wr=0.90 (easy)
+    pool.update_wr(e3["id"], 1, 0, 9)  # wr=0.10 (hard)
+    rng = random.Random(123)
+    picks = [pool.sample_opponents(1, rng)[0]["id"] for _ in range(200)]
+    assert picks.count(e3["id"]) > 3 * picks.count(e2["id"])
+    # Adding 4th snapshot prunes an unpinned entry while preserving pinned e1
+    pool.add_snapshot(m_tiny, iter_idx=4, pinned=False, tag="latest")
+    assert len(pool) == 3 and any(e["id"] == e1["id"] for e in pool.entries)
+
+    # 2. End-to-end cold-start self-play -> resume -> opening specialist preserves opening_model
+    ldir = tmp_path / "league"
+    ckpt = tmp_path / "gen7_sp.pt"
+    train_selfplay(
+        out_path=ckpt,
+        league_dir=ldir,
+        d_model=32, n_heads=4, n_layers=1, dim_ff=64,
+        iters=2, n_envs=4, rollout_steps=25, ppo_epochs=2, batch_size=32,
+        snap_every_iters=1, anchor_episodes=0, device="cpu",
+    )
+    assert ckpt.is_file() and (ldir / "trainer_state.pt").is_file()
+    m1, o1, _, _, meta1 = load_gen7_bundle(ckpt)
+    assert o1 is None and int(meta1["total_games"]) == 8
+
+    # Resume seamlessly from league_dir/trainer_state.pt
+    train_selfplay(
+        out_path=ckpt,
+        league_dir=ldir,
+        d_model=32, n_heads=4, n_layers=1, dim_ff=64,
+        iters=1, n_envs=4, rollout_steps=25, ppo_epochs=1, batch_size=32,
+        snap_every_iters=1, anchor_episodes=0, device="cpu",
+    )
+    _, _, _, _, meta2 = load_gen7_bundle(ckpt)
+    assert int(meta2["iter"]) == 3 and int(meta2["total_games"]) == 12
+
+    # Stage 2 Opening Specialist trains opening_model and syncs trainer_state.pt
+    train_opening_specialist(
+        init_ckpt=ckpt,
+        out_path=ckpt,
+        league_dir=ldir,
+        iters=1, n_envs=4, ppo_epochs=1, batch_size=32, device="cpu",
+    )
+    _, o_after, _, _, _ = load_gen7_bundle(ckpt)
+    assert o_after is not None
+    st_after = torch.load(str(ldir / "trainer_state.pt"), map_location="cpu", weights_only=False)
+    assert st_after.get("opening_state_dict") is not None
+
+    # 3. Validate configs/colab_gen7_dials.json and compile every code cell in notebooks/train_gen7_colab.ipynb
+    repo_root = Path(__file__).resolve().parent.parent
+    dials = json.loads((repo_root / "configs" / "colab_gen7_dials.json").read_text(encoding="utf-8"))
+    for k in ("arch", "selfplay", "opening", "eval", "persistence"):
+        assert k in dials
+    nb = json.loads((repo_root / "notebooks" / "train_gen7_colab.ipynb").read_text(encoding="utf-8"))
+    code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
+    assert len(code_cells) >= 4
+    for cell in code_cells:
+        compile("".join(cell["source"]), f"gen7_nb:{cell.get('id')}", "exec")
+
+
+
 

@@ -27,6 +27,7 @@ import torch
 
 from galcon.gen6_model import GalconGen6Agent, extract_gen6_state, load_gen6_bundle
 from galcon.gen6_train import DEFAULT_ARENA_ROOT, _load_sparring_bot, _mp_context_for_workers
+from galcon.gen7_model import GalconGen7Agent, extract_gen7_state, is_gen7_checkpoint, load_gen7_bundle
 from galcon.sim import GalconSim, RedirOrder, SendOrder, generate_galcon_map
 
 PROBE_TICKS: Tuple[int, ...] = (10, 20, 30, 40, 60, 80)
@@ -35,7 +36,8 @@ PROBE_TICKS: Tuple[int, ...] = (10, 20, 30, 40, 60, 80)
 def _probe_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     torch.set_num_threads(1)
     arena_root = Path(task["arena_root"])
-    agent = GalconGen6Agent(task["ckpt_path"], device="cpu")
+    use_gen7 = is_gen7_checkpoint(task["ckpt_path"])
+    agent: Any = GalconGen7Agent(task["ckpt_path"], device="cpu") if use_gen7 else GalconGen6Agent(task["ckpt_path"], device="cpu")
     opp_spec = str(task["opp_spec"])
     opp = _load_sparring_bot(opp_spec, arena_root)
 
@@ -87,23 +89,36 @@ def _probe_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                 mfl = sum(f.ships for f in sim.fleets.values() if f.owner == seat)
                 efl = sum(f.ships for f in sim.fleets.values() if f.owner == opp_seat)
                 mx, my = agent._get_mirror(sim, seat)
-                enc = extract_gen6_state(sim, seat, mirror_x=mx, mirror_y=my)
-                # Evaluate probe WDL with main_model across all ticks (matches GalconGen6SearchAgent._value_model)
                 net = agent.main_model
-                with torch.inference_mode():
-                    h, ge = net.encode(
-                        torch.from_numpy(enc.tok).unsqueeze(0),
-                        torch.from_numpy(enc.coords).unsqueeze(0),
-                        torch.from_numpy(enc.ftgt.astype(np.int64)).unsqueeze(0),
-                        torch.from_numpy(enc.glob).unsqueeze(0),
-                        torch.ones((1, enc.tok.shape[0]), dtype=torch.bool),
-                    )
-                    vt = net.decode_value_only(
-                        h,
-                        ge,
-                        torch.ones((1, enc.tok.shape[0]), dtype=torch.bool),
-                    )
-                    val = float(vt[0].item())
+                if use_gen7:
+                    enc7 = extract_gen7_state(sim, seat, mirror_x=mx, mirror_y=my)
+                    with torch.inference_mode():
+                        hc, he = net.encode(
+                            torch.from_numpy(enc7.tok).unsqueeze(0),
+                            torch.from_numpy(enc7.coords).unsqueeze(0),
+                            torch.from_numpy(enc7.ftgt.astype(np.int64)).unsqueeze(0),
+                            torch.from_numpy(enc7.glob).unsqueeze(0),
+                            torch.ones((1, enc7.tok.shape[0]), dtype=torch.bool),
+                        )
+                        vt = net.decode_value_only(hc, he, torch.ones((1, enc7.tok.shape[0]), dtype=torch.bool))
+                        val = float(vt[0].item())
+                else:
+                    enc = extract_gen6_state(sim, seat, mirror_x=mx, mirror_y=my)
+                    # Evaluate probe WDL with main_model across all ticks (matches GalconGen6SearchAgent._value_model)
+                    with torch.inference_mode():
+                        h, ge = net.encode(
+                            torch.from_numpy(enc.tok).unsqueeze(0),
+                            torch.from_numpy(enc.coords).unsqueeze(0),
+                            torch.from_numpy(enc.ftgt.astype(np.int64)).unsqueeze(0),
+                            torch.from_numpy(enc.glob).unsqueeze(0),
+                            torch.ones((1, enc.tok.shape[0]), dtype=torch.bool),
+                        )
+                        vt = net.decode_value_only(
+                            h,
+                            ge,
+                            torch.ones((1, enc.tok.shape[0]), dtype=torch.bool),
+                        )
+                        val = float(vt[0].item())
                 snaps[t]["ship_d"].append(float(ms - es))
                 snaps[t]["prod_d"].append(float(mp - ep))
                 snaps[t]["pl_d"].append(float(mn - en))
@@ -554,7 +569,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     probe_seeds = int(args.probe_seeds) if int(args.probe_seeds) > 0 else int(diag_cfg.get("probe_seeds", 8))
     probe_opps = list(diag_cfg.get("probe_opponents", ["arena:wafflenn", "arena:waffleopt"]))
 
-    _, _, _, _, ckpt_meta = load_gen6_bundle(args.ckpt, device="cpu")
+    if is_gen7_checkpoint(args.ckpt):
+        _, _, _, _, ckpt_meta = load_gen7_bundle(args.ckpt, device="cpu")
+    else:
+        _, _, _, _, ckpt_meta = load_gen6_bundle(args.ckpt, device="cpu")
     rep_blob = json.loads(Path(args.reports_json).read_text()) if args.reports_json and Path(args.reports_json).is_file() else {}
     summary = rep_blob.get("summary", {})
     reports = rep_blob.get("reports", {})

@@ -49,14 +49,36 @@ Across 33 training and search waves (full wave-by-wave log, 3,976-game tables, a
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/AClaybrook/galcon/blob/main/notebooks/train_gen6_colab.ipynb)
 
-Gen 6.5 (`galcon/gen6_model.py`, `galcon/gen6_train.py`, `galcon/gen6_diagnostics.py`) scales the Joint Planet+Fleet relational self-attention transformer to **`L=5, D=192, H=6, ff=384` (`2.58M` params/net, stored compactly as `12.04 MB` fp16 at `checkpoints/galcon_gen6_pure.pt`)** with C99 reverse-Dijkstra multi-hop reachability, coordinated target-first `/SEND` + `/REDIR` decoding, dedicated opening + Redir-OFF specialist slots, and a lightweight `FastGalconCppSim` 1-ply value-guided lookahead wrapper (`gen6_search`).
+Gen 6.5 (`galcon/gen6_model.py`, `galcon/gen6_train.py`, `galcon/gen6_diagnostics.py`) scales the Joint Planet+Fleet relational self-attention transformer to **`L=5, D=192, H=6, ff=384` (`2.58M` params/net, stored compactly as `12.04 MB` fp16 at `checkpoints/galcon_gen6_pure.pt`)** with C99 reverse-Dijkstra multi-hop reachability, coordinated target-first `/SEND` + `/REDIR` decoding, dedicated opening + Redir-OFF specialist slots, and a redirect-aware `FastGalconCppSim` 1-ply value-guided lookahead wrapper (`gen6_search`).
 
-Held-out calibrated Elo benchmarks (`scripts/eval_arena_elo.py` vs. `esparano/galcon-bot-arena`, `seed_base=40000` / `50000`, Wave `v39`):
+Held-out calibrated Elo benchmarks (`scripts/eval_arena_elo.py` vs. `esparano/galcon-bot-arena`, `seed_base=40000` / `50000`, Wave `v44`):
 
 | Mode | `standard26` Redir-ON (320g avg) | `standard26` Redir-OFF (`40k`) | `standard16` Redir-ON (`40k`) | Latency (1-CPU) |
 |---|---:|---:|---:|---:|
-| **`gen6_pure`** (`checkpoints/galcon_gen6_pure.pt`, Wave `v39`) | **`1668.8`** *(Rank `#3–#4/14`: `1684.5` 40k / `1653.2` 50k; `29-11` vs `waffle`, `36-4` vs `counter`)* | **`1634.0 ± 72.7`** *(Rank `#3/14`, `14-6` vs `waffleopt`)* | **`1221.1 ± 43.2`** *(Rank `#6/26`, `12-4` vs `waffle`, `13-3` vs `counter`, `7-9` vs `hivemind`)* | `~11 ms/t` (`7.0 ms/t` Redir-OFF) |
-| **`gen6_search`** (`GalconGen6SearchAgent`, Wave `v39`) | **`1799.1`** *(Rank `#3/14` on both: **`1805.0`** 40k / **`1793.2`** 50k; `24-16` vs `waffleopt`, `32-8` vs `waffle`, `28-12` vs `sparkyn`, `39-1` vs `counter`, `7-33` vs `wafflenn`)* | — | — | `~39 ms/t` (`~17 ms/t` Xeon) |
+| **`gen6_pure`** (`checkpoints/galcon_gen6_pure.pt`, Wave `v44`) | **`1679.1`** *(Rank `#3/14`: `1683.2` 40k / `1674.9` 50k; `16-24` vs `waffleopt`, `29-11` vs `waffle`, `38-2` vs `counter`)* | **`1636.3 ± 72.7`** *(Rank `#3/14`, beats `wafflenn_main` & `waffleopt`)* | **`1214.0 ± 43.2`** *(Rank `#6/26`, `8-8` vs `waffleopt`, `13-3` vs `waffle`)* | `~11 ms/t` (`7.0 ms/t` Redir-OFF) |
+| **`gen6_search`** (`GalconGen6SearchAgent`, Wave `v44`) | **`1822.0`** *(Rank `#3/14` on both: **`1830.1`** 40k / **`1814.0`** 50k; `27-13` vs `waffleopt`, `34-6` vs `waffle`, `31-9` vs `sparkyn`, `38-2` vs `counter`, `40-0` vs `sparky`)* | — | — | `~39 ms/t` (`~17 ms/t` Xeon) |
+
+## Gen 7 (GPU-Batched PFSP Pure Self-Play League — Track A)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/AClaybrook/galcon/blob/main/notebooks/train_gen7_colab.ipynb)
+
+Gen 7 (`galcon/gen7_model.py`, `galcon/gen7_vec_env.py`, `galcon/gen7_train.py`, `configs/colab_gen7_dials.json`) breaks through the Gen 6.5 local optimum via pure self-play RL (zero neural opponent distillation):
+
+- **Dedicated `[CLS]` Global Token + Exact Physics Calibration:** Prepends a zero-distance `[CLS]` global token in self-attention (eliminating fleet-count dilution in `hold_head` / `pct_head` / WDL critic), calibrates swarm arrival spread (`_SWARM_SHAPE_K = 1.75`) and 1-tick relay hop overhead (`_HOP_OVERHEAD = 0.25`) to exact Galcon 2 physics, removes Gen 6's passive hold/redirect thresholds, and decodes actions with `MarginTarget` (hold iff `P(HOLD) >= 0.50`).
+- **20–50× Higher Throughput via Lockstep C++17 Batch Envs + GPU Inference:** Native multi-threaded C++17 `SimBatchPool` (`sim_extract_gen7_batch` + `sim_batch_step_gen7` in `galcon/sim_core.cpp`) steps `96–192` simultaneous games in lockstep while running a lean **`3L / D=128 / H=4 / ff=256` (`789K` params, `~1.6 MB` fp16)** backbone in large `bf16` CUDA batches for both learner and grouped PFSP snapshots.
+- **Un-leashed PFSP League + Cross-Session Persistence:** Mixes live self-play (both seats training), Prioritized Fictitious Self-Play (`p_k ~ (1 - wr_k)^2 + 0.05`) against a persistent 24-snapshot league pool, and algorithmic sparring anchors (`waffleopt`, `waffle`, `sparkyn`, `counter`, `hivemind`) with policy-invariant PBRS + Stage 2 full-LR opening specialist (`t < 10.0s`).
+
+```bash
+# Stage 1: GPU-Batched PFSP Pure Self-Play League (cold-start or auto-resumed from --league-dir)
+python3 -m galcon.gen7_train train_selfplay --out checkpoints/galcon_gen7_pure.pt --league-dir outputs/gen7_league --envs 192 --cpp-threads 24 --iters 40 --batch-size 1024 --anchor-episodes 32 --device auto
+
+# Stage 2: Dedicated Opening Specialist (t < 10.0s) at full LR with frozen main_model
+python3 -m galcon.gen7_train train_opening --init checkpoints/galcon_gen7_pure.pt --out checkpoints/galcon_gen7_pure.pt --league-dir outputs/gen7_league --envs 192 --cpp-threads 24 --iters 40 --device auto
+
+# Held-out calibrated Elo evaluation
+python3 scripts/eval_arena_elo.py --bot gen7 --checkpoint checkpoints/galcon_gen7_pure.pt --arena standard26 --seeds 10 --seed-base 40000 --workers 32
+python3 scripts/eval_arena_elo.py --bot gen7_search --checkpoint checkpoints/galcon_gen7_pure.pt --arena standard26 --seeds 10 --seed-base 40000 --workers 32
+```
 
 ### Moving to Google Colab for GPU Training
 
@@ -91,8 +113,9 @@ pytest -q tests/test_galcon.py       # full test suite
 
 ```bash
 # Play locally in your browser (zero extra deps — real 20Hz C++ multi-ship swarm physics + 60fps UI):
-python3 -m galcon.play --bot gen6_pure    # Gen 6.5 Pure neural (v39, 1668.8 arena Elo, ~11 ms/t)
-python3 -m galcon.play --bot gen6_search  # Gen 6.5 1-ply Search (v39, 1799.1 arena Elo, ~39 ms/t)
+python3 -m galcon.play --bot gen6_pure    # Gen 6.5 Pure neural (v44, 1679.1 arena Elo, ~11 ms/t)
+python3 -m galcon.play --bot gen6_search  # Gen 6.5 1-ply Search (v44, 1822.0 arena Elo, ~39 ms/t)
+python3 -m galcon.play --bot gen7_pure    # Gen 7 PFSP Self-Play Pure neural (~3-4 ms/t)
 python3 -m galcon.play --bot random       # Sandbox (~590 Elo, great for first games)
 python3 -m galcon.play --bot easy         # Macro heuristic (~1193 Elo, steady beginner bot)
 python3 -m galcon.play --bot medium       # Gen 3 Pure neural (~1513 Elo)

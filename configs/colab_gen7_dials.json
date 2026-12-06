@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "pause_after_block": false,
+  "max_hours": 2.9,
+  "max_blocks": 20,
+  "arch": {
+    "n_layers": 3,
+    "d_model": 128,
+    "n_heads": 4,
+    "dim_ff": 256
+  },
+  "selfplay": {
+    "iters_per_block_g4": 40,
+    "iters_per_block_l4": 25,
+    "envs_g4": 192,
+    "envs_l4": 96,
+    "rollout_steps": 240,
+    "cpp_threads_g4": 24,
+    "cpp_threads_l4": 10,
+    "ppo_epochs": 3,
+    "batch_size_g4": 1024,
+    "batch_size_l4": 512,
+    "lr": 0.00025,
+    "lr_end": 0.00006,
+    "ent_start": 0.008,
+    "ent_end": 0.002,
+    "clip_eps": 0.2,
+    "target_kl": 0.03,
+    "val_coef": 0.5,
+    "pbrs_coef": 0.25,
+    "temperature": 1.0,
+    "selfplay_frac": 0.45,
+    "pfsp_k_opps": 4,
+    "max_pool_size": 24,
+    "snap_every_iters": 10,
+    "s16_frac": 0.22,
+    "noredir_frac": 0.0,
+    "anchor_episodes_g4": 32,
+    "anchor_episodes_l4": 16,
+    "anchor_every_iters": 2
+  },
+  "opening": {
+    "enabled": true,
+    "min_pure_elo": 1650.0,
+    "every_n_blocks": 3,
+    "iters": 40,
+    "lr": 0.0002,
+    "ent_coef": 0.004
+  },
+  "eval": {
+    "seeds_26": 10,
+    "seeds_16": 8,
+    "eval_search_min_pure_elo": 1500.0,
+    "pr_min_pure_elo": 1500.0,
+    "pr_pure_margin": 10.0,
+    "probe_seeds": 8
+  },
+  "persistence": {
+    "push_state_branch": true,
+    "state_branch": "colab/gen7-state",
+    "max_state_snaps": 8,
+    "push_telemetry_branch": true
+  }
+}
