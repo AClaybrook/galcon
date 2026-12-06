@@ -1,9 +1,9 @@
 {
-  "updated_utc": "2026-12-06 02:18:52 UTC",
-  "tag": "gen6_v43",
-  "status": "WORK_UP",
+  "updated_utc": "2026-12-06 02:43:12 UTC",
+  "tag": "gen6_v44",
+  "status": "PR_OPEN",
   "workers": 12,
-  "elapsed_h": 1.347,
+  "elapsed_h": 1.753,
   "active_dials": {
     "schema_version": 1,
     "pause_after_wave": false,
@@ -121,10 +121,10 @@
       "episodes_g4": 128,
       "episodes_l4": 128,
       "ppo_epochs": 2,
-      "lr": 2e-05,
+      "lr": 1.7e-05,
       "open_lr_scale": 0.35,
       "open_lr_scale_even_only": false,
-      "kl_coef": 0.15,
+      "kl_coef": 0.2,
       "target_kl": 0.025,
       "max_kl": 0.12,
       "patience": 5,
@@ -236,6 +236,25 @@
       "search_26r_50k": 1806.9,
       "pure_26r_avg": 1696.85,
       "search_26r_avg": 1779.75
+    },
+    {
+      "wave": "v44",
+      "arch": "L5_D192",
+      "promoted": true,
+      "noop_skipped": false,
+      "pr_opened": true,
+      "pr": "https://github.com/AClaybrook/galcon/pull/43",
+      "eval_seed_base": 35500,
+      "init_greedy_eval": 0.4688,
+      "greedy_eval": 0.5521,
+      "pure_26r_40k": 1683.2,
+      "pure_26r_50k": 1674.9,
+      "pure_26nr_40k": 1636.3,
+      "pure_16r_40k": 1214.0,
+      "search_26r_40k": 1830.1,
+      "search_26r_50k": 1814.0,
+      "pure_26r_avg": 1679.0500000000002,
+      "search_26r_avg": 1822.05
     }
   ]
 }
