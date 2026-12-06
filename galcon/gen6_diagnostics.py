@@ -504,6 +504,8 @@ def format_diagnostics_markdown(
     probe: Dict[str, Any],
     steer: Dict[str, Any],
     active_dials: Dict[str, Any],
+    *,
+    show_dials: bool = True,
 ) -> str:
     """Format a compact diagnostic scorecard for Colab stdout, telemetry, and Draft PR descriptions."""
     flags = steer["flags"]
@@ -518,11 +520,16 @@ def format_diagnostics_markdown(
             f"`seed_gap(pure/search)={flags['pure_seed_gap']:.1f}/{flags['search_seed_gap']:.1f}`, "
             f"`stagnation={flags['stagnation_waves']}`"
         ),
-        "- **Auto-steer decisions:** " + " ; ".join(steer["reasons"]),
-        "",
-        "| Probe Opp | Record (Len) | Open Tempo (`hold` / `snd/t` / `rdr/t`) | Mid Tempo (`hold` / `snd/t` / `rdr/t`) | `t=20` prod | `t=40` prod (`val`) | `t=80` prod |",
-        "|---|---:|---|---|---:|---:|---:|",
     ]
+    if show_dials:
+        lines.append("- **Auto-steer decisions:** " + " ; ".join(steer["reasons"]))
+    lines.extend(
+        [
+            "",
+            "| Probe Opp | Record (Len) | Open Tempo (`hold` / `snd/t` / `rdr/t`) | Mid Tempo (`hold` / `snd/t` / `rdr/t`) | `t=20` prod | `t=40` prod (`val`) | `t=80` prod |",
+            "|---|---:|---|---|---:|---:|---:|",
+        ]
+    )
     for opp, d in probe.items():
         op_o = d["ours"]["open"]
         op_m = d["ours"]["mid"]
@@ -541,11 +548,12 @@ def format_diagnostics_markdown(
             f"{t80.get('prod_d', 0.0):+.0f} |"
         )
 
-    lines.append("")
-    lines.append(_fmt_dials_line("Active dials used this wave", active_dials))
-    next_d = steer.get("next_dials", active_dials)
-    if next_d != active_dials:
-        lines.append(_fmt_dials_line("Steered dials for next wave", next_d))
+    if show_dials:
+        lines.append("")
+        lines.append(_fmt_dials_line("Active dials used this wave", active_dials))
+        next_d = steer.get("next_dials", active_dials)
+        if next_d != active_dials:
+            lines.append(_fmt_dials_line("Steered dials for next wave", next_d))
     return "\n".join(lines)
 
 
@@ -569,7 +577,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     probe_seeds = int(args.probe_seeds) if int(args.probe_seeds) > 0 else int(diag_cfg.get("probe_seeds", 8))
     probe_opps = list(diag_cfg.get("probe_opponents", ["arena:wafflenn", "arena:waffleopt"]))
 
-    if is_gen7_checkpoint(args.ckpt):
+    use_gen7 = is_gen7_checkpoint(args.ckpt)
+    if use_gen7:
         _, _, _, _, ckpt_meta = load_gen7_bundle(args.ckpt, device="cpu")
     else:
         _, _, _, _, ckpt_meta = load_gen6_bundle(args.ckpt, device="cpu")
@@ -595,7 +604,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ckpt_meta=ckpt_meta,
         current_promoted=cur_prom,
     )
-    md = format_diagnostics_markdown(args.tag, probe, steer, base_dials)
+    md = format_diagnostics_markdown(args.tag, probe, steer, base_dials, show_dials=not use_gen7)
     print(md, flush=True)
 
     payload = {
