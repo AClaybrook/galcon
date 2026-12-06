@@ -5984,12 +5984,12 @@ def test_gen7_pfsp_selfplay_opening_and_notebook(tmp_path) -> None:
     m1, o1, _, _, meta1 = load_gen7_bundle(ckpt)
     assert o1 is None and int(meta1["total_games"]) == 8
 
-    # Resume seamlessly from league_dir/trainer_state.pt
+    # Resume seamlessly from league_dir/trainer_state.pt with smooth cross-block schedule
     train_selfplay(
         out_path=ckpt,
         league_dir=ldir,
         d_model=32, n_heads=4, n_layers=1, dim_ff=64,
-        iters=1, n_envs=4, rollout_steps=25, ppo_epochs=1, batch_size=32,
+        iters=1, schedule_total_iters=100, n_envs=4, rollout_steps=25, ppo_epochs=1, batch_size=32,
         snap_every_iters=1, anchor_episodes=0, device="cpu",
     )
     _, _, _, _, meta2 = load_gen7_bundle(ckpt)
