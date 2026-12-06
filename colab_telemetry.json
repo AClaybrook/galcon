@@ -1,9 +1,9 @@
 {
-  "updated_utc": "2026-12-06 02:00:05 UTC",
-  "tag": "gen6_v42",
-  "status": "rejected",
+  "updated_utc": "2026-12-06 02:18:52 UTC",
+  "tag": "gen6_v43",
+  "status": "WORK_UP",
   "workers": 12,
-  "elapsed_h": 1.034,
+  "elapsed_h": 1.347,
   "active_dials": {
     "schema_version": 1,
     "pause_after_wave": false,
@@ -217,6 +217,25 @@
       "search_26r_50k": 1785.5,
       "pure_26r_avg": 1688.7,
       "search_26r_avg": 1801.6
+    },
+    {
+      "wave": "v43",
+      "arch": "L5_D192",
+      "promoted": true,
+      "noop_skipped": false,
+      "pr_opened": false,
+      "pr": "",
+      "eval_seed_base": 35400,
+      "init_greedy_eval": 0.4948,
+      "greedy_eval": 0.5312,
+      "pure_26r_40k": 1708.7,
+      "pure_26r_50k": 1685.0,
+      "pure_26nr_40k": 1634.0,
+      "pure_16r_40k": 1207.1,
+      "search_26r_40k": 1752.6,
+      "search_26r_50k": 1806.9,
+      "pure_26r_avg": 1696.85,
+      "search_26r_avg": 1779.75
     }
   ]
 }
