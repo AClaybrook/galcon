@@ -6019,5 +6019,70 @@ def test_gen7_pfsp_selfplay_opening_and_notebook(tmp_path) -> None:
         compile("".join(cell["source"]), f"gen7_nb:{cell.get('id')}", "exec")
 
 
+def test_gen7_elite_anchors_and_lpt_packing(tmp_path):
+    """Verify Gen 7 high-tier sparring anchors (incl. own Gen 6 champions, zero wafflenn) and LPT worker packing."""
+    from galcon.gen7_train import (
+        _anchor_rollout_worker,
+        _pack_anchor_chunks,
+        _resolve_gen7_anchors,
+    )
+
+    repo_root = Path(__file__).resolve().parent.parent
+    fake_arena = tmp_path / "arena"
+    fake_arena.mkdir()
+
+    # 1. With arena + repo checkpoints/galcon_gen6_pure.pt -> all 6 elite anchors, strictly zero wafflenn
+    anchors = _resolve_gen7_anchors(fake_arena, repo_root=repo_root)
+    assert anchors == (
+        "arena:waffleopt",
+        "arena:waffle",
+        "arena:sparkyn",
+        "arena:hivemind",
+        "ours:gen6_pure",
+        "ours:gen6_search",
+    )
+    assert not any("wafflenn" in a.lower() for a in anchors)
+
+    # 2. Without checkpoints/galcon_gen6_pure.pt -> falls back gracefully to classic 4
+    empty_repo = tmp_path / "empty_repo"
+    empty_repo.mkdir()
+    assert _resolve_gen7_anchors(fake_arena, repo_root=empty_repo) == (
+        "arena:waffleopt",
+        "arena:waffle",
+        "arena:sparkyn",
+        "arena:hivemind",
+    )
+
+    # 3. LPT bin-packing keeps every slow boss (gen6_search / hivemind / gen6_pure) off shared workers on L4 (12w, 16ep)
+    ep_list = []
+    for pi in range(8):
+        opp = anchors[(5 * 7 + pi) % len(anchors)]
+        for seat in (1, 2):
+            ep_list.append({"seed": 1000 + pi, "seat": seat, "opp_spec": opp, "num_planets": 16 if pi % 5 == 0 else 26})
+    chunks = _pack_anchor_chunks(ep_list, num_workers=12)
+    assert len(chunks) == 12
+    assert sum(len(c) for c in chunks) == 16
+    for ch in chunks:
+        if any(ep["opp_spec"] == "ours:gen6_search" for ep in ch):
+            assert len(ch) == 1, f"gen6_search should get a dedicated 1-game worker, got {ch}"
+
+    # 4. End-to-end anchor worker smoke against both ours:gen6_pure and ours:gen6_search on 16p & 26p Redir-ON maps
+    g7_ckpt = repo_root / "checkpoints" / "galcon_gen7_pure.pt"
+    if g7_ckpt.is_file() and (repo_root / "checkpoints" / "galcon_gen6_pure.pt").is_file():
+        tr, st = _anchor_rollout_worker(
+            {
+                "ckpt_path": str(g7_ckpt),
+                "arena_root": str(fake_arena),
+                "episodes": [
+                    {"seed": 92001, "seat": 1, "opp_spec": "ours:gen6_pure", "num_planets": 16, "width": 480.0, "height": 320.0, "max_ticks": 6, "allow_redirect": True},
+                    {"seed": 92002, "seat": 2, "opp_spec": "ours:gen6_search", "num_planets": 26, "width": 618.0, "height": 412.0, "max_ticks": 12, "allow_redirect": True},
+                ],
+            }
+        )
+        assert st["games"] == 2
+        assert len(tr) >= 8
+
+
+
 
 
