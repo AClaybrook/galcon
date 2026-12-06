@@ -1,9 +1,9 @@
 {
-  "updated_utc": "2026-12-06 01:23:04 UTC",
-  "tag": "gen6_v40",
-  "status": "rejected",
+  "updated_utc": "2026-12-06 01:41:22 UTC",
+  "tag": "gen6_v41",
+  "status": "PR_OPEN",
   "workers": 12,
-  "elapsed_h": 0.417,
+  "elapsed_h": 0.722,
   "active_dials": {
     "schema_version": 1,
     "pause_after_wave": false,
@@ -56,7 +56,7 @@
       "rotate_eval_seeds": true,
       "eval_seed_stride": 100,
       "eval_seed_slots": 40,
-      "opponents": "waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn",
+      "opponents": "waffleopt,waffleopt,waffleopt,waffle,sparkyn,counter,hivemind,wafflenn",
       "noredir_every_n_waves": 4
     },
     "gate": {
@@ -179,6 +179,25 @@
       "search_26r_50k": 1804.8,
       "pure_26r_avg": 1665.15,
       "search_26r_avg": 1793.4
+    },
+    {
+      "wave": "v41",
+      "arch": "L5_D192",
+      "promoted": true,
+      "noop_skipped": false,
+      "pr_opened": true,
+      "pr": "https://github.com/AClaybrook/galcon/pull/42",
+      "eval_seed_base": 35200,
+      "init_greedy_eval": 0.4792,
+      "greedy_eval": 0.5677,
+      "pure_26r_40k": 1708.4,
+      "pure_26r_50k": 1668.8,
+      "pure_26nr_40k": 1634.0,
+      "pure_16r_40k": 1183.7,
+      "search_26r_40k": 1799.7,
+      "search_26r_50k": 1813.2,
+      "pure_26r_avg": 1688.6,
+      "search_26r_avg": 1806.45
     }
   ]
 }
