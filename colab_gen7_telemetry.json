@@ -1,7 +1,7 @@
 {
-  "updated_utc": "2026-12-06 23:04:55 UTC",
-  "tag": "gen7_b22",
-  "status": "PR_OPEN",
+  "updated_utc": "2026-12-06 23:22:33 UTC",
+  "tag": "gen7_b23",
+  "status": "CHECKPOINT",
   "history": [
     {
       "tag": "gen7_b1",
@@ -258,6 +258,19 @@
       "search_26r_50k": 1641.3,
       "pure_26r_avg": 1597.35,
       "search_26r_avg": 1601.9
+    },
+    {
+      "tag": "gen7_b23",
+      "total_games": 66016,
+      "status": "CHECKPOINT",
+      "pr": "",
+      "pure_26r_40k": 1411.7,
+      "pure_26r_50k": 1627.3,
+      "pure_16r_40k": 1107.1,
+      "search_26r_40k": 1475.1,
+      "search_26r_50k": 1697.6,
+      "pure_26r_avg": 1519.5,
+      "search_26r_avg": 1586.35
     }
   ]
 }
