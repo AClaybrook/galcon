@@ -12,8 +12,9 @@
   "selfplay": {
     "iters_per_block_g4": 40,
     "iters_per_block_l4": 25,
+    "schedule_total_iters": 1000,
     "envs_g4": 192,
-    "envs_l4": 96,
+    "envs_l4": 128,
     "rollout_steps": 240,
     "cpp_threads_g4": 24,
     "cpp_threads_l4": 10,
