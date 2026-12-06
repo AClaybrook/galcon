@@ -34,7 +34,7 @@
     "pfsp_k_opps": 4,
     "max_pool_size": 24,
     "snap_every_iters": 10,
-    "s16_frac": 0.22,
+    "s16_frac": 0.28,
     "noredir_frac": 0.0,
     "anchor_episodes_g4": 32,
     "anchor_episodes_l4": 16,

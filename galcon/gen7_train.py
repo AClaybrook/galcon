@@ -763,7 +763,6 @@ def _ppo_update_gen7(
     for idx, s in enumerate(samples):
         s["adv"] = float(centered[idx] / adv_std)
 
-    lengths = np.array([int(s["p_cnt"]) + int(s["f_cnt"]) for s in samples], dtype=np.int32)
     all_idx = list(range(len(samples)))
     eff_bs = min(int(batch_size), max(32, len(samples) // 4))
     rng = random.Random(len(samples) * 31 + 7)
@@ -777,7 +776,11 @@ def _ppo_update_gen7(
     for _ in range(max(1, int(ppo_epochs))):
         ep_kl_sum = 0.0
         ep_b = 0
-        batches = _make_length_bucketed_batches(all_idx, lengths, eff_bs, rng)
+        # Pure i.i.d. minibatch shuffling ensures every Adam step mixes s16/s26 and early/late
+        # game states (avoiding correlated length-bucket oscillation across map sizes).
+        idxs = list(all_idx)
+        rng.shuffle(idxs)
+        batches = [idxs[b : b + eff_bs] for b in range(0, len(idxs), eff_bs)]
         for b_idxs in batches:
             if len(b_idxs) < 4:
                 continue
@@ -884,7 +887,12 @@ def _ppo_update_gen7(
             n_b += 1
             ep_b += 1
 
-        if float(target_kl) > 0.0 and ep_b > 0 and (ep_kl_sum / ep_b) > 1.5 * float(target_kl):
+            # Mid-epoch KL guard prevents multi-minibatch overshoot when policy entropy tightens
+            if float(target_kl) > 0.0 and ep_b >= 4 and (ep_kl_sum / ep_b) > 1.5 * float(target_kl):
+                stopped_early = True
+                break
+
+        if stopped_early or (float(target_kl) > 0.0 and ep_b > 0 and (ep_kl_sum / ep_b) > 1.5 * float(target_kl)):
             stopped_early = True
             break
 
