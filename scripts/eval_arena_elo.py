@@ -34,7 +34,7 @@ ARENA_CONFIGS: Dict[str, Dict[str, Any]] = {
         "max_ticks": 240,
         "ladder_redir": "ladders/g2_618x412_26p_sym_ns0-45_np15-100_t240_redir.json",
         "ladder_noredir": "ladders/g2_618x412_26p_sym_ns0-45_np15-100_t240_noredir.json",
-        "default_opps_redir": ["wafflenn", "wafflenn_main", "waffleopt", "waffle", "sparkyn", "counter", "sparky", "expand"],
+        "default_opps_redir": ["wafflenn_im5", "wafflenn", "wafflenn_main", "waffleopt", "waffle", "sparkyn", "counter", "sparky"],
         "default_opps_noredir": ["wafflenn", "sparkyn", "wafflenn_main", "waffleopt", "waffle", "sparky", "counter"],
     },
     "standard16": {
@@ -45,7 +45,7 @@ ARENA_CONFIGS: Dict[str, Dict[str, Any]] = {
         "max_ticks": 240,
         "ladder_redir": "ladders/g2_480x320_16p_sym_ns0-45_np15-100_t240_redir.json",
         "ladder_noredir": "ladders/g2_480x320_16p_sym_ns0-45_np15-100_t240_noredir.json",
-        "default_opps_redir": ["wafflenn", "wafflenn_main", "hivemind", "waffleopt", "waffle", "sparkyn", "sparky", "counter"],
+        "default_opps_redir": ["wafflenn_im5", "wafflenn", "wafflenn_main", "hivemind", "waffleopt", "waffle", "sparkyn", "sparky"],
         "default_opps_noredir": ["hivemind", "wafflenn", "sparkyn", "waffle", "waffleopt", "wafflenn_main", "sparky", "counter"],
     },
 }
@@ -308,7 +308,13 @@ def evaluate_bot_on_arena(
     raw = json.loads(ladder_path.read_text(encoding="utf-8"))
     ladder = EloLadder.from_dict(raw["ladder"])
 
-    opp_list = list(opponents) if opponents else list(cfg["default_opps_redir" if allow_redirect else "default_opps_noredir"])
+    if opponents:
+        opp_list = list(opponents)
+    else:
+        raw_opps = list(cfg["default_opps_redir" if allow_redirect else "default_opps_noredir"])
+        # Filter default roster against the active arena ladder so newer held-out anchors
+        # (e.g. wafflenn_im5) auto-enable on up-to-date arena checkouts without breaking older ones.
+        opp_list = [op for op in raw_opps if _map_ladder_player_id(ladder, op, allow_redirect) is not None]
     cand_id = label or (f"ours:{bot}" if not checkpoint else f"ours:{bot}({Path(checkpoint).stem})")
     seed_list = list(range(int(seed_base), int(seed_base) + int(seeds)))
 

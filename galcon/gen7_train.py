@@ -71,10 +71,8 @@ GEN7_ALGORITHMIC_ANCHORS: Tuple[str, ...] = (
     "arena:waffleopt",
     "arena:waffle",
     "arena:sparkyn",
-    "arena:counter",
     "arena:hivemind",
-    "arena:sparky",
-    "arena:expand",
+    "arena:counter",
 )
 
 
