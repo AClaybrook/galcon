@@ -1,0 +1,18 @@
+{
+  "updated_utc": "2026-12-06 11:42:08 UTC",
+  "tag": "gen7_b1",
+  "status": "NEW_BEST",
+  "history": [
+    {
+      "tag": "gen7_b1",
+      "total_games": 2592,
+      "status": "NEW_BEST",
+      "pr": "",
+      "pure_26r_40k": 1175.5,
+      "pure_26r_50k": 1100.2,
+      "pure_16r_40k": 845.0,
+      "pure_26r_avg": 1137.85,
+      "search_26r_avg": 0.0
+    }
+  ]
+}
