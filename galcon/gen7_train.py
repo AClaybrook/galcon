@@ -2695,7 +2695,7 @@ def train_selfplay(
                                         "num_planets": 16 if is_s16 else 26,
                                         "width": 480.0 if is_s16 else 618.0,
                                         "height": 320.0 if is_s16 else 412.0,
-                                        "max_ticks": 240,
+                                        "max_ticks": min(240, max(16, int(rollout_steps))),
                                         "allow_redirect": True,
                                     }
                                 )

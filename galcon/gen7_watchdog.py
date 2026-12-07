@@ -226,7 +226,9 @@ def evaluate_policy_and_value_health(
         return {
             "n_states": 0, "val_mse": 0.0, "val_sign_acc": 0.0, "val_bias": 0.0,
             "p_hold_open": 0.0, "p_hold_mid": 0.0, "margin_hold_rate": 0.0,
-            "hold_lp_mean": 0.0, "hold_lp_min": 0.0, "ent_act_open": 0.0, "ent_act_mid": 0.0,
+            "hold_lp_mean": 0.0, "hold_lp_min": 0.0,
+            "hold_lp_mid_med": 0.0, "hold_lp_mid_p10": 0.0, "hold_lp_mid_min": 0.0,
+            "ent_act_open": 0.0, "ent_act_mid": 0.0,
         }
 
     dev = torch.device(device)
@@ -259,6 +261,7 @@ def evaluate_policy_and_value_health(
 
     is_open = tape["is_open"].astype(np.bool_)
     is_mid = ~is_open
+    hlp_mid = hold_lp[is_mid] if np.any(is_mid) else hold_lp
     return {
         "n_states": n,
         "val_mse": round(val_mse, 4),
@@ -269,6 +272,9 @@ def evaluate_policy_and_value_health(
         "margin_hold_rate": round(float(np.mean(margin_act == 0)), 4),
         "hold_lp_mean": round(float(np.mean(hold_lp)), 3),
         "hold_lp_min": round(float(np.min(hold_lp)), 3),
+        "hold_lp_mid_med": round(float(np.median(hlp_mid)), 3),
+        "hold_lp_mid_p10": round(float(np.percentile(hlp_mid, 10)), 3),
+        "hold_lp_mid_min": round(float(np.min(hlp_mid)), 3),
         "ent_act_open": round(float(np.mean(ent_act[is_open])) if np.any(is_open) else float(np.mean(ent_act)), 3),
         "ent_act_mid": round(float(np.mean(ent_act[is_mid])) if np.any(is_mid) else float(np.mean(ent_act)), 3),
     }
@@ -436,8 +442,10 @@ def run_gen7_flight_recorder(
     if freeze["tick0_deadlocks"] > 0:
         red_flags.append(f"tick0_deadlock ({freeze['tick0_deadlocks']}/{freeze['n_seeds']} frozen: {freeze['deadlock_seeds']})")
     if pv["n_states"] > 0:
-        if pv["p_hold_mid"] < 0.02 or pv["hold_lp_min"] < -7.5:
-            red_flags.append(f"hold_head_collapsed (p_hold_mid={pv['p_hold_mid']:.3f}, hold_lp_min={pv['hold_lp_min']:.2f})")
+        if pv["p_hold_mid"] < 0.03 or pv["hold_lp_mid_med"] < -5.5:
+            red_flags.append(
+                f"hold_head_collapsed (p_hold_mid={pv['p_hold_mid']:.3f}, hold_lp_mid_med={pv['hold_lp_mid_med']:.2f})"
+            )
         if pv["ent_act_mid"] > 2.25:
             red_flags.append(f"entropy_explosion (ent_act_mid={pv['ent_act_mid']:.2f})")
         if pv["val_sign_acc"] < 0.78:
@@ -500,7 +508,7 @@ def run_gen7_flight_recorder(
             f"`val_mse={pv['val_mse']:.3f}` | `sign_acc={pv['val_sign_acc']*100:.1f}%` | "
             f"`P(HOLD) open/mid={pv['p_hold_open']*100:.1f}%/{pv['p_hold_mid']*100:.1f}%` | "
             f"`MarginTarget={pv['margin_hold_rate']*100:.1f}%` | "
-            f"`hold_lp={pv['hold_lp_mean']:.2f} (min {pv['hold_lp_min']:.2f})` | "
+            f"`hold_lp_mid={pv['hold_lp_mid_med']:.2f} med (p10 {pv['hold_lp_mid_p10']:.2f}, mean {pv['hold_lp_mean']:.2f})` | "
             f"`ent_act open/mid={pv['ent_act_open']:.2f}/{pv['ent_act_mid']:.2f}`"
         ),
     ]

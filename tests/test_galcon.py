@@ -6401,7 +6401,14 @@ def test_gen75_bucketed_ppo_parity_async_anchors_and_watchdog(tmp_path) -> None:
     import numpy as np
     import torch
 
-    from galcon.gen7_model import GEN7_GLOB_DIM, GEN7_SEL_EXTRA_DIM, GEN7_TOKEN_DIM, build_galcon_gen7_transformer
+    from galcon.gen7_model import (
+        GEN7_GLOB_DIM,
+        GEN7_SEL_EXTRA_DIM,
+        GEN7_TOKEN_DIM,
+        build_galcon_gen7_transformer,
+        load_gen7_bundle,
+        save_gen7_checkpoint,
+    )
     from galcon.gen7_train import (
         _build_gpu_length_buckets,
         _pack_dict_transitions_to_buffer,
@@ -6527,8 +6534,41 @@ def test_gen75_bucketed_ppo_parity_async_anchors_and_watchdog(tmp_path) -> None:
     assert rep["freeze"]["tick0_deadlocks"] == 0
     assert rep["plateau_detected"] is True
     assert rep["policy_value"]["n_states"] >= 1
+    assert "hold_lp_mid_med" in rep["policy_value"] and "hold_lp_mid_p10" in rep["policy_value"]
     assert np.isfinite(rep["policy_value"]["val_mse"])
     assert "Live Flight Recorder" in rep["markdown"]
+
+    # Watchdog must NOT falsely flag hold_head_collapsed due to opening-only low hold_lp
+    # when midgame P(HOLD) and hold_lp_mid_p10 are healthy, and MUST flag true midgame collapse.
+    m_hlth, _, _, _, m_meta = load_gen7_bundle(ckpt_use, device="cpu")
+    with torch.no_grad():
+        m_hlth.hold_head[-1].bias.add_(2.0)
+    ck_hlth = tmp_path / "g7_healthy_hold.pt"
+    save_gen7_checkpoint(ck_hlth, m_hlth, meta=m_meta)
+    rep_hlth = run_gen7_flight_recorder(
+        ck_hlth,
+        tape_path=tape_p,
+        arena_root=tmp_path / "no_arena",
+        freeze_seeds=(40003,),
+        tape_seeds=(60000,),
+        workers=1,
+    )
+    assert not any("hold_head_collapsed" in f for f in rep_hlth["red_flags"]), rep_hlth["red_flags"]
+
+    m_col, _, _, _, _ = load_gen7_bundle(ckpt_use, device="cpu")
+    with torch.no_grad():
+        m_col.hold_head[-1].bias.add_(-8.0)
+    ck_col = tmp_path / "g7_collapsed_hold.pt"
+    save_gen7_checkpoint(ck_col, m_col, meta=m_meta)
+    rep_col = run_gen7_flight_recorder(
+        ck_col,
+        tape_path=tape_p,
+        arena_root=tmp_path / "no_arena",
+        freeze_seeds=(40003,),
+        tape_seeds=(60000,),
+        workers=1,
+    )
+    assert any("hold_head_collapsed" in f for f in rep_col["red_flags"]), rep_col["red_flags"]
 
     # Verify cached probe tape reloads cleanly and fast A/B sweeper ranks variants
     ab_rows = run_live_ab_sweep(
