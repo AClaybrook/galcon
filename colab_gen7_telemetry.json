@@ -1,19 +1,8 @@
 {
-  "updated_utc": "2026-12-07 06:52:28 UTC",
-  "tag": "gen7_b43",
+  "updated_utc": "2026-12-07 07:04:50 UTC",
+  "tag": "gen7_b44",
   "status": "CHECKPOINT",
   "history": [
-    {
-      "tag": "gen7_b4",
-      "total_games": 10368,
-      "status": "CHECKPOINT",
-      "pr": "",
-      "pure_26r_40k": 1183.7,
-      "pure_26r_50k": 1318.8,
-      "pure_16r_40k": 1082.1,
-      "pure_26r_avg": 1251.25,
-      "search_26r_avg": 0.0
-    },
     {
       "tag": "gen7_b5",
       "total_games": 12960,
@@ -498,6 +487,19 @@
       "search_26r_50k": 1806.8,
       "pure_26r_avg": 1618.65,
       "search_26r_avg": 1681.05
+    },
+    {
+      "tag": "gen7_b44",
+      "total_games": 240736,
+      "status": "CHECKPOINT",
+      "pr": "",
+      "pure_26r_40k": 1677.2,
+      "pure_26r_50k": 1679.4,
+      "pure_16r_40k": 1350.0,
+      "search_26r_40k": 1697.0,
+      "search_26r_50k": 1815.8,
+      "pure_26r_avg": 1678.3000000000002,
+      "search_26r_avg": 1756.4
     }
   ]
 }
