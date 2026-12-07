@@ -157,6 +157,7 @@ def run_preflight(*, cores: int = 2) -> int:
             "--ent-end", str(sp["ent_end"]),
             "--sel-ent-weight", str(sp["sel_ent_weight"]),
             "--pct-ent-weight", str(sp["pct_ent_weight"]),
+            "--logit-reg-coef", str(sp.get("logit_reg_coef", 1e-4)),
             "--aux-own-coef", str(sp["aux_own_coef"]),
             "--aux-prod-coef", str(sp["aux_prod_coef"]),
             "--aux-warmup-iters", str(sp["aux_warmup_iters"]),

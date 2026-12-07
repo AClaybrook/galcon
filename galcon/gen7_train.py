@@ -157,7 +157,7 @@ _DEFAULT_MACHINE_TIERS: Dict[str, Dict[str, Any]] = {
         "ppo_epochs": 3,
         "iters_per_block": 35,
         "anchor_episodes": 16,
-        "anchor_every": 3,
+        "anchor_every": 2,
         "max_cpp_threads": 8,
         "max_anchor_workers": 6,
         "max_eval_workers": 12,
@@ -168,8 +168,8 @@ _DEFAULT_MACHINE_TIERS: Dict[str, Dict[str, Any]] = {
         "batch_size": 1536,
         "ppo_epochs": 3,
         "iters_per_block": 45,
-        "anchor_episodes": 16,
-        "anchor_every": 3,
+        "anchor_episodes": 20,
+        "anchor_every": 2,
         "max_cpp_threads": 8,
         "max_anchor_workers": 6,
         "max_eval_workers": 12,
@@ -180,8 +180,8 @@ _DEFAULT_MACHINE_TIERS: Dict[str, Dict[str, Any]] = {
         "batch_size": 1536,
         "ppo_epochs": 3,
         "iters_per_block": 50,
-        "anchor_episodes": 20,
-        "anchor_every": 3,
+        "anchor_episodes": 24,
+        "anchor_every": 2,
         "max_cpp_threads": 16,
         "max_anchor_workers": 10,
         "max_eval_workers": 20,
@@ -192,8 +192,8 @@ _DEFAULT_MACHINE_TIERS: Dict[str, Dict[str, Any]] = {
         "batch_size": 2048,
         "ppo_epochs": 3,
         "iters_per_block": 50,
-        "anchor_episodes": 24,
-        "anchor_every": 3,
+        "anchor_episodes": 28,
+        "anchor_every": 2,
         "max_cpp_threads": 20,
         "max_anchor_workers": 14,
         "max_eval_workers": 24,
@@ -205,7 +205,7 @@ _DEFAULT_MACHINE_TIERS: Dict[str, Dict[str, Any]] = {
         "ppo_epochs": 2,
         "iters_per_block": 55,
         "anchor_episodes": 32,
-        "anchor_every": 4,
+        "anchor_every": 2,
         "max_cpp_threads": 32,
         "max_anchor_workers": 20,
         "max_eval_workers": 32,
@@ -1542,8 +1542,9 @@ def _ppo_update_gen7(
     clip_eps: float = 0.20,
     ent_coef: float = 0.0012,
     val_coef: float = 0.50,
-    sel_ent_weight: float = 0.15,
-    pct_ent_weight: float = 0.10,
+    sel_ent_weight: float = 0.03,
+    pct_ent_weight: float = 0.03,
+    logit_reg_coef: float = 1e-4,
     aux_own_coef: float = 0.15,
     aux_prod_coef: float = 0.05,
     aux_detach_trunk: bool = False,
@@ -1811,11 +1812,25 @@ def _ppo_update_gen7(
                                 b_aux_prod[b_aux_valid],
                             )
 
+                # Soft logit-saturation guard: zero effect for |z| <= 12, gently pulls extreme
+                # dead-zone logits (e.g. legacy -136 hold_head weights) back into a live gradient regime.
+                loss_logit_reg = zero
+                if float(logit_reg_coef) > 0.0:
+                    valid_tgt = b_planet_mask[pm] & b_legal_tgt[pm]
+                    valid_act = torch.cat(
+                        [torch.ones((valid_tgt.shape[0], 1), dtype=torch.bool, device=dev), valid_tgt],
+                        dim=1,
+                    )
+                    safe_act = torch.where(valid_act, act_logits[pm], zero)
+                    excess = F.relu(safe_act.abs() - 12.0).pow(2)
+                    loss_logit_reg = excess.sum() / valid_act.float().sum().clamp(min=1.0)
+
                 loss = (
                     loss_pol
                     + float(val_coef) * loss_val
                     + float(aux_own_coef) * loss_aux_own
                     + float(aux_prod_coef) * loss_aux_prod
+                    + float(logit_reg_coef) * loss_logit_reg
                     - float(ent_coef) * ent_tot
                 )
 
@@ -2472,8 +2487,9 @@ def train_selfplay(
     lr_end: float = 1.5e-5,
     ent_coef_start: float = 0.0012,
     ent_coef_end: float = 0.0003,
-    sel_ent_weight: float = 0.15,
-    pct_ent_weight: float = 0.10,
+    sel_ent_weight: float = 0.03,
+    pct_ent_weight: float = 0.03,
+    logit_reg_coef: float = 1e-4,
     aux_own_coef: float = 0.15,
     aux_prod_coef: float = 0.05,
     aux_warmup_iters: int = 5,
@@ -2777,6 +2793,7 @@ def train_selfplay(
                             val_coef=val_coef,
                             sel_ent_weight=sel_ent_weight,
                             pct_ent_weight=pct_ent_weight,
+                            logit_reg_coef=logit_reg_coef,
                             aux_own_coef=aux_own_coef,
                             aux_prod_coef=aux_prod_coef,
                             aux_detach_trunk=(aux_warmup_rem > 0),
@@ -3226,8 +3243,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sp.add_argument("--lr-end", type=float, default=1.5e-5)
     sp.add_argument("--ent-start", type=float, default=0.0012)
     sp.add_argument("--ent-end", type=float, default=0.0003)
-    sp.add_argument("--sel-ent-weight", type=float, default=0.15)
-    sp.add_argument("--pct-ent-weight", type=float, default=0.10)
+    sp.add_argument("--sel-ent-weight", type=float, default=0.03)
+    sp.add_argument("--pct-ent-weight", type=float, default=0.03)
+    sp.add_argument("--logit-reg-coef", type=float, default=1e-4)
     sp.add_argument("--aux-own-coef", type=float, default=0.15)
     sp.add_argument("--aux-prod-coef", type=float, default=0.05)
     sp.add_argument("--aux-warmup-iters", type=int, default=5)
@@ -3304,6 +3322,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ent_coef_end=args.ent_end,
             sel_ent_weight=args.sel_ent_weight,
             pct_ent_weight=args.pct_ent_weight,
+            logit_reg_coef=args.logit_reg_coef,
             aux_own_coef=args.aux_own_coef,
             aux_prod_coef=args.aux_prod_coef,
             aux_warmup_iters=args.aux_warmup_iters,

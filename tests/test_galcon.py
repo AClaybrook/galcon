@@ -6482,6 +6482,29 @@ def test_gen75_bucketed_ppo_parity_async_anchors_and_watchdog(tmp_path) -> None:
     assert upd_bad["nan_skips"] >= 1
     assert torch.equal(model.hold_head[-1].weight.detach(), w_before)
 
+    # 2b. Soft logit-saturation guard pulls extreme |z| > 12 dead-zone hold logits smoothly toward [-12, 12]
+    m_sat = build_galcon_gen7_transformer(d_model=32, n_heads=4, n_layers=2, dim_ff=64)
+    with torch.no_grad():
+        m_sat.hold_head[-1].bias.fill_(-40.0)
+    b_before = float(m_sat.hold_head[-1].bias.item())
+    opt_sat = torch.optim.AdamW(m_sat.parameters(), lr=5e-2)
+    _ppo_update_gen7(
+        m_sat,
+        opt_sat,
+        buf,
+        ppo_epochs=2,
+        batch_size=16,
+        ent_coef=0.0,
+        val_coef=0.0,
+        aux_own_coef=0.0,
+        aux_prod_coef=0.0,
+        logit_reg_coef=1e-2,
+        target_kl=0.0,
+        device=torch.device("cpu"),
+    )
+    b_after = float(m_sat.hold_head[-1].bias.item())
+    assert np.isfinite(b_after) and abs(b_after) < abs(b_before), f"Expected logit_reg to shrink extreme -40 bias: {b_before} -> {b_after}"
+
     # 3. Async overlapped anchor smoke + --torch-compile safe fallback on CPU
     ck_async = tmp_path / "async_g75.pt"
     train_selfplay(
