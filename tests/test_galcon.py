@@ -6048,22 +6048,25 @@ def test_gen7_elite_anchors_and_lpt_packing(tmp_path):
     anchors = _resolve_gen7_anchors(fake_arena, repo_root=repo_root)
     assert anchors == (
         "arena:waffleopt",
+        "arena:waffleopt",
         "arena:waffle",
-        "arena:sparkyn",
         "arena:hivemind",
+        "arena:sparkyn",
         "ours:gen6_pure",
+        "ours:gen6_search",
         "ours:gen6_search",
     )
     assert not any("wafflenn" in a.lower() for a in anchors)
 
-    # 2. Without checkpoints/galcon_gen6_pure.pt -> falls back gracefully to classic 4
+    # 2. Without checkpoints/galcon_gen6_pure.pt -> falls back gracefully to classic 5-slot weighted pool
     empty_repo = tmp_path / "empty_repo"
     empty_repo.mkdir()
     assert _resolve_gen7_anchors(fake_arena, repo_root=empty_repo) == (
         "arena:waffleopt",
+        "arena:waffleopt",
         "arena:waffle",
-        "arena:sparkyn",
         "arena:hivemind",
+        "arena:sparkyn",
     )
 
     # 3. LPT bin-packing keeps every slow boss (gen6_search / hivemind / gen6_pure) off shared workers on L4 (12w, 16ep)
@@ -6192,6 +6195,203 @@ def test_gen7_tensor_buffer_parity_concat_and_tb(tmp_path) -> None:
         snap_every_iters=1, anchor_episodes=0, tb_dir=tmp_path / "tb_out", device="cpu",
     )
     assert ck.is_file()
+
+
+def test_gen75_phantom_hold_aux_heads_pfsp_and_machine_tiers(tmp_path) -> None:
+    """Verify Gen 7.5 Primary+Secondary factorization, KataGo aux heads, warm-start, PFSP stratification, and machine scaling."""
+    import json
+    from pathlib import Path
+
+    import numpy as np
+    import torch
+
+    from galcon.gen7_model import (
+        GEN7_AUX_HORIZONS,
+        GEN7_GLOB_DIM,
+        GEN7_SEL_EXTRA_DIM,
+        GEN7_TOKEN_DIM,
+        GalconGen7Agent,
+        build_galcon_gen7_transformer,
+        load_gen7_bundle,
+        save_gen7_checkpoint,
+    )
+    from galcon.gen7_train import (
+        Gen7TensorBuffer,
+        PFSPPool,
+        _pack_dict_transitions_to_buffer,
+        _ppo_update_gen7,
+        collect_gpu_selfplay_rollout,
+        select_gen7_machine_profile,
+        select_stratified_league_entries,
+        train_selfplay,
+    )
+    from galcon.gen7_vec_env import Gen7VecEnv
+    from galcon.sim import GalconSim, generate_galcon_map
+
+    repo_root = Path(__file__).resolve().parent.parent
+
+    # 1. Primary Categorical + Secondary Bernoulli eliminates empty sel_bits + builds exact KataGo 3s/7s/12s targets
+    torch.manual_seed(75)
+    model = build_galcon_gen7_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64)
+    # Push sel_head bias strongly negative to stress-test the old phantom-hold regime
+    with torch.no_grad():
+        model.sel_head[-1].bias.fill_(-8.0)
+    pool = PFSPPool(tmp_path / "league_75", max_pool_size=6)
+    pool.add_snapshot(model, iter_idx=1, total_games=100, pinned=True, tag="s1")
+
+    with Gen7VecEnv(n_envs=4, max_p=26, max_f=32, use_cpp=False) as venv:
+        rbuf, st, _ = collect_gpu_selfplay_rollout(
+            venv,
+            model,
+            pool,
+            device=torch.device("cpu"),
+            rollout_steps=60,
+            s16_frac=0.5,
+            pbrs_coef=0.0,
+            gamma=0.998,
+            gae_lambda=0.97,
+        )
+    assert len(rbuf) > 100
+    act_send = rbuf.act_idx > 0
+    assert bool(act_send.any())
+    # Every send transition must have >= 1 selected source and a valid legal prim_idx
+    assert np.all(rbuf.sel_t[act_send].sum(axis=1) >= 1)
+    prim_s = rbuf.prim_idx[act_send]
+    assert np.all(prim_s >= 0)
+    rows_s = np.arange(int(act_send.sum()))
+    assert np.all(rbuf.legal_s[act_send][rows_s, prim_s])
+    assert np.all(rbuf.sel_t[act_send][rows_s, prim_s] == 1)
+
+    # KataGo aux targets: valid for all 3 horizons on 60-tick episodes, masked cleanly on s16 padded slots
+    assert rbuf.aux_own.shape == (len(rbuf), rbuf.max_p, len(GEN7_AUX_HORIZONS))
+    assert rbuf.aux_prod.shape == (len(rbuf), len(GEN7_AUX_HORIZONS))
+    assert rbuf.aux_valid.shape == (len(rbuf), len(GEN7_AUX_HORIZONS))
+    for hi in range(len(GEN7_AUX_HORIZONS)):
+        assert bool(rbuf.aux_valid[:, hi].any()), f"Expected valid aux targets at horizon index {hi}"
+    pad_slots = ~rbuf.planet_mask
+    if bool(pad_slots.any()):
+        assert np.all(rbuf.aux_own[pad_slots] == -1)
+
+    # Detached-trunk aux warmup updates aux heads without touching trunk via aux, and un-detached updates both cleanly
+    opt = torch.optim.AdamW(model.parameters(), lr=5e-4)
+    upd_warm = _ppo_update_gen7(
+        model, opt, rbuf, ppo_epochs=1, batch_size=64,
+        aux_own_coef=0.15, aux_prod_coef=0.05, aux_detach_trunk=True, device="cpu",
+    )
+    assert upd_warm["aux_own"] > 0.0 and upd_warm["aux_prod"] > 0.0
+    assert np.isfinite(upd_warm["pol"]) and np.isfinite(upd_warm["val"]) and 0.0 <= upd_warm["p_hold"] <= 1.0
+    upd_full = _ppo_update_gen7(
+        model, opt, rbuf, ppo_epochs=1, batch_size=64,
+        aux_own_coef=0.15, aux_prod_coef=0.05, aux_detach_trunk=False, device="cpu",
+    )
+    assert np.isfinite(upd_full["aux_own"]) and np.isfinite(upd_full["aux_prod"])
+
+    # 2. Gen7TensorBuffer.concat shifts fleet prim_idx correctly when max_p grows (s16 + s26)
+    def _mk_item(pc: int, fc: int, prim_i: int) -> dict:
+        tn = pc + fc
+        return {
+            "p_cnt": pc, "f_cnt": fc,
+            "tok": np.zeros((tn, GEN7_TOKEN_DIM), dtype=np.float16),
+            "coords": np.zeros((tn, 2), dtype=np.float16),
+            "ftgt": np.array([-1] * pc + [0] * fc, dtype=np.int16),
+            "legal_tgt": np.ones(pc, dtype=np.uint8),
+            "glob": np.full(GEN7_GLOB_DIM, 0.5, dtype=np.float32),
+            "act_idx": 1, "pct_bucket": 9, "has_pct": 1, "has_policy": 1,
+            "prim_idx": prim_i,
+            "sel_t": np.ones(tn, dtype=np.uint8),
+            "sel_ex": np.zeros((tn, GEN7_SEL_EXTRA_DIM), dtype=np.float16),
+            "legal_s": np.ones(tn, dtype=np.uint8),
+            "old_lp_act": -1.0, "old_lp_pct": -1.0, "old_lp_prim": -1.0,
+            "old_lp_sel": np.full(tn, -0.5, dtype=np.float16),
+            "adv": 0.5, "ret": 0.5, "wdl": 2, "has_wdl": 1, "stream_group": "s",
+        }
+
+    b16 = _pack_dict_transitions_to_buffer([_mk_item(16, 2, 17)])  # fleet slot 1 -> index 17
+    b26 = _pack_dict_transitions_to_buffer([_mk_item(26, 2, 26)])  # fleet slot 0 -> index 26
+    cat_buf = Gen7TensorBuffer.concat([b16, b26])
+    assert cat_buf.max_p == 26 and int(cat_buf.prim_idx[0]) == 27 and int(cat_buf.prim_idx[1]) == 26
+
+    # 3. Warm-start from real b47 checkpoint (zero aux keys), strip aux keys on save, and verify ZERO tick-0 deadlocks!
+    g7_ckpt = repo_root / "checkpoints" / "galcon_gen7_pure.pt"
+    if g7_ckpt.is_file():
+        m_b47, _, _, _, meta_b47 = load_gen7_bundle(g7_ckpt, device="cpu")
+        stripped = tmp_path / "stripped_g75.pt"
+        save_gen7_checkpoint(stripped, m_b47, meta=meta_b47, fp16=True)
+        raw_blob = torch.load(str(stripped), map_location="cpu", weights_only=False)
+        assert not any(k.startswith("aux_") for k in raw_blob["model_state_dict"])
+        assert stripped.stat().st_size < 1_750_000
+
+        # Verify previously frozen 40k/50k seeds never deadlock on tick 0
+        ag_b47 = GalconGen7Agent(main_model=m_b47, device="cpu")
+        for sd in (40003, 40005, 40006, 40007, 40009, 50000, 50003, 50005):
+            sim = GalconSim(generate_galcon_map(seed=sd, num_planets=26, width=618.0, height=412.0, symmetric=True), [], width=618.0, height=412.0, max_ticks=240, allow_redirect=True, use_cpp=False)
+            orders = ag_b47.act(sim, 1)
+            assert len(orders) >= 1, f"Seed {sd} tick 0 still deadlocked!"
+
+        # One-time --migrate-gen75 nudges hold_head bias exactly once and anchors phase_start_games
+        mig_ckpt = tmp_path / "mig_g75.pt"
+        mig_dir = tmp_path / "mig_league"
+        old_bias = float(m_b47.hold_head[-1].bias.item())
+        train_selfplay(
+            out_path=mig_ckpt, league_dir=mig_dir, init_ckpt=g7_ckpt,
+            iters=1, phase_games=250000, n_envs=2, rollout_steps=16,
+            ppo_epochs=1, batch_size=16, lr=1e-6, lr_end=1e-6,
+            snap_every_iters=1, anchor_episodes=0,
+            migrate_gen75=True, seed_snaps=[str(g7_ckpt)], device="cpu",
+        )
+        m_mig, _, _, _, meta_mig = load_gen7_bundle(mig_ckpt, device="cpu")
+        assert bool(meta_mig.get("gen75_migrated")) is True
+        assert int(meta_mig.get("phase_start_games")) == int(meta_b47.get("total_games", 0))
+        assert float(m_mig.hold_head[-1].bias.item()) > old_bias + 1.5
+
+    # 4. PFSP auto-unpinning, milestone tracking, and stratified cross-session retention
+    p2 = PFSPPool(tmp_path / "league_strat", max_pool_size=24)
+    e0 = p2.add_snapshot(model, iter_idx=0, total_games=0, pinned=True, tag="init")
+    p2.update_wr(e0["id"], wins=115, draws=0, losses=5)  # 95.8% WR over 120g -> auto-unpinned!
+    assert p2.entries[0]["pinned"] is False
+    assert p2.should_pin_milestone(52000, step=50000) is True
+    p2.mark_milestone_pinned(52000, step=50000)
+    assert p2.should_pin_milestone(99000, step=50000) is False
+    assert p2.should_pin_milestone(101000, step=50000) is True
+
+    fake_entries = [
+        {"id": 1, "total_games": 0, "games": 2000, "wr_ema": 0.99, "pinned": True, "path": "snaps/s1.pt"},
+    ] + [
+        {"id": i + 2, "total_games": (i + 1) * 15000, "games": 80, "wr_ema": 0.50, "pinned": (i % 4 == 0), "path": f"snaps/s{i+2}.pt"}
+        for i in range(24)
+    ]
+    kept = select_stratified_league_entries(fake_entries, max_snaps=16, hist_slots=6)
+    assert len(kept) == 16
+    assert all(e["id"] != 1 for e in kept)  # obsolete 99% WR init snap retired!
+    assert min(e["total_games"] for e in kept) <= 45000  # long-term history preserved!
+    assert max(e["total_games"] for e in kept) == 24 * 15000
+
+    # 5. Machine-tier scaling decouples GPU VRAM from CPU affinity and keeps steps/iter balanced
+    dials = json.loads((repo_root / "configs" / "colab_gen7_dials.json").read_text(encoding="utf-8"))
+    sp_cfg = dials["selfplay"]
+    p_t4 = select_gen7_machine_profile("Tesla T4", 15.8, 2, sp_cfg)
+    p_l4 = select_gen7_machine_profile("NVIDIA L4", 24.0, 12, sp_cfg)
+    p_a100 = select_gen7_machine_profile("NVIDIA A100-SXM4-40GB", 42.5, 12, sp_cfg)
+    p_g4_3l = select_gen7_machine_profile("NVIDIA RTX PRO 6000", 102.0, 16, sp_cfg)
+    p_g4_2l = select_gen7_machine_profile("NVIDIA RTX PRO 6000", 102.0, 26, sp_cfg)
+    p_g4_solo = select_gen7_machine_profile("NVIDIA RTX PRO 6000", 102.0, 48, sp_cfg)
+
+    assert p_t4["tier"] == "t4" and p_t4["batch_size"] == 512 and p_t4["cpp_threads"] <= 2
+    assert p_l4["tier"] == "l4" and p_l4["batch_size"] == 1024 and p_l4["cpp_threads"] == 10
+    assert p_a100["tier"] == "a100" and p_a100["envs"] == 192 and p_a100["batch_size"] == 1536
+    assert p_g4_3l["tier"] == "g4_shared" and p_g4_3l["envs"] == 192 and p_g4_3l["cpp_threads"] == 14
+    assert p_g4_2l["tier"] == "g4_shared_wide" and p_g4_2l["envs"] == 256 and p_g4_2l["cpp_threads"] == 24
+    assert p_g4_solo["tier"] == "g4_solo" and p_g4_solo["envs"] == 384 and p_g4_solo["ppo_epochs"] == 2 and p_g4_solo["cpp_threads"] == 40
+    # Gentle damped LR monotonicity across batch sizes (512 < 1024 < 1536 < 2048)
+    assert p_t4["lr"] < p_l4["lr"] < p_a100["lr"] < p_g4_solo["lr"]
+    assert p_g4_solo["lr"] / p_l4["lr"] < 1.32  # damped bs^0.35, never full linear scaling
+
+    # 6. Notebook compiles cleanly across every code cell
+    nb = json.loads((repo_root / "notebooks" / "train_gen7_colab.ipynb").read_text(encoding="utf-8"))
+    for ci, cell in enumerate(nb["cells"]):
+        if cell.get("cell_type") == "code":
+            compile("".join(cell.get("source", [])), f"train_gen7_colab.ipynb#cell{ci}", "exec")
+
 
 
 
