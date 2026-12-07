@@ -57,6 +57,7 @@ GEN7_HOP_OVERHEAD = 0.25
 GEN7_DEFAULT_HOLD_BIAS = 0.0
 GEN7_DEFAULT_SEL_THRESHOLD = 0.50
 GEN7_DEFAULT_REDIR_THRESHOLD = 0.50
+GEN7_AUX_HORIZONS: Tuple[int, int, int] = (12, 28, 48)  # +3s / +7s / +12s at 4 Hz
 
 _ARRIVAL_HORIZONS = np.array([1.0, 3.0, 8.0, 15.0], dtype=np.float64)
 
@@ -829,6 +830,22 @@ class GalconGen7Transformer(nn.Module):
             nn.Linear(d_model // 2, 3),
         )
 
+        # Training-only KataGo auxiliary foresight heads (+3s / +7s / +12s; stripped at inference)
+        self.aux_own_head = nn.Sequential(
+            nn.Linear(d_model, d_model // 2),
+            nn.SiLU(),
+            nn.Linear(d_model // 2, len(GEN7_AUX_HORIZONS) * 3),
+        )
+        self.aux_prod_head = nn.Sequential(
+            nn.Linear(d_model, d_model // 2),
+            nn.SiLU(),
+            nn.Linear(d_model // 2, len(GEN7_AUX_HORIZONS)),
+        )
+        nn.init.normal_(self.aux_own_head[-1].weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.aux_own_head[-1].bias)
+        nn.init.normal_(self.aux_prod_head[-1].weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.aux_prod_head[-1].bias)
+
     def _build_attn_bias(self, coords: torch.Tensor, ftgt: torch.Tensor, tok_mask: torch.Tensor) -> torch.Tensor:
         """Build ``(B, H, 1+T, 1+T)`` attention bias with zero spatial decay on ``[CLS]`` (index 0)."""
         B, T, _ = coords.shape
@@ -979,6 +996,45 @@ class GalconGen7Transformer(nn.Module):
         sel_logits = sel_logits.masked_fill(~legal_sel, -20.0)
         return pct_logits, sel_logits
 
+    def decode_aux(
+        self,
+        h_cls: torch.Tensor,
+        h_ent: torch.Tensor,
+        max_p: int,
+        *,
+        detach_trunk: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Training-only KataGo foresight heads -> ``(own_logits (B, P, H, 3), prod_logits (B, H))``."""
+        hp = h_ent[:, :max_p]
+        hc = h_cls
+        if detach_trunk:
+            hp = hp.detach()
+            hc = hc.detach()
+        n_h = len(GEN7_AUX_HORIZONS)
+        own_logits = self.aux_own_head(hp).view(hp.shape[0], hp.shape[1], n_h, 3)
+        prod_logits = self.aux_prod_head(hc)
+        return own_logits, prod_logits
+
+
+def _is_aux_key(key: str) -> bool:
+    return key.startswith("aux_own_head.") or key.startswith("aux_prod_head.")
+
+
+def load_gen7_state_dict(model: GalconGen7Transformer, state_dict: Dict[str, torch.Tensor]) -> bool:
+    """Load Gen 7 weights strictly on core keys while tolerating absent/extra training-only aux keys.
+
+    Returns True if all auxiliary head keys were loaded from ``state_dict``, False if aux heads
+    remain freshly initialized (e.g. warm-starting from an inference checkpoint).
+    """
+    res = model.load_state_dict(state_dict, strict=False)
+    bad_missing = [k for k in res.missing_keys if not _is_aux_key(k)]
+    bad_unexpected = [k for k in res.unexpected_keys if not _is_aux_key(k)]
+    if bad_missing or bad_unexpected:
+        raise RuntimeError(
+            f"Gen 7 state_dict mismatch: missing={bad_missing[:8]} unexpected={bad_unexpected[:8]}"
+        )
+    return len(res.missing_keys) == 0
+
 
 def build_galcon_gen7_transformer(
     *,
@@ -1006,10 +1062,13 @@ def save_gen7_checkpoint(
     opening_swap_t: float = GEN7_OPENING_SWAP_T,
     meta: Optional[Dict[str, Any]] = None,
     fp16: bool = False,
+    include_aux: bool = False,
 ) -> Path:
     def _pack_sd(m: GalconGen7Transformer) -> Dict[str, torch.Tensor]:
         out: Dict[str, torch.Tensor] = {}
         for k, v in m.state_dict().items():
+            if not include_aux and _is_aux_key(k):
+                continue
             t = v.detach().cpu()
             if fp16 and t.is_floating_point():
                 t = t.half()
@@ -1061,7 +1120,7 @@ def load_gen7_bundle(
     cfg = dict(ck["model_config"])
     cfg.pop("model_class", None)
     main_model = GalconGen7Transformer(**cfg).to(device)
-    main_model.load_state_dict(ck["model_state_dict"])
+    load_gen7_state_dict(main_model, ck["model_state_dict"])
     main_model.eval()
 
     opening_model: Optional[GalconGen7Transformer] = None
@@ -1069,7 +1128,7 @@ def load_gen7_bundle(
         ocfg = dict(ck.get("opening_model_config", ck["model_config"]))
         ocfg.pop("model_class", None)
         opening_model = GalconGen7Transformer(**ocfg).to(device)
-        opening_model.load_state_dict(ck["opening_state_dict"])
+        load_gen7_state_dict(opening_model, ck["opening_state_dict"])
         opening_model.eval()
 
     noredir_model: Optional[GalconGen7Transformer] = None
@@ -1077,7 +1136,7 @@ def load_gen7_bundle(
         ncfg = dict(ck.get("noredir_model_config", ck["model_config"]))
         ncfg.pop("model_class", None)
         noredir_model = GalconGen7Transformer(**ncfg).to(device)
-        noredir_model.load_state_dict(ck["noredir_state_dict"])
+        load_gen7_state_dict(noredir_model, ck["noredir_state_dict"])
         noredir_model.eval()
 
     swap_t = float(ck.get("opening_swap_t", GEN7_OPENING_SWAP_T))
@@ -1228,18 +1287,17 @@ class GalconGen7Agent:
             h_own=h_own,
         )
         pct_bucket = int(torch.argmax(pct_logits[0]).item())
+        sel_logits_np = sel_logits[0].cpu().numpy()
         sel_probs = torch.sigmoid(sel_logits[0]).cpu().numpy()
         thr = np.full(tn, self.sel_threshold, dtype=np.float32)
         if sim.allow_redirect and tn > p_cnt:
             thr[p_cnt:] = self.redir_threshold
+        # Guaranteed primary source (matches Primary Categorical + Secondary Bernoulli PPO factorization
+        # and eliminates phantom-hold / tick-0 greedy deadlocks).
         sel_bits = legal_sel & (sel_probs >= thr)
-        if not np.any(sel_bits):
-            masked = np.where(legal_sel, sel_probs - thr, -1e9)
-            best_i = int(np.argmax(masked))
-            if sel_probs[best_i] >= 0.25:
-                sel_bits[best_i] = True
-            else:
-                return []
+        masked_logits = np.where(legal_sel, sel_logits_np, -1e9)
+        primary_i = int(np.argmax(masked_logits))
+        sel_bits[primary_i] = True
         return decode_gen7_orders(sim, enc, target_slot, pct_bucket, sel_bits)
 
     @torch.inference_mode()
@@ -1433,7 +1491,9 @@ class GalconGen7SearchAgent(GalconGen7Agent):
         if self.conf_skip_prob < 1.0 and float(probs[top1_idx].item()) >= self.conf_skip_prob:
             if top1_idx == 0:
                 return []
-            return self._decode_target_orders(sim, enc, model, h_my_cls, h_my_ent, top1_idx - 1)
+            fast_orders = self._decode_target_orders(sim, enc, model, h_my_cls, h_my_ent, top1_idx - 1)
+            if fast_orders:
+                return fast_orders
 
         opp_orders: List[Order] = []
         if use_opp and opp_enc is not None:
@@ -1573,7 +1633,7 @@ class GalconGen7SearchAgent(GalconGen7Agent):
         best_ci = 0
         best_score = -1e9
         for ci, (_, lp) in enumerate(ordered):
-            sc = val_by_ci[ci] + self.prior_weight * (lp - best_lp)
+            sc = val_by_ci[ci] + self.prior_weight * max(-1.5, lp - best_lp)
             if sc > best_score:
                 best_score = sc
                 best_ci = ci
@@ -1582,6 +1642,7 @@ class GalconGen7SearchAgent(GalconGen7Agent):
 
 __all__ = [
     "EncodedGen7State",
+    "GEN7_AUX_HORIZONS",
     "GEN7_DEFAULT_HOLD_BIAS",
     "GEN7_DEFAULT_REDIR_THRESHOLD",
     "GEN7_DEFAULT_SEL_THRESHOLD",
@@ -1604,6 +1665,7 @@ __all__ = [
     "extract_gen7_state",
     "is_gen7_checkpoint",
     "load_gen7_bundle",
+    "load_gen7_state_dict",
     "margin_target_select",
     "save_gen7_checkpoint",
 ]
