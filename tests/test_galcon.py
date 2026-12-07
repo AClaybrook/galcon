@@ -6096,6 +6096,105 @@ def test_gen7_elite_anchors_and_lpt_packing(tmp_path):
         assert len(tr) >= 8
 
 
+def test_gen7_tensor_buffer_parity_concat_and_tb(tmp_path) -> None:
+    """Verify Gen7TensorBuffer matches _collate_gen7_ppo, handles concat across fleet widths, and supports tb_dir."""
+    import numpy as np
+    import torch
+
+    from galcon.gen7_model import GEN7_GLOB_DIM, GEN7_SEL_EXTRA_DIM, GEN7_TOKEN_DIM, build_galcon_gen7_transformer
+    from galcon.gen7_train import (
+        Gen7TensorBuffer,
+        PFSPPool,
+        _collate_gen7_ppo,
+        _pack_dict_transitions_to_buffer,
+        _ppo_update_gen7,
+        collect_gpu_selfplay_rollout,
+        train_selfplay,
+    )
+    from galcon.gen7_vec_env import Gen7VecEnv
+
+    # 1. Exact parity between legacy _collate_gen7_ppo and compact Gen7TensorBuffer packing
+    items = []
+    for idx, (pc, fc, grp) in enumerate(((16, 0, "sp"), (26, 3, "pfsp:1"), (16, 5, "anc:waffleopt"))):
+        tn = pc + fc
+        items.append(
+            {
+                "p_cnt": pc,
+                "f_cnt": fc,
+                "tok": (np.arange(tn * GEN7_TOKEN_DIM, dtype=np.float32).reshape(tn, GEN7_TOKEN_DIM) * 0.01).astype(np.float16),
+                "coords": np.ones((tn, 2), dtype=np.float16) * (idx + 1),
+                "ftgt": np.array([-1] * pc + [min(pc - 1, j) for j in range(fc)], dtype=np.int16),
+                "legal_tgt": np.ones(pc, dtype=np.uint8),
+                "glob": np.full(GEN7_GLOB_DIM, 0.25 * (idx + 1), dtype=np.float32),
+                "act_idx": 1 if idx != 1 else 0,
+                "pct_bucket": 5,
+                "has_pct": 1 if idx != 1 else 0,
+                "has_policy": 1,
+                "sel_t": np.ones(tn, dtype=np.uint8),
+                "sel_ex": np.ones((tn, GEN7_SEL_EXTRA_DIM), dtype=np.float16) * 0.5,
+                "legal_s": np.ones(tn, dtype=np.uint8),
+                "old_lp_act": -0.7,
+                "old_lp_pct": -0.4,
+                "old_lp_sel": np.full(tn, -0.3, dtype=np.float16),
+                "adv": 0.5 - 0.2 * idx,
+                "ret": 0.2 * idx,
+                "wdl": idx % 3,
+                "has_wdl": 1,
+                "stream_group": grp,
+            }
+        )
+    ref = _collate_gen7_ppo(items)
+    buf = _pack_dict_transitions_to_buffer(items)
+    dev_d = buf.to_device(torch.device("cpu"))
+    assert torch.allclose(dev_d["tok"].float(), ref["tok"], atol=1e-3)
+    assert torch.equal(dev_d["ftgt"].long(), ref["ftgt"])
+    assert torch.equal(dev_d["tok_mask"], ref["tok_mask"])
+    assert torch.equal(dev_d["planet_mask"], ref["planet_mask"])
+    assert torch.equal(dev_d["legal_tgt"], ref["legal_tgt"])
+    assert torch.equal(dev_d["sel_t"].float(), ref["sel_t"])
+    assert torch.equal(dev_d["legal_s"], ref["legal_s"])
+
+    # 2. Concat across differing max_p and max_t aligns fleet slots and separates group IDs
+    b_small = _pack_dict_transitions_to_buffer(items[:1])  # max_p=16, max_t=16
+    b_large = _pack_dict_transitions_to_buffer(items[1:])  # max_p=26, max_t=31
+    merged = Gen7TensorBuffer.concat([b_small, b_large])
+    assert len(merged) == 3 and merged.max_p == 26 and merged.max_t == 31
+    assert merged.ftgt[2, 26] == 0 and merged.ftgt[0, 26] == -1
+    assert len(set(merged.group_id.tolist())) == 3
+
+    # 3. Direct vectorized rollout -> cached PFSP opp reuse -> GPU/CPU PPO update + tb_dir
+    ldir = tmp_path / "league_fast"
+    pool = PFSPPool(ldir, max_pool_size=4)
+    model = build_galcon_gen7_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64)
+    pool.add_snapshot(model, iter_idx=1, pinned=True, tag="s1")
+    opp_cache: dict = {}
+    with Gen7VecEnv(n_envs=4, max_p=26, max_f=32, use_cpp=False) as venv:
+        rbuf, st, _ = collect_gpu_selfplay_rollout(
+            venv, model, pool, device=torch.device("cpu"), rollout_steps=16, opp_model_cache=opp_cache
+        )
+        assert isinstance(rbuf, Gen7TensorBuffer) and len(rbuf) > 0 and len(opp_cache) == 1
+        cached_obj = next(iter(opp_cache.values()))[1]
+        rbuf2, _, _ = collect_gpu_selfplay_rollout(
+            venv, model, pool, device=torch.device("cpu"), rollout_steps=16, opp_model_cache=opp_cache
+        )
+        assert next(iter(opp_cache.values()))[1] is cached_obj
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+        upd = _ppo_update_gen7(model, opt, rbuf2, ppo_epochs=2, batch_size=32, device="cpu")
+        assert upd["n"] == len(rbuf2) and np.isfinite(upd["kl"]) and np.isfinite(upd["val"])
+
+    # 4. train_selfplay runs cleanly with tb_dir set (gracefully skips if tensorboard isn't installed)
+    ck = tmp_path / "gen7_tb_test.pt"
+    train_selfplay(
+        out_path=ck,
+        league_dir=tmp_path / "league_tb",
+        d_model=32, n_heads=4, n_layers=1, dim_ff=64,
+        iters=1, n_envs=4, rollout_steps=12, ppo_epochs=1, batch_size=32,
+        snap_every_iters=1, anchor_episodes=0, tb_dir=tmp_path / "tb_out", device="cpu",
+    )
+    assert ck.is_file()
+
+
+
 
 
 
