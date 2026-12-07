@@ -1,0 +1,166 @@
+{
+  "next_snap_id": 28,
+  "last_pinned_milestone": 6,
+  "entries": [
+    {
+      "id": 1,
+      "path": "snaps/snap_00001.pt",
+      "iter": 855,
+      "total_games": 124256,
+      "wr_ema": 0.6597,
+      "games": 1560,
+      "pinned": true,
+      "tag": "seed_a41c1ec"
+    },
+    {
+      "id": 4,
+      "path": "snaps/snap_00004.pt",
+      "iter": 1545,
+      "total_games": 267664,
+      "wr_ema": 0.4358,
+      "games": 2390,
+      "pinned": false,
+      "tag": "it1545"
+    },
+    {
+      "id": 7,
+      "path": "snaps/snap_00007.pt",
+      "iter": 1575,
+      "total_games": 273584,
+      "wr_ema": 0.4055,
+      "games": 1874,
+      "pinned": false,
+      "tag": "it1575"
+    },
+    {
+      "id": 10,
+      "path": "snaps/snap_00010.pt",
+      "iter": 1610,
+      "total_games": 280496,
+      "wr_ema": 0.5132,
+      "games": 1337,
+      "pinned": false,
+      "tag": "it1610"
+    },
+    {
+      "id": 12,
+      "path": "snaps/snap_00012.pt",
+      "iter": 1635,
+      "total_games": 285424,
+      "wr_ema": 0.4128,
+      "games": 1457,
+      "pinned": false,
+      "tag": "it1635"
+    },
+    {
+      "id": 17,
+      "path": "snaps/snap_00017.pt",
+      "iter": 1690,
+      "total_games": 296272,
+      "wr_ema": 0.5282,
+      "games": 661,
+      "pinned": false,
+      "tag": "it1690"
+    },
+    {
+      "id": 18,
+      "path": "snaps/snap_00018.pt",
+      "iter": 1700,
+      "total_games": 298256,
+      "wr_ema": 0.4235,
+      "games": 845,
+      "pinned": false,
+      "tag": "it1700"
+    },
+    {
+      "id": 19,
+      "path": "snaps/snap_00019.pt",
+      "iter": 1710,
+      "total_games": 300224,
+      "wr_ema": 0.4652,
+      "games": 681,
+      "pinned": true,
+      "tag": "it1710_ms"
+    },
+    {
+      "id": 20,
+      "path": "snaps/snap_00020.pt",
+      "iter": 1725,
+      "total_games": 303184,
+      "wr_ema": 0.4773,
+      "games": 749,
+      "pinned": false,
+      "tag": "it1725"
+    },
+    {
+      "id": 21,
+      "path": "snaps/snap_00021.pt",
+      "iter": 1735,
+      "total_games": 305152,
+      "wr_ema": 0.4356,
+      "games": 502,
+      "pinned": false,
+      "tag": "it1735"
+    },
+    {
+      "id": 22,
+      "path": "snaps/snap_00022.pt",
+      "iter": 1745,
+      "total_games": 307136,
+      "wr_ema": 0.448,
+      "games": 220,
+      "pinned": false,
+      "tag": "it1745"
+    },
+    {
+      "id": 23,
+      "path": "snaps/snap_00023.pt",
+      "iter": 1755,
+      "total_games": 309104,
+      "wr_ema": 0.4522,
+      "games": 311,
+      "pinned": false,
+      "tag": "it1755"
+    },
+    {
+      "id": 24,
+      "path": "snaps/snap_00024.pt",
+      "iter": 1770,
+      "total_games": 312064,
+      "wr_ema": 0.3998,
+      "games": 124,
+      "pinned": false,
+      "tag": "it1770"
+    },
+    {
+      "id": 25,
+      "path": "snaps/snap_00025.pt",
+      "iter": 1780,
+      "total_games": 314032,
+      "wr_ema": 0.5009,
+      "games": 157,
+      "pinned": false,
+      "tag": "it1780"
+    },
+    {
+      "id": 26,
+      "path": "snaps/snap_00026.pt",
+      "iter": 1790,
+      "total_games": 316016,
+      "wr_ema": 0.5,
+      "games": 0,
+      "pinned": false,
+      "tag": "it1790"
+    },
+    {
+      "id": 27,
+      "path": "snaps/snap_00027.pt",
+      "iter": 1800,
+      "total_games": 317984,
+      "wr_ema": 0.5625,
+      "games": 32,
+      "pinned": false,
+      "tag": "it1800"
+    }
+  ]
+}
