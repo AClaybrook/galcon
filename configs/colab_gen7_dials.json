@@ -140,8 +140,8 @@
   },
   "persistence": {
     "push_state_branch": true,
-    "state_branch": "colab/gen75-state",
-    "seed_history_from_branch": "colab/gen7-state",
+    "state_branch": "colab/gen76-state",
+    "seed_history_from_branch": "colab/gen75-state",
     "max_state_snaps": 16,
     "hist_state_snaps": 6,
     "push_telemetry_branch": true

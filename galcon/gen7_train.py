@@ -2589,8 +2589,17 @@ def train_selfplay(
             f"aux_warmup={meta['aux_warmup_rem']} iters, phase_start_games={meta.get('phase_start_games', total_games):,}).",
             flush=True,
         )
-    elif (not aux_loaded) and ("aux_warmup_rem" not in meta):
-        meta["aux_warmup_rem"] = max(0, int(aux_warmup_iters))
+    elif not aux_loaded:
+        # Inference bundles (--init) strip aux_own/aux_prod; always warm up newly initialized
+        # auxiliary heads with detached trunk features before backpropagating into the trunk.
+        meta["aux_warmup_rem"] = max(int(meta.get("aux_warmup_rem", 0)), int(aux_warmup_iters))
+        if int(phase_start_games) < 0 and init_ckpt:
+            meta["phase_start_games"] = int(total_games)
+        print(
+            f"[gen7 selfplay] Fresh aux heads detected (stripped bundle): aux_warmup={meta['aux_warmup_rem']} iters, "
+            f"phase_start_games={meta.get('phase_start_games', total_games):,}.",
+            flush=True,
+        )
 
     aux_warmup_rem = int(meta.get("aux_warmup_rem", 0))
     if int(phase_games) > 0:

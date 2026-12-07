@@ -183,12 +183,17 @@ def run_preflight(*, cores: int = 2) -> int:
             "--device", "cpu",
         ]
 
+        already_migrated = bool(b47_meta.get("gen75_migrated", False))
         b1_extra = ["--init", str(work_ckpt), "--iters", "2"]
         if seed_paths:
             b1_extra.extend(["--seed-snaps", ",".join(seed_paths)])
         out1 = _run_cli([*common_flags, *b1_extra])
-        assert "Gen 7.5 migration" in out1, f"Expected Gen 7.5 migration log:\n{out1}"
-        assert f"aux_warmup={int(sp['aux_warmup_iters'])}" in out1
+        if already_migrated:
+            assert "Gen 7.5 migration" not in out1, f"BUG: migration re-fired on already-migrated ckpt!\n{out1}"
+            assert f"aux_warmup={int(sp['aux_warmup_iters'])}" in out1, f"Expected fresh aux warmup log:\n{out1}"
+        else:
+            assert "Gen 7.5 migration" in out1, f"Expected Gen 7.5 migration log:\n{out1}"
+            assert f"aux_warmup={int(sp['aux_warmup_iters'])}" in out1
 
         raw_ckpt = torch.load(str(work_ckpt), map_location="cpu", weights_only=False)
         assert not [k for k in raw_ckpt["model_state_dict"].keys() if k.startswith("aux_")], "Aux keys leaked"
@@ -198,9 +203,15 @@ def run_preflight(*, cores: int = 2) -> int:
         assert ts1_meta.get("aux_warmup_rem") == max(0, int(sp["aux_warmup_iters"]) - 2)
         b1_model, _, _, _, b1_meta = load_gen7_bundle(work_ckpt, device="cpu")
         b1_hold_bias = float(b1_model.hold_head[-1].bias.item())
-        assert b1_hold_bias > b47_hold_bias + 1.5
+        if already_migrated:
+            assert abs(b1_hold_bias - b47_hold_bias) < 0.5, (
+                f"Hold bias jumped unexpectedly on migrated ckpt: {b47_hold_bias} -> {b1_hold_bias}"
+            )
+        else:
+            assert b1_hold_bias > b47_hold_bias + 1.5
         print(
-            f"[3/7 OK] Block 1 CLI passed (aux stripped, hold_bias {b47_hold_bias:+.3f}->{b1_hold_bias:+.3f}, "
+            f"[3/7 OK] Block 1 CLI passed (migrated={already_migrated}, aux stripped, "
+            f"hold_bias {b47_hold_bias:+.3f}->{b1_hold_bias:+.3f}, "
             f"aux_w {sp['aux_warmup_iters']}->{ts1_meta['aux_warmup_rem']})"
         )
 

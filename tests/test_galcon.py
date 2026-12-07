@@ -6607,6 +6607,67 @@ def test_gen75_bucketed_ppo_parity_async_anchors_and_watchdog(tmp_path) -> None:
     assert len(ab_rows) == 2 and all("delta_wr" in r for r in ab_rows)
 
 
+def test_gen75_warmstart_already_migrated_rearms_aux_warmup(tmp_path):
+    """Warm-starting an already-migrated stripped bundle must re-arm aux_warmup without re-adding +2.0 hold bias."""
+    from galcon.gen7_model import build_galcon_gen7_transformer, save_gen7_checkpoint
+    from galcon.gen7_train import train_selfplay
+
+    torch.manual_seed(76)
+    m = build_galcon_gen7_transformer(d_model=32, n_heads=2, n_layers=1, dim_ff=64)
+    with torch.no_grad():
+        m.hold_head[-1].bias.fill_(2.05)
+    init_p = tmp_path / "b61_migrated.pt"
+    save_gen7_checkpoint(
+        init_p,
+        m,
+        meta={
+            "stage": "gen7_selfplay",
+            "iter": 1580,
+            "total_games": 274576,
+            "seed_cursor": 294553,
+            "gen75_migrated": True,
+            "aux_warmup_rem": 0,
+            "phase_start_games": 265696,
+        },
+    )
+
+    out_p = tmp_path / "s8_out.pt"
+    l_dir = tmp_path / "league"
+    train_selfplay(
+        out_path=out_p,
+        league_dir=l_dir,
+        init_ckpt=init_p,
+        d_model=32,
+        n_heads=2,
+        n_layers=1,
+        dim_ff=64,
+        iters=1,
+        phase_games=250000,
+        n_envs=2,
+        rollout_steps=16,
+        cpp_threads=1,
+        ppo_epochs=1,
+        batch_size=32,
+        lr=5e-5,
+        lr_end=1e-5,
+        aux_warmup_iters=5,
+        logit_reg_coef=1e-4,
+        migrate_gen75=True,
+        seed_snaps=[init_p],
+        device="cpu",
+    )
+    ts = torch.load(str(l_dir / "trainer_state.pt"), map_location="cpu", weights_only=False)
+    ts_meta = ts["meta"]
+    # Must NOT double-add +2.0 to hold_head bias (stays near +2.05, nowhere near +4.05)
+    bias_after = float(ts["model_state_dict"]["hold_head.2.bias"].item())
+    assert abs(bias_after - 2.05) < 0.35, f"Double migration suspected: bias={bias_after}"
+    # Must re-arm aux_warmup (5 -> 4 after 1 iter) and reset phase_start_games to 274,576
+    assert ts_meta["gen75_migrated"] is True
+    assert ts_meta["aux_warmup_rem"] == 4, f"Expected aux_warmup_rem=4, got {ts_meta['aux_warmup_rem']}"
+    assert ts_meta["phase_start_games"] == 274576
+
+
+
 
 
 
