@@ -689,6 +689,307 @@ def _anchor_rollout_worker(task: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
 # ---------------------------------------------------------------------------
 
 
+class Gen7TensorBuffer:
+    """Contiguous compact rollout buffer for single-upload GPU-resident PPO updates.
+
+    Stores variable-fleet observations in padded ``(N, max_t)`` arrays using compact dtypes
+    (``float16`` / ``int16`` / ``uint8`` / ``bool``) matching ``Gen7VecEnv``'s native layout
+    so 120k+ transitions fit in <1 GB of VRAM and slice directly on GPU with zero CPU collation.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_p: int,
+        max_t: int,
+        tok: np.ndarray,
+        coords: np.ndarray,
+        ftgt: np.ndarray,
+        tok_mask: np.ndarray,
+        planet_mask: np.ndarray,
+        legal_tgt: np.ndarray,
+        glob: np.ndarray,
+        act_idx: np.ndarray,
+        pct_bucket: np.ndarray,
+        has_pct: np.ndarray,
+        has_policy: np.ndarray,
+        sel_t: np.ndarray,
+        sel_ex: np.ndarray,
+        legal_s: np.ndarray,
+        old_lp_act: np.ndarray,
+        old_lp_pct: np.ndarray,
+        old_lp_sel: np.ndarray,
+        adv: np.ndarray,
+        ret: np.ndarray,
+        wdl: np.ndarray,
+        has_wdl: np.ndarray,
+        group_id: np.ndarray,
+    ) -> None:
+        self.max_p = int(max_p)
+        self.max_t = int(max_t)
+        self.tok = tok
+        self.coords = coords
+        self.ftgt = ftgt
+        self.tok_mask = tok_mask
+        self.planet_mask = planet_mask
+        self.legal_tgt = legal_tgt
+        self.glob = glob
+        self.act_idx = act_idx
+        self.pct_bucket = pct_bucket
+        self.has_pct = has_pct
+        self.has_policy = has_policy
+        self.sel_t = sel_t
+        self.sel_ex = sel_ex
+        self.legal_s = legal_s
+        self.old_lp_act = old_lp_act
+        self.old_lp_pct = old_lp_pct
+        self.old_lp_sel = old_lp_sel
+        self.adv = adv
+        self.ret = ret
+        self.wdl = wdl
+        self.has_wdl = has_wdl
+        self.group_id = group_id
+
+    def __len__(self) -> int:
+        return int(self.act_idx.shape[0])
+
+    @staticmethod
+    def concat(buffers: Sequence["Gen7TensorBuffer"]) -> "Gen7TensorBuffer":
+        non_empty = [b for b in buffers if len(b) > 0]
+        if not non_empty:
+            raise ValueError("Cannot concatenate empty Gen7TensorBuffer sequence")
+        if len(non_empty) == 1:
+            return non_empty[0]
+
+        max_p = max(b.max_p for b in non_empty)
+        max_f = max(b.max_t - b.max_p for b in non_empty)
+        max_t = max_p + max_f
+        n_tot = sum(len(b) for b in non_empty)
+
+        tok = np.zeros((n_tot, max_t, GEN7_TOKEN_DIM), dtype=np.float16)
+        coords = np.zeros((n_tot, max_t, 2), dtype=np.float16)
+        ftgt = np.full((n_tot, max_t), -1, dtype=np.int16)
+        tok_mask = np.zeros((n_tot, max_t), dtype=np.bool_)
+        planet_mask = np.zeros((n_tot, max_p), dtype=np.bool_)
+        legal_tgt = np.zeros((n_tot, max_p), dtype=np.bool_)
+        sel_t = np.zeros((n_tot, max_t), dtype=np.uint8)
+        sel_ex = np.zeros((n_tot, max_t, GEN7_SEL_EXTRA_DIM), dtype=np.float16)
+        legal_s = np.zeros((n_tot, max_t), dtype=np.bool_)
+        old_lp_sel = np.zeros((n_tot, max_t), dtype=np.float16)
+
+        row = 0
+        gid_off = 0
+        group_ids: List[np.ndarray] = []
+        for b in non_empty:
+            n = len(b)
+            r1 = row + n
+            bp = b.max_p
+            bf = b.max_t - bp
+            tok[row:r1, :bp] = b.tok[:, :bp]
+            coords[row:r1, :bp] = b.coords[:, :bp]
+            tok_mask[row:r1, :bp] = b.tok_mask[:, :bp]
+            planet_mask[row:r1, :bp] = b.planet_mask[:, :bp]
+            legal_tgt[row:r1, :bp] = b.legal_tgt[:, :bp]
+            sel_t[row:r1, :bp] = b.sel_t[:, :bp]
+            sel_ex[row:r1, :bp] = b.sel_ex[:, :bp]
+            legal_s[row:r1, :bp] = b.legal_s[:, :bp]
+            old_lp_sel[row:r1, :bp] = b.old_lp_sel[:, :bp]
+            if bf > 0:
+                tok[row:r1, max_p : max_p + bf] = b.tok[:, bp : bp + bf]
+                coords[row:r1, max_p : max_p + bf] = b.coords[:, bp : bp + bf]
+                ftgt[row:r1, max_p : max_p + bf] = b.ftgt[:, bp : bp + bf]
+                tok_mask[row:r1, max_p : max_p + bf] = b.tok_mask[:, bp : bp + bf]
+                sel_t[row:r1, max_p : max_p + bf] = b.sel_t[:, bp : bp + bf]
+                sel_ex[row:r1, max_p : max_p + bf] = b.sel_ex[:, bp : bp + bf]
+                legal_s[row:r1, max_p : max_p + bf] = b.legal_s[:, bp : bp + bf]
+                old_lp_sel[row:r1, max_p : max_p + bf] = b.old_lp_sel[:, bp : bp + bf]
+            gid = b.group_id.astype(np.int32, copy=False) + gid_off
+            group_ids.append(gid)
+            gid_off = int(gid.max()) + 1
+            row = r1
+
+        return Gen7TensorBuffer(
+            max_p=max_p,
+            max_t=max_t,
+            tok=tok,
+            coords=coords,
+            ftgt=ftgt,
+            tok_mask=tok_mask,
+            planet_mask=planet_mask,
+            legal_tgt=legal_tgt,
+            glob=np.concatenate([b.glob for b in non_empty], axis=0),
+            act_idx=np.concatenate([b.act_idx for b in non_empty], axis=0),
+            pct_bucket=np.concatenate([b.pct_bucket for b in non_empty], axis=0),
+            has_pct=np.concatenate([b.has_pct for b in non_empty], axis=0),
+            has_policy=np.concatenate([b.has_policy for b in non_empty], axis=0),
+            sel_t=sel_t,
+            sel_ex=sel_ex,
+            legal_s=legal_s,
+            old_lp_act=np.concatenate([b.old_lp_act for b in non_empty], axis=0),
+            old_lp_pct=np.concatenate([b.old_lp_pct for b in non_empty], axis=0),
+            old_lp_sel=old_lp_sel,
+            adv=np.concatenate([b.adv for b in non_empty], axis=0),
+            ret=np.concatenate([b.ret for b in non_empty], axis=0),
+            wdl=np.concatenate([b.wdl for b in non_empty], axis=0),
+            has_wdl=np.concatenate([b.has_wdl for b in non_empty], axis=0),
+            group_id=np.concatenate(group_ids, axis=0),
+        )
+
+    def to_device(self, dev: torch.device) -> Dict[str, torch.Tensor]:
+        nb = dev.type == "cuda"
+        def _mv(arr: np.ndarray) -> torch.Tensor:
+            t = torch.from_numpy(np.ascontiguousarray(arr))
+            return t.to(dev, non_blocking=nb)
+
+        return {
+            "tok": _mv(self.tok),
+            "coords": _mv(self.coords),
+            "ftgt": _mv(self.ftgt),
+            "tok_mask": _mv(self.tok_mask),
+            "planet_mask": _mv(self.planet_mask),
+            "legal_tgt": _mv(self.legal_tgt),
+            "glob": _mv(self.glob),
+            "act_idx": _mv(self.act_idx),
+            "pct_bucket": _mv(self.pct_bucket),
+            "has_pct": _mv(self.has_pct),
+            "has_policy": _mv(self.has_policy),
+            "sel_t": _mv(self.sel_t),
+            "sel_ex": _mv(self.sel_ex),
+            "legal_s": _mv(self.legal_s),
+            "old_lp_act": _mv(self.old_lp_act),
+            "old_lp_pct": _mv(self.old_lp_pct),
+            "old_lp_sel": _mv(self.old_lp_sel),
+            "adv": _mv(self.adv),
+            "ret": _mv(self.ret),
+            "wdl": _mv(self.wdl),
+            "has_wdl": _mv(self.has_wdl),
+        }
+
+
+def _pack_dict_transitions_to_buffer(
+    items: Sequence[Dict[str, Any]],
+    *,
+    min_max_p: int = 0,
+) -> Gen7TensorBuffer:
+    """Convert a list of dict transitions (anchor workers / opening stage) into a compact ``Gen7TensorBuffer``."""
+    B = len(items)
+    max_p = max(int(min_max_p), max((int(s["p_cnt"]) for s in items), default=1))
+    max_f = max((int(s["f_cnt"]) for s in items), default=0)
+    max_t = max_p + max_f
+
+    tok = np.zeros((B, max_t, GEN7_TOKEN_DIM), dtype=np.float16)
+    coords = np.zeros((B, max_t, 2), dtype=np.float16)
+    ftgt = np.full((B, max_t), -1, dtype=np.int16)
+    tok_mask = np.zeros((B, max_t), dtype=np.bool_)
+    planet_mask = np.zeros((B, max_p), dtype=np.bool_)
+    legal_tgt = np.zeros((B, max_p), dtype=np.bool_)
+    sel_t = np.zeros((B, max_t), dtype=np.uint8)
+    sel_ex = np.zeros((B, max_t, GEN7_SEL_EXTRA_DIM), dtype=np.float16)
+    legal_s = np.zeros((B, max_t), dtype=np.bool_)
+    old_lp_sel = np.zeros((B, max_t), dtype=np.float16)
+    glob = np.empty((B, GEN7_GLOB_DIM), dtype=np.float32)
+    act_idx = np.empty(B, dtype=np.int64)
+    pct_bucket = np.empty(B, dtype=np.int64)
+    has_pct = np.empty(B, dtype=np.bool_)
+    has_policy = np.empty(B, dtype=np.bool_)
+    old_lp_act = np.empty(B, dtype=np.float32)
+    old_lp_pct = np.empty(B, dtype=np.float32)
+    adv = np.empty(B, dtype=np.float32)
+    ret = np.empty(B, dtype=np.float32)
+    wdl = np.empty(B, dtype=np.int64)
+    has_wdl = np.empty(B, dtype=np.bool_)
+    group_id = np.empty(B, dtype=np.int32)
+    grp_map: Dict[str, int] = {}
+
+    for row, s in enumerate(items):
+        pc = int(s["p_cnt"])
+        fc = int(s["f_cnt"])
+        tok[row, :pc] = s["tok"][:pc]
+        coords[row, :pc] = s["coords"][:pc]
+        tok_mask[row, :pc] = True
+        planet_mask[row, :pc] = True
+        legal_tgt[row, :pc] = s["legal_tgt"][:pc].astype(np.bool_)
+        sel_t[row, :pc] = s["sel_t"][:pc]
+        sel_ex[row, :pc] = s["sel_ex"][:pc]
+        legal_s[row, :pc] = s["legal_s"][:pc].astype(np.bool_)
+        old_lp_sel[row, :pc] = s["old_lp_sel"][:pc]
+        if fc > 0:
+            tok[row, max_p : max_p + fc] = s["tok"][pc : pc + fc]
+            coords[row, max_p : max_p + fc] = s["coords"][pc : pc + fc]
+            ftgt[row, max_p : max_p + fc] = s["ftgt"][pc : pc + fc]
+            tok_mask[row, max_p : max_p + fc] = True
+            sel_t[row, max_p : max_p + fc] = s["sel_t"][pc : pc + fc]
+            sel_ex[row, max_p : max_p + fc] = s["sel_ex"][pc : pc + fc]
+            legal_s[row, max_p : max_p + fc] = s["legal_s"][pc : pc + fc].astype(np.bool_)
+            old_lp_sel[row, max_p : max_p + fc] = s["old_lp_sel"][pc : pc + fc]
+        glob[row] = s["glob"]
+        act_idx[row] = int(s["act_idx"])
+        pct_bucket[row] = int(s["pct_bucket"])
+        has_pct[row] = bool(s["has_pct"])
+        has_policy[row] = bool(s.get("has_policy", 1))
+        old_lp_act[row] = float(s["old_lp_act"])
+        old_lp_pct[row] = float(s["old_lp_pct"])
+        adv[row] = float(s["adv"])
+        ret[row] = float(s["ret"])
+        wdl[row] = int(s.get("wdl", 1))
+        has_wdl[row] = bool(s.get("has_wdl", 0))
+        gk = str(s.get("stream_group", "sp"))
+        gid = grp_map.get(gk)
+        if gid is None:
+            gid = len(grp_map)
+            grp_map[gk] = gid
+        group_id[row] = gid
+
+    return Gen7TensorBuffer(
+        max_p=max_p,
+        max_t=max_t,
+        tok=tok,
+        coords=coords,
+        ftgt=ftgt,
+        tok_mask=tok_mask,
+        planet_mask=planet_mask,
+        legal_tgt=legal_tgt,
+        glob=glob,
+        act_idx=act_idx,
+        pct_bucket=pct_bucket,
+        has_pct=has_pct,
+        has_policy=has_policy,
+        sel_t=sel_t,
+        sel_ex=sel_ex,
+        legal_s=legal_s,
+        old_lp_act=old_lp_act,
+        old_lp_pct=old_lp_pct,
+        old_lp_sel=old_lp_sel,
+        adv=adv,
+        ret=ret,
+        wdl=wdl,
+        has_wdl=has_wdl,
+        group_id=group_id,
+    )
+
+
+def _build_adamw(params: Any, *, lr: float, weight_decay: float, device: torch.device) -> torch.optim.AdamW:
+    if device.type == "cuda":
+        try:
+            return torch.optim.AdamW(params, lr=float(lr), weight_decay=float(weight_decay), fused=True)
+        except (TypeError, RuntimeError):
+            pass
+    return torch.optim.AdamW(params, lr=float(lr), weight_decay=float(weight_decay))
+
+
+def _open_tb_writer(tb_dir: Optional[str | Path]) -> Any:
+    if not tb_dir:
+        return None
+    try:
+        from torch.utils.tensorboard import SummaryWriter
+
+        Path(tb_dir).mkdir(parents=True, exist_ok=True)
+        return SummaryWriter(log_dir=str(tb_dir))
+    except Exception as exc:
+        print(f"[gen7 tb] TensorBoard SummaryWriter unavailable ({exc}); skipping tfevents.", flush=True)
+        return None
+
+
 def _collate_gen7_ppo(items: Sequence[Dict[str, Any]]) -> Dict[str, torch.Tensor]:
     B = len(items)
     max_p = max(int(s["p_cnt"]) for s in items)
@@ -775,7 +1076,7 @@ def _make_length_bucketed_batches(
 def _ppo_update_gen7(
     model: GalconGen7Transformer,
     opt: torch.optim.Optimizer,
-    samples: List[Dict[str, Any]],
+    samples: Gen7TensorBuffer | Sequence[Dict[str, Any]],
     *,
     ppo_epochs: int = 3,
     batch_size: int = 512,
@@ -788,35 +1089,36 @@ def _ppo_update_gen7(
     train_value: bool = True,
     device: Optional[str | torch.device] = None,
 ) -> Dict[str, float]:
-    """Run un-leashed on-policy Clipped PPO with group-centered GAE and approx-KL early stop."""
-    if len(samples) < 16:
-        return {"n": len(samples), "pol": 0.0, "val": 0.0, "ent_act": 0.0, "ent_sel": 0.0, "kl": 0.0, "clip": 0.0}
+    """Run un-leashed on-policy Clipped PPO on a GPU-resident pre-collated tensor buffer."""
+    n_samples = len(samples)
+    if n_samples < 16:
+        return {"n": n_samples, "pol": 0.0, "val": 0.0, "ent_act": 0.0, "ent_sel": 0.0, "kl": 0.0, "clip": 0.0, "early_stop": 0}
 
     dev = _resolve_device(device) if device is not None else next(model.parameters()).device
-    non_block = dev.type == "cuda"
     model.eval()  # LayerNorm-only; keep dropout off to match eval-mode rollouts identically
+
+    buf = samples if isinstance(samples, Gen7TensorBuffer) else _pack_dict_transitions_to_buffer(samples)
 
     # Group-stratified advantage centering (self-play vs PFSP vs anchor) prevents strong
     # opponent mismatch from uniformly penalizing good moves in mixed batches.
-    raw_advs = np.array([float(s["adv"]) for s in samples], dtype=np.float32)
-    by_grp: Dict[str, List[int]] = {}
-    for idx, s in enumerate(samples):
-        by_grp.setdefault(str(s.get("stream_group", "sp")), []).append(idx)
+    raw_advs = buf.adv.astype(np.float32, copy=False)
     centered = raw_advs.copy()
     g_mean = float(raw_advs.mean())
-    for idxs in by_grp.values():
-        arr_i = np.asarray(idxs, dtype=np.int64)
-        if len(idxs) >= 32:
-            centered[arr_i] = raw_advs[arr_i] - float(raw_advs[arr_i].mean())
+    for gid in np.unique(buf.group_id):
+        mask = buf.group_id == gid
+        if int(mask.sum()) >= 32:
+            centered[mask] = raw_advs[mask] - float(raw_advs[mask].mean())
         else:
-            centered[arr_i] = raw_advs[arr_i] - g_mean
+            centered[mask] = raw_advs[mask] - g_mean
     adv_std = float(centered.std()) + 1e-6
-    for idx, s in enumerate(samples):
-        s["adv"] = float(centered[idx] / adv_std)
+    buf.adv = (centered / adv_std).astype(np.float32, copy=False)
 
-    all_idx = list(range(len(samples)))
-    eff_bs = min(int(batch_size), max(32, len(samples) // 4))
-    rng = random.Random(len(samples) * 31 + 7)
+    # Single compact CPU -> GPU upload (keeps fp16/int16/uint8/bool in VRAM, casts each minibatch on GPU)
+    g = buf.to_device(dev)
+
+    eff_bs = min(int(batch_size), max(32, n_samples // 4))
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(n_samples * 31 + 7)
     inv_t = 1.0 / max(0.1, float(temperature))
     zero = torch.tensor(0.0, device=dev)
 
@@ -824,132 +1126,152 @@ def _ppo_update_gen7(
     n_b = 0
     stopped_early = False
 
-    for _ in range(max(1, int(ppo_epochs))):
-        ep_kl_sum = 0.0
-        ep_b = 0
-        # Pure i.i.d. minibatch shuffling ensures every Adam step mixes s16/s26 and early/late
-        # game states (avoiding correlated length-bucket oscillation across map sizes).
-        idxs = list(all_idx)
-        rng.shuffle(idxs)
-        batches = [idxs[b : b + eff_bs] for b in range(0, len(idxs), eff_bs)]
-        for b_idxs in batches:
-            if len(b_idxs) < 4:
-                continue
-            chunk = [samples[i] for i in b_idxs]
-            b = {k: v.to(dev, non_blocking=non_block) for k, v in _collate_gen7_ppo(chunk).items()}
+    try:
+        for _ in range(max(1, int(ppo_epochs))):
+            ep_kl_sum = 0.0
+            ep_b = 0
+            # Pure i.i.d. minibatch shuffling on GPU ensures every Adam step mixes s16/s26 and early/late states
+            perm = torch.randperm(n_samples, generator=gen, device=dev)
+            for s_off in range(0, n_samples, eff_bs):
+                mb_idx = perm[s_off : s_off + eff_bs]
+                if int(mb_idx.numel()) < 4:
+                    continue
 
-            with _amp_ctx(dev):
-                h_cls, h_ent = model.encode(b["tok"], b["coords"], b["ftgt"], b["glob"], b["tok_mask"])
-                if train_value:
-                    act_logits, wdl_logits, val_pred = model.decode_target_and_value(
-                        h_cls, h_ent, b["tok_mask"], b["planet_mask"], legal_target_mask=b["legal_tgt"]
-                    )
-                else:
-                    act_logits = model.decode_target_only(
-                        h_cls, h_ent, b["planet_mask"], legal_target_mask=b["legal_tgt"]
-                    )
-                    wdl_logits = None
-                    val_pred = None
+                b_tok = g["tok"].index_select(0, mb_idx).float()
+                b_coords = g["coords"].index_select(0, mb_idx).float()
+                b_ftgt = g["ftgt"].index_select(0, mb_idx).long()
+                b_glob = g["glob"].index_select(0, mb_idx)
+                b_tok_mask = g["tok_mask"].index_select(0, mb_idx)
+                b_planet_mask = g["planet_mask"].index_select(0, mb_idx)
+                b_legal_tgt = g["legal_tgt"].index_select(0, mb_idx)
+                b_has_policy = g["has_policy"].index_select(0, mb_idx)
+                if not bool(b_has_policy.any()):
+                    continue
 
-            act_logits = act_logits.float()
-            pm = b["has_policy"]
-            if not bool(pm.any()):
-                continue
-
-            adv = b["adv"]
-            logp_act_all = F.log_softmax(act_logits * inv_t, dim=-1)
-            p_act_all = logp_act_all.exp()
-            lp_act = logp_act_all.gather(1, b["act_idx"].unsqueeze(1)).squeeze(1)
-
-            log_ratio_act = (lp_act[pm] - b["old_lp_act"][pm]).clamp(-10.0, 10.0)
-            r_act = torch.exp(log_ratio_act)
-            adv_pm = adv[pm]
-            loss_pol = -torch.min(r_act * adv_pm, torch.clamp(r_act, 1.0 - clip_eps, 1.0 + clip_eps) * adv_pm).mean()
-            approx_kl = ((r_act - 1.0) - log_ratio_act).mean()
-
-            ent_act = -(p_act_all[pm] * logp_act_all[pm].clamp(min=-30.0)).sum(dim=-1).mean()
-            ent_tot = ent_act
-            ent_sel_val = 0.0
-
-            am = pm & (b["act_idx"] > 0)
-            if bool(am.any()):
-                tslot = (b["act_idx"][am] - 1).clamp(min=0)
                 with _amp_ctx(dev):
-                    pct_logits, sel_logits = model.decode_pct_and_sources(
-                        h_cls[am], h_ent[am], tslot, b["sel_ex"][am], b["legal_s"][am]
-                    )
-                pct_logits = pct_logits.float()
-                sel_logits = sel_logits.float()
-                adv_am = adv[am]
+                    h_cls, h_ent = model.encode(b_tok, b_coords, b_ftgt, b_glob, b_tok_mask)
+                    if train_value:
+                        act_logits, wdl_logits, val_pred = model.decode_target_and_value(
+                            h_cls, h_ent, b_tok_mask, b_planet_mask, legal_target_mask=b_legal_tgt
+                        )
+                    else:
+                        act_logits = model.decode_target_only(
+                            h_cls, h_ent, b_planet_mask, legal_target_mask=b_legal_tgt
+                        )
+                        wdl_logits = None
+                        val_pred = None
 
-                hp_am = b["has_pct"][am]
-                if bool(hp_am.any()):
-                    logp_pct_all = F.log_softmax(pct_logits[hp_am] * inv_t, dim=-1)
-                    lp_pct = logp_pct_all.gather(1, b["pct_bucket"][am][hp_am].unsqueeze(1)).squeeze(1)
-                    r_pct = torch.exp((lp_pct - b["old_lp_pct"][am][hp_am]).clamp(-10.0, 10.0))
-                    a_p = adv_am[hp_am]
-                    loss_pct = -torch.min(r_pct * a_p, torch.clamp(r_pct, 1.0 - clip_eps, 1.0 + clip_eps) * a_p).mean()
-                    loss_pol = loss_pol + 0.35 * loss_pct
-                    ent_pct = -(logp_pct_all.exp() * logp_pct_all.clamp(min=-30.0)).sum(dim=-1).mean()
-                    ent_tot = ent_tot + 0.15 * ent_pct
+                act_logits = act_logits.float()
+                pm = b_has_policy
+                b_act_idx = g["act_idx"].index_select(0, mb_idx)
+                b_old_lp_act = g["old_lp_act"].index_select(0, mb_idx)
+                adv = g["adv"].index_select(0, mb_idx)
 
-                # Per-token clipped Bernoulli trust region over legal sources
-                sel_lp = -F.binary_cross_entropy_with_logits(sel_logits * inv_t, b["sel_t"][am], reduction="none")
-                lm_f = b["legal_s"][am].float()
-                lm_cnt = lm_f.sum(dim=-1).clamp(min=1.0)
-                r_sel = torch.exp((sel_lp - b["old_lp_sel"][am]).clamp(-10.0, 10.0))
-                a_s = adv_am.unsqueeze(1)
-                surr_sel = torch.min(r_sel * a_s, torch.clamp(r_sel, 1.0 - clip_eps, 1.0 + clip_eps) * a_s)
-                loss_sel = -((surr_sel * lm_f).sum(dim=-1) / lm_cnt).mean()
-                loss_pol = loss_pol + 1.0 * loss_sel
+                logp_act_all = F.log_softmax(act_logits * inv_t, dim=-1)
+                p_act_all = logp_act_all.exp()
+                lp_act = logp_act_all.gather(1, b_act_idx.unsqueeze(1)).squeeze(1)
 
-                sp_t = torch.sigmoid(sel_logits * inv_t).clamp(1e-5, 1.0 - 1e-5)
-                sel_ent = (-(sp_t * sp_t.log() + (1.0 - sp_t) * (1.0 - sp_t).log()) * lm_f).sum(dim=-1) / lm_cnt
-                ent_sel_mean = sel_ent.mean()
-                ent_tot = ent_tot + 1.0 * ent_sel_mean
-                ent_sel_val = float(ent_sel_mean.item())
+                log_ratio_act = (lp_act[pm] - b_old_lp_act[pm]).clamp(-10.0, 10.0)
+                r_act = torch.exp(log_ratio_act)
+                adv_pm = adv[pm]
+                loss_pol = -torch.min(r_act * adv_pm, torch.clamp(r_act, 1.0 - clip_eps, 1.0 + clip_eps) * adv_pm).mean()
+                approx_kl = ((r_act - 1.0) - log_ratio_act).mean()
 
-            if train_value and val_pred is not None and wdl_logits is not None:
-                loss_mse = F.mse_loss(val_pred.float(), b["ret"].clamp(-1.0, 1.0))
-                hw = b["has_wdl"]
-                if bool(hw.any()):
-                    loss_ce = F.cross_entropy(wdl_logits[hw].float(), b["wdl"][hw], label_smoothing=0.03)
-                    loss_val = 0.5 * loss_mse + 0.5 * loss_ce
+                ent_act = -(p_act_all[pm] * logp_act_all[pm].clamp(min=-30.0)).sum(dim=-1).mean()
+                ent_tot = ent_act
+                ent_sel_val = 0.0
+
+                am = pm & (b_act_idx > 0)
+                if bool(am.any()):
+                    am_rows = mb_idx[am]
+                    tslot = (b_act_idx[am] - 1).clamp(min=0)
+                    b_sel_ex = g["sel_ex"].index_select(0, am_rows).float()
+                    b_legal_s = g["legal_s"].index_select(0, am_rows)
+                    with _amp_ctx(dev):
+                        pct_logits, sel_logits = model.decode_pct_and_sources(
+                            h_cls[am], h_ent[am], tslot, b_sel_ex, b_legal_s
+                        )
+                    pct_logits = pct_logits.float()
+                    sel_logits = sel_logits.float()
+                    adv_am = adv[am]
+
+                    hp_am = g["has_pct"].index_select(0, am_rows)
+                    if bool(hp_am.any()):
+                        hp_rows = am_rows[hp_am]
+                        logp_pct_all = F.log_softmax(pct_logits[hp_am] * inv_t, dim=-1)
+                        b_pct_bucket = g["pct_bucket"].index_select(0, hp_rows)
+                        b_old_lp_pct = g["old_lp_pct"].index_select(0, hp_rows)
+                        lp_pct = logp_pct_all.gather(1, b_pct_bucket.unsqueeze(1)).squeeze(1)
+                        r_pct = torch.exp((lp_pct - b_old_lp_pct).clamp(-10.0, 10.0))
+                        a_p = adv_am[hp_am]
+                        loss_pct = -torch.min(r_pct * a_p, torch.clamp(r_pct, 1.0 - clip_eps, 1.0 + clip_eps) * a_p).mean()
+                        loss_pol = loss_pol + 0.35 * loss_pct
+                        ent_pct = -(logp_pct_all.exp() * logp_pct_all.clamp(min=-30.0)).sum(dim=-1).mean()
+                        ent_tot = ent_tot + 0.15 * ent_pct
+
+                    # Per-token clipped Bernoulli trust region over legal sources
+                    b_sel_t = g["sel_t"].index_select(0, am_rows).float()
+                    b_old_lp_sel = g["old_lp_sel"].index_select(0, am_rows).float()
+                    sel_lp = -F.binary_cross_entropy_with_logits(sel_logits * inv_t, b_sel_t, reduction="none")
+                    lm_f = b_legal_s.float()
+                    lm_cnt = lm_f.sum(dim=-1).clamp(min=1.0)
+                    r_sel = torch.exp((sel_lp - b_old_lp_sel).clamp(-10.0, 10.0))
+                    a_s = adv_am.unsqueeze(1)
+                    surr_sel = torch.min(r_sel * a_s, torch.clamp(r_sel, 1.0 - clip_eps, 1.0 + clip_eps) * a_s)
+                    loss_sel = -((surr_sel * lm_f).sum(dim=-1) / lm_cnt).mean()
+                    loss_pol = loss_pol + 1.0 * loss_sel
+
+                    sp_t = torch.sigmoid(sel_logits * inv_t).clamp(1e-5, 1.0 - 1e-5)
+                    sel_ent = (-(sp_t * sp_t.log() + (1.0 - sp_t) * (1.0 - sp_t).log()) * lm_f).sum(dim=-1) / lm_cnt
+                    ent_sel_mean = sel_ent.mean()
+                    ent_tot = ent_tot + 1.0 * ent_sel_mean
+                    ent_sel_val = float(ent_sel_mean.item())
+
+                if train_value and val_pred is not None and wdl_logits is not None:
+                    b_ret = g["ret"].index_select(0, mb_idx)
+                    loss_mse = F.mse_loss(val_pred.float(), b_ret.clamp(-1.0, 1.0))
+                    hw = g["has_wdl"].index_select(0, mb_idx)
+                    if bool(hw.any()):
+                        b_wdl = g["wdl"].index_select(0, mb_idx)
+                        loss_ce = F.cross_entropy(wdl_logits[hw].float(), b_wdl[hw], label_smoothing=0.03)
+                        loss_val = 0.5 * loss_mse + 0.5 * loss_ce
+                    else:
+                        loss_val = loss_mse
                 else:
-                    loss_val = loss_mse
-            else:
-                loss_val = zero
+                    loss_val = zero
 
-            loss = loss_pol + float(val_coef) * loss_val - float(ent_coef) * ent_tot
+                loss = loss_pol + float(val_coef) * loss_val - float(ent_coef) * ent_tot
 
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), float(max_grad_norm))
-            opt.step()
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                nn.utils.clip_grad_norm_(model.parameters(), float(max_grad_norm))
+                opt.step()
 
-            kl_v = float(approx_kl.item())
-            pol_sum += float(loss_pol.item())
-            val_sum += float(loss_val.item())
-            ent_a_sum += float(ent_act.item())
-            ent_s_sum += ent_sel_val
-            kl_sum += kl_v
-            ep_kl_sum += kl_v
-            clip_sum += float(((r_act - 1.0).abs() > clip_eps).float().mean().item())
-            n_b += 1
-            ep_b += 1
+                kl_v = float(approx_kl.item())
+                pol_sum += float(loss_pol.item())
+                val_sum += float(loss_val.item())
+                ent_a_sum += float(ent_act.item())
+                ent_s_sum += ent_sel_val
+                kl_sum += kl_v
+                ep_kl_sum += kl_v
+                clip_sum += float(((r_act - 1.0).abs() > clip_eps).float().mean().item())
+                n_b += 1
+                ep_b += 1
 
-            # Mid-epoch KL guard prevents multi-minibatch overshoot when policy entropy tightens
-            if float(target_kl) > 0.0 and ep_b >= 4 and (ep_kl_sum / ep_b) > 1.5 * float(target_kl):
+                # Mid-epoch KL guard prevents multi-minibatch overshoot when policy entropy tightens
+                if float(target_kl) > 0.0 and ep_b >= 4 and (ep_kl_sum / ep_b) > 1.5 * float(target_kl):
+                    stopped_early = True
+                    break
+
+            if stopped_early or (float(target_kl) > 0.0 and ep_b > 0 and (ep_kl_sum / ep_b) > 1.5 * float(target_kl)):
                 stopped_early = True
                 break
-
-        if stopped_early or (float(target_kl) > 0.0 and ep_b > 0 and (ep_kl_sum / ep_b) > 1.5 * float(target_kl)):
-            stopped_early = True
-            break
+    finally:
+        g.clear()
 
     model.eval()
     return {
-        "n": len(samples),
+        "n": n_samples,
         "pol": round(pol_sum / max(1, n_b), 4),
         "val": round(val_sum / max(1, n_b), 4),
         "ent_act": round(ent_a_sum / max(1, n_b), 3),
@@ -1051,8 +1373,9 @@ def collect_gpu_selfplay_rollout(
     speed_bonus: float = 0.05,
     seed_cursor: int = 100000,
     rng: Optional[random.Random] = None,
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any], int]:
-    """Run ``B`` full lockstep episodes (compacting finished envs out every tick) with GPU-batched PFSP.
+    opp_model_cache: Optional[Dict[str, Tuple[int, GalconGen7Transformer]]] = None,
+) -> Tuple[Gen7TensorBuffer, Dict[str, Any], int]:
+    """Run ``B`` full lockstep episodes directly into a flat ``Gen7TensorBuffer`` with cached GPU PFSP.
 
     Running complete episodes up to ``min(rollout_steps, max_ticks)`` (default ``240``) ensures
     100% of games finish naturally on every iteration so every tick receives exact terminal
@@ -1062,6 +1385,7 @@ def collect_gpu_selfplay_rollout(
         rng = random.Random(seed_cursor)
     B = vec_env.n_envs
     max_p = vec_env.max_p
+    max_t_cap = vec_env.max_t
     eff_max_ticks = min(int(max_ticks), int(rollout_steps)) if int(rollout_steps) > 0 else int(max_ticks)
 
     # Partition envs into Live Self-Play (both seats learn) vs PFSP League (learner vs snapshot)
@@ -1073,9 +1397,28 @@ def collect_gpu_selfplay_rollout(
 
     opp_models: List[GalconGen7Transformer] = []
     opp_snap_ids: List[int] = []
+    if opp_model_cache is not None:
+        live_paths = {str(e["path"]) for e in pfsp_pool.entries}
+        for stale_p in [k for k in opp_model_cache if k not in live_paths]:
+            opp_model_cache.pop(stale_p, None)
     for entry in pfsp_entries:
-        om, _, _, _, _ = load_gen7_bundle(entry["path"], device=device)
-        om.eval()
+        p_str = str(entry["path"])
+        om: Optional[GalconGen7Transformer] = None
+        if opp_model_cache is not None:
+            try:
+                mt_ns = Path(p_str).stat().st_mtime_ns
+            except OSError:
+                mt_ns = -1
+            hit = opp_model_cache.get(p_str)
+            if hit is not None and hit[0] == mt_ns:
+                om = hit[1]
+            else:
+                om, _, _, _, _ = load_gen7_bundle(p_str, device=device)
+                om.eval()
+                opp_model_cache[p_str] = (mt_ns, om)
+        if om is None:
+            om, _, _, _, _ = load_gen7_bundle(p_str, device=device)
+            om.eval()
         opp_models.append(om)
         opp_snap_ids.append(int(entry["id"]))
 
@@ -1113,22 +1456,51 @@ def collect_gpu_selfplay_rollout(
             e_i += 1
     vec_env.reset_all(specs)
 
-    # Map each (env_idx, seat) learner stream -> stream_id
-    stream_map: Dict[Tuple[int, int], int] = {}
-    stream_grp: List[str] = []
+    # Precompute compact stream_id lookup (B, 2) and integer group_id (0 = sp, 1..k = pfsp opp group)
+    stream_id_lookup = np.full((B, 2), -1, dtype=np.int32)
+    stream_group_ids_list: List[int] = []
     for e in range(b_sp):
-        for pl in (1, 2):
-            stream_map[(e, pl)] = len(stream_grp)
-            stream_grp.append("sp")
+        for pl_i in (0, 1):
+            stream_id_lookup[e, pl_i] = len(stream_group_ids_list)
+            stream_group_ids_list.append(0)
     for e in range(b_sp, B):
-        pl = int(env_learner_seat[e])
-        sid = opp_snap_ids[int(env_opp_grp[e])]
-        stream_map[(e, pl)] = len(stream_grp)
-        stream_grp.append(f"pfsp:{sid}")
+        pl_i = int(env_learner_seat[e]) - 1
+        stream_id_lookup[e, pl_i] = len(stream_group_ids_list)
+        stream_group_ids_list.append(1 + int(env_opp_grp[e]))
 
-    n_streams = len(stream_grp)
-    streams: List[List[Dict[str, Any]]] = [[] for _ in range(n_streams)]
-    stream_done = [False] * n_streams
+    n_streams = len(stream_group_ids_list)
+    stream_group_ids = np.asarray(stream_group_ids_list, dtype=np.int32)
+    stream_done = np.zeros(n_streams, dtype=np.bool_)
+    stream_wdl = np.ones(n_streams, dtype=np.int64)
+    stream_has_wdl = np.zeros(n_streams, dtype=np.bool_)
+
+    # Pre-allocate flat compact rollout arrays (zero per-step dict allocation / re-collation)
+    cap = n_streams * max(1, eff_max_ticks)
+    buf_tok = np.zeros((cap, max_t_cap, GEN7_TOKEN_DIM), dtype=np.float16)
+    buf_coords = np.zeros((cap, max_t_cap, 2), dtype=np.float16)
+    buf_ftgt = np.full((cap, max_t_cap), -1, dtype=np.int16)
+    buf_tok_mask = np.zeros((cap, max_t_cap), dtype=np.bool_)
+    buf_planet_mask = np.zeros((cap, max_p), dtype=np.bool_)
+    buf_legal_tgt = np.zeros((cap, max_p), dtype=np.bool_)
+    buf_glob = np.empty((cap, GEN7_GLOB_DIM), dtype=np.float32)
+    buf_act_idx = np.empty(cap, dtype=np.int64)
+    buf_pct_bucket = np.empty(cap, dtype=np.int64)
+    buf_has_pct = np.empty(cap, dtype=np.bool_)
+    buf_has_policy = np.empty(cap, dtype=np.bool_)
+    buf_sel_t = np.zeros((cap, max_t_cap), dtype=np.uint8)
+    buf_sel_ex = np.zeros((cap, max_t_cap, GEN7_SEL_EXTRA_DIM), dtype=np.float16)
+    buf_legal_s = np.zeros((cap, max_t_cap), dtype=np.bool_)
+    buf_old_lp_act = np.empty(cap, dtype=np.float32)
+    buf_old_lp_pct = np.empty(cap, dtype=np.float32)
+    buf_old_lp_sel = np.zeros((cap, max_t_cap), dtype=np.float16)
+    buf_val = np.empty(cap, dtype=np.float32)
+    buf_reward = np.empty(cap, dtype=np.float32)
+    buf_done = np.empty(cap, dtype=np.bool_)
+    buf_sid = np.empty(cap, dtype=np.int32)
+    buf_group_id = np.empty(cap, dtype=np.int32)
+    cursor = 0
+    obs_max_t = max_p
+    tick_meta: List[Tuple[np.ndarray, int, int]] = []
 
     stats: Dict[str, Any] = {
         "games": 0,
@@ -1152,38 +1524,28 @@ def collect_gpu_selfplay_rollout(
             break
         obs = vec_env.extract_both_seats(trim_fleets=True, active_indices=active_envs)
         cur_t = int(obs["cur_t"])
+        if cur_t > obs_max_t:
+            obs_max_t = cur_t
 
-        # Collect active learner rows & per-snapshot opponent rows inside [0..2K-1]
-        l_obs_rows: List[int] = []
-        l_pos_list: List[int] = []
-        l_env_list: List[int] = []
-        l_seat_list: List[int] = []
-        opp_buckets: List[Tuple[List[int], List[int], List[int]]] = [([], [], []) for _ in range(len(opp_models))]
+        # Vectorized partition of active envs into self-play (both seats) and PFSP (learner + opp)
+        is_pfsp_k = env_is_pfsp[active_envs]
+        sp_pos = np.flatnonzero(~is_pfsp_k)
+        pfsp_pos = np.flatnonzero(is_pfsp_k)
+        pfsp_envs = active_envs[pfsp_pos]
+        pfsp_pl = env_learner_seat[pfsp_envs]
+        pfsp_l_obs = np.where(pfsp_pl == 1, pfsp_pos, K + pfsp_pos)
 
-        for pos, e_raw in enumerate(active_envs):
-            e = int(e_raw)
-            if not env_is_pfsp[e]:
-                l_obs_rows.append(pos)
-                l_pos_list.append(pos)
-                l_env_list.append(e)
-                l_seat_list.append(1)
-                l_obs_rows.append(K + pos)
-                l_pos_list.append(pos)
-                l_env_list.append(e)
-                l_seat_list.append(2)
-            else:
-                pl = int(env_learner_seat[e])
-                opp_pl = 2 if pl == 1 else 1
-                l_obs_rows.append(pos if pl == 1 else K + pos)
-                l_pos_list.append(pos)
-                l_env_list.append(e)
-                l_seat_list.append(pl)
-                g_i = int(env_opp_grp[e])
-                opp_buckets[g_i][0].append(pos if opp_pl == 1 else K + pos)
-                opp_buckets[g_i][1].append(pos)
-                opp_buckets[g_i][2].append(opp_pl)
+        l_obs_arr = np.concatenate([sp_pos, K + sp_pos, pfsp_l_obs]).astype(np.int64, copy=False)
+        l_pos_arr = np.concatenate([sp_pos, sp_pos, pfsp_pos]).astype(np.int64, copy=False)
+        l_env_arr = active_envs[l_pos_arr]
+        l_seat_arr = np.concatenate(
+            [
+                np.ones(len(sp_pos), dtype=np.int32),
+                np.full(len(sp_pos), 2, dtype=np.int32),
+                pfsp_pl,
+            ]
+        )
 
-        l_obs_arr = np.asarray(l_obs_rows, dtype=np.int64)
         act_l = _batched_gen7_act(
             model,
             obs,
@@ -1202,42 +1564,54 @@ def collect_gpu_selfplay_rollout(
         p2_pct = np.full(K, 9, dtype=np.int32)
         p2_sel = np.zeros((K, cur_t), dtype=np.uint8)
 
-        for j in range(len(l_obs_rows)):
-            pos = l_pos_list[j]
-            if l_seat_list[j] == 1:
-                p1_tgt[pos] = act_l["tgt_slot"][j]
-                p1_pct[pos] = act_l["pct_bucket"][j]
-                p1_sel[pos] = act_l["sel_bits"][j]
-            else:
-                p2_tgt[pos] = act_l["tgt_slot"][j]
-                p2_pct[pos] = act_l["pct_bucket"][j]
-                p2_sel[pos] = act_l["sel_bits"][j]
+        m1 = l_seat_arr == 1
+        m2 = ~m1
+        if np.any(m1):
+            pos1 = l_pos_arr[m1]
+            p1_tgt[pos1] = act_l["tgt_slot"][m1]
+            p1_pct[pos1] = act_l["pct_bucket"][m1]
+            p1_sel[pos1] = act_l["sel_bits"][m1]
+        if np.any(m2):
+            pos2 = l_pos_arr[m2]
+            p2_tgt[pos2] = act_l["tgt_slot"][m2]
+            p2_pct[pos2] = act_l["pct_bucket"][m2]
+            p2_sel[pos2] = act_l["sel_bits"][m2]
 
-        for g_idx, om in enumerate(opp_models):
-            g_obs, g_pos, g_seats = opp_buckets[g_idx]
-            if not g_obs:
-                continue
-            use_greedy = (g_idx % 2 == 0)
-            act_o = _batched_gen7_act(
-                om,
-                obs,
-                np.asarray(g_obs, dtype=np.int64),
-                device,
-                max_p,
-                temperature=opp_temperature,
-                greedy=use_greedy,
-                margin_hold=True,
-                need_value=False,
-            )
-            for j, (pos, pl) in enumerate(zip(g_pos, g_seats)):
-                if pl == 1:
-                    p1_tgt[pos] = act_o["tgt_slot"][j]
-                    p1_pct[pos] = act_o["pct_bucket"][j]
-                    p1_sel[pos] = act_o["sel_bits"][j]
-                else:
-                    p2_tgt[pos] = act_o["tgt_slot"][j]
-                    p2_pct[pos] = act_o["pct_bucket"][j]
-                    p2_sel[pos] = act_o["sel_bits"][j]
+        if len(pfsp_pos) > 0 and opp_models:
+            pfsp_grps = env_opp_grp[pfsp_envs]
+            pfsp_opp_pl = 3 - pfsp_pl
+            pfsp_opp_obs = np.where(pfsp_opp_pl == 1, pfsp_pos, K + pfsp_pos)
+            for g_idx, om in enumerate(opp_models):
+                gm = pfsp_grps == g_idx
+                if not np.any(gm):
+                    continue
+                g_obs = pfsp_opp_obs[gm]
+                g_pos = pfsp_pos[gm]
+                g_pl = pfsp_opp_pl[gm]
+                use_greedy = (g_idx % 2 == 0)
+                act_o = _batched_gen7_act(
+                    om,
+                    obs,
+                    g_obs.astype(np.int64, copy=False),
+                    device,
+                    max_p,
+                    temperature=opp_temperature,
+                    greedy=use_greedy,
+                    margin_hold=True,
+                    need_value=False,
+                )
+                om1 = g_pl == 1
+                om2 = ~om1
+                if np.any(om1):
+                    op1 = g_pos[om1]
+                    p1_tgt[op1] = act_o["tgt_slot"][om1]
+                    p1_pct[op1] = act_o["pct_bucket"][om1]
+                    p1_sel[op1] = act_o["sel_bits"][om1]
+                if np.any(om2):
+                    op2 = g_pos[om2]
+                    p2_tgt[op2] = act_o["tgt_slot"][om2]
+                    p2_pct[op2] = act_o["pct_bucket"][om2]
+                    p2_sel[op2] = act_o["sel_bits"][om2]
 
         prev_phi_p1 = vec_env.phi_p1[active_envs].copy()
         res = vec_env.step_both_seats(
@@ -1251,48 +1625,71 @@ def collect_gpu_selfplay_rollout(
         phi_next_p1 = res["phi_p1"]
 
         stats["ticks_total"] += K
-        for j in range(len(l_obs_rows)):
-            pos = l_pos_list[j]
-            e = l_env_list[j]
-            pl = l_seat_list[j]
-            s_id = stream_map[(e, pl)]
-            is_done = bool(done_arr[pos])
-            phi_prev = float(prev_phi_p1[pos]) if pl == 1 else -float(prev_phi_p1[pos])
-            phi_next = float(phi_next_p1[pos]) if pl == 1 else -float(phi_next_p1[pos])
+        M = int(len(l_obs_arr))
+        if M > 0:
+            r0, r1 = cursor, cursor + M
+            cursor = r1
+            sids_arr = stream_id_lookup[l_env_arr, l_seat_arr - 1]
+            sign_arr = np.where(m1, 1.0, -1.0).astype(np.float32)
+            phi_prev_arr = prev_phi_p1[l_pos_arr].astype(np.float32) * sign_arr
+            phi_next_arr = phi_next_p1[l_pos_arr].astype(np.float32) * sign_arr
+            is_done_arr = done_arr[l_pos_arr] != 0
+            win_l = win_arr[l_pos_arr]
+            tick_l = tick_arr[l_pos_arr].astype(np.float32)
 
-            if pl == 1:
-                stats["sends"] += int(res["sends_p1"][pos])
-                stats["redirs"] += int(res["redirs_p1"][pos])
-            else:
-                stats["sends"] += int(res["sends_p2"][pos])
-                stats["redirs"] += int(res["redirs_p2"][pos])
+            sp_fac = speed_bonus * np.maximum(0.0, 1.0 - tick_l / max(1.0, float(eff_max_ticks)))
+            term_r = np.where(win_l == l_seat_arr, 1.0 + sp_fac, np.where(win_l == 0, 0.0, -1.0 - sp_fac)).astype(np.float32)
+            step_r = np.where(
+                is_done_arr,
+                pbrs_coef * (0.0 - phi_prev_arr) + term_r,
+                pbrs_coef * (gamma * phi_next_arr - phi_prev_arr),
+            ).astype(np.float32)
 
-            if is_done:
-                w = int(win_arr[pos])
-                sp_fac = speed_bonus * max(0.0, 1.0 - float(tick_arr[pos]) / max(1.0, float(eff_max_ticks)))
-                if w == pl:
-                    term_r, wdl_t = 1.0 + sp_fac, 2
-                elif w == 0:
-                    term_r, wdl_t = 0.0, 1
-                else:
-                    term_r, wdl_t = -1.0 - sp_fac, 0
-                step_r = pbrs_coef * (0.0 - phi_prev) + term_r
-            else:
-                step_r = pbrs_coef * (gamma * phi_next - phi_prev)
+            if np.any(m1):
+                stats["sends"] += int(res["sends_p1"][l_pos_arr[m1]].sum())
+                stats["redirs"] += int(res["redirs_p1"][l_pos_arr[m1]].sum())
+            if np.any(m2):
+                stats["sends"] += int(res["sends_p2"][l_pos_arr[m2]].sum())
+                stats["redirs"] += int(res["redirs_p2"][l_pos_arr[m2]].sum())
 
-            tr = _pack_stream_step(obs, act_l, l_obs_rows[j], j, max_p, step_r, is_done, stream_grp[s_id])
-            streams[s_id].append(tr)
+            buf_tok[r0:r1, :cur_t] = obs["tok"][l_obs_arr]
+            buf_coords[r0:r1, :cur_t] = obs["coords"][l_obs_arr]
+            buf_ftgt[r0:r1, :cur_t] = obs["ftgt"][l_obs_arr]
+            buf_tok_mask[r0:r1, :cur_t] = obs["tok_mask"][l_obs_arr]
+            buf_planet_mask[r0:r1] = obs["planet_mask"][l_obs_arr]
+            buf_legal_tgt[r0:r1] = obs["legal_tgt"][l_obs_arr]
+            buf_glob[r0:r1] = obs["glob"][l_obs_arr]
+            buf_act_idx[r0:r1] = act_l["act_idx"]
+            buf_pct_bucket[r0:r1] = act_l["pct_bucket"]
+            buf_has_pct[r0:r1] = act_l["has_pct"] != 0
+            buf_has_policy[r0:r1] = act_l["has_policy"] != 0
+            buf_sel_t[r0:r1, :cur_t] = act_l["sel_bits"]
+            buf_sel_ex[r0:r1, :cur_t] = act_l["sel_ex"]
+            buf_legal_s[r0:r1, :cur_t] = act_l["legal_sel"] != 0
+            buf_old_lp_act[r0:r1] = act_l["lp_act"]
+            buf_old_lp_pct[r0:r1] = act_l["lp_pct"]
+            buf_old_lp_sel[r0:r1, :cur_t] = act_l["lp_sel"]
+            buf_val[r0:r1] = act_l["val"]
+            buf_reward[r0:r1] = step_r
+            buf_done[r0:r1] = is_done_arr
+            buf_sid[r0:r1] = sids_arr
+            buf_group_id[r0:r1] = stream_group_ids[sids_arr]
+            tick_meta.append((sids_arr, r0, r1))
 
-            if is_done:
-                stream_done[s_id] = True
-                for item in streams[s_id]:
-                    item["wdl"] = wdl_t
-                    item["has_wdl"] = 1
+            if np.any(is_done_arr):
+                done_sids = sids_arr[is_done_arr]
+                done_win = win_l[is_done_arr]
+                done_seat = l_seat_arr[is_done_arr]
+                wdl_done = np.where(done_win == done_seat, 2, np.where(done_win == 0, 1, 0)).astype(np.int64)
+                stream_done[done_sids] = True
+                stream_wdl[done_sids] = wdl_done
+                stream_has_wdl[done_sids] = True
 
-        next_active: List[int] = []
-        for pos, e_raw in enumerate(active_envs):
-            e = int(e_raw)
-            if done_arr[pos]:
+        done_pos = np.flatnonzero(done_arr != 0)
+        if len(done_pos) > 0:
+            for pos_raw in done_pos:
+                pos = int(pos_raw)
+                e = int(active_envs[pos])
                 stats["games"] += 1
                 stats["ep_len_sum"] += int(tick_arr[pos])
                 if env_is_pfsp[e]:
@@ -1312,12 +1709,10 @@ def collect_gpu_selfplay_rollout(
                         acc[2] += 1
                 else:
                     stats["sp_games"] += 1
-            else:
-                next_active.append(e)
-        active_envs = np.asarray(next_active, dtype=np.int64)
+            active_envs = active_envs[done_arr == 0]
 
-    # Exact GAE across all completed streams (and value bootstrap if any episode hit a shorter cap)
-    boot_by_stream: Dict[int, float] = {}
+    # Exact vectorized GAE across all completed streams (and value bootstrap if any hit rollout cap)
+    next_v = np.zeros(n_streams, dtype=np.float32)
     if len(active_envs) > 0:
         obs_rem = vec_env.extract_both_seats(trim_fleets=True, active_indices=active_envs)
         K_rem = int(len(active_envs))
@@ -1327,36 +1722,64 @@ def collect_gpu_selfplay_rollout(
             e = int(e_raw)
             if not env_is_pfsp[e]:
                 rem_rows.extend([pos, K_rem + pos])
-                rem_sids.extend([stream_map[(e, 1)], stream_map[(e, 2)]])
+                rem_sids.extend([int(stream_id_lookup[e, 0]), int(stream_id_lookup[e, 1])])
             else:
                 pl = int(env_learner_seat[e])
                 rem_rows.append(pos if pl == 1 else K_rem + pos)
-                rem_sids.append(stream_map[(e, pl)])
+                rem_sids.append(int(stream_id_lookup[e, pl - 1]))
         bvals = _batched_gen7_value(model, obs_rem, np.asarray(rem_rows, dtype=np.int64), device)
         for s_id, bv in zip(rem_sids, bvals):
-            boot_by_stream[s_id] = float(bv)
+            if not stream_done[s_id]:
+                next_v[s_id] = float(bv)
 
-    all_transitions: List[Dict[str, Any]] = []
-    for s_id, seq in enumerate(streams):
-        if not seq:
-            continue
-        gae = 0.0
-        next_v = 0.0 if stream_done[s_id] else boot_by_stream.get(s_id, 0.0)
-        for t in range(len(seq) - 1, -1, -1):
-            st = seq[t]
-            mask = 0.0 if st["done"] else 1.0
-            delta = st["reward"] + gamma * next_v * mask - st["val"]
-            gae = delta + gamma * gae_lambda * mask * gae
-            st["adv"] = float(gae)
-            st["ret"] = float(gae + st["val"])
-            next_v = st["val"]
-        all_transitions.extend(seq)
+    buf_adv = np.empty(cursor, dtype=np.float32)
+    buf_ret = np.empty(cursor, dtype=np.float32)
+    gae = np.zeros(n_streams, dtype=np.float32)
+    for sids_arr, r0, r1 in reversed(tick_meta):
+        r = buf_reward[r0:r1]
+        v = buf_val[r0:r1]
+        m = 1.0 - buf_done[r0:r1].astype(np.float32)
+        nv = next_v[sids_arr]
+        delta = r + gamma * nv * m - v
+        g_cur = delta + gamma * gae_lambda * m * gae[sids_arr]
+        buf_adv[r0:r1] = g_cur
+        buf_ret[r0:r1] = g_cur + v
+        gae[sids_arr] = g_cur
+        next_v[sids_arr] = v
+
+    sids_used = buf_sid[:cursor]
+    out_buf = Gen7TensorBuffer(
+        max_p=max_p,
+        max_t=obs_max_t,
+        tok=buf_tok[:cursor, :obs_max_t],
+        coords=buf_coords[:cursor, :obs_max_t],
+        ftgt=buf_ftgt[:cursor, :obs_max_t],
+        tok_mask=buf_tok_mask[:cursor, :obs_max_t],
+        planet_mask=buf_planet_mask[:cursor],
+        legal_tgt=buf_legal_tgt[:cursor],
+        glob=buf_glob[:cursor],
+        act_idx=buf_act_idx[:cursor],
+        pct_bucket=buf_pct_bucket[:cursor],
+        has_pct=buf_has_pct[:cursor],
+        has_policy=buf_has_policy[:cursor],
+        sel_t=buf_sel_t[:cursor, :obs_max_t],
+        sel_ex=buf_sel_ex[:cursor, :obs_max_t],
+        legal_s=buf_legal_s[:cursor, :obs_max_t],
+        old_lp_act=buf_old_lp_act[:cursor],
+        old_lp_pct=buf_old_lp_pct[:cursor],
+        old_lp_sel=buf_old_lp_sel[:cursor, :obs_max_t],
+        adv=buf_adv,
+        ret=buf_ret,
+        wdl=stream_wdl[sids_used],
+        has_wdl=stream_has_wdl[sids_used],
+        group_id=buf_group_id[:cursor],
+    )
 
     for sid, (w, d, l) in stats["pfsp_by_snap"].items():
         if w + d + l > 0:
             pfsp_pool.update_wr(sid, w, d, l)
 
-    return all_transitions, stats, seed_cursor
+    return out_buf, stats, seed_cursor
 
 
 # ---------------------------------------------------------------------------
@@ -1402,6 +1825,7 @@ def train_selfplay(
     seed_base: int = 100000,
     arena_root: Path = DEFAULT_ARENA_ROOT,
     drop_opening: bool = False,
+    tb_dir: Optional[str | Path] = None,
     device: str | torch.device = "auto",
     on_iter_end: Optional[Any] = None,
 ) -> Path:
@@ -1453,14 +1877,17 @@ def train_selfplay(
         opening_model = None
 
     main_model.to(dev)
-    opt = torch.optim.AdamW(main_model.parameters(), lr=float(lr), weight_decay=1e-4)
+    opt = _build_adamw(main_model.parameters(), lr=float(lr), weight_decay=1e-4, device=dev)
     if state_ckpt.is_file() and not init_ckpt:
         try:
             st_blob = torch.load(str(state_ckpt), map_location="cpu", weights_only=False)
             if "opt_state_dict" in st_blob:
                 opt.load_state_dict(st_blob["opt_state_dict"])
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[gen7 selfplay] Optimizer state load fallback ({exc}); re-initializing AdamW.", flush=True)
+
+    tb_writer = _open_tb_writer(tb_dir)
+    opp_model_cache: Dict[str, Tuple[int, GalconGen7Transformer]] = {}
 
     n_params = sum(p.numel() for p in main_model.parameters())
     active_anchors = _resolve_gen7_anchors(arena_root)
@@ -1483,193 +1910,231 @@ def train_selfplay(
     anc_ckpt_tmp = l_dir / "anchor_cur.pt"
     rng = random.Random(seed_cursor + 1337)
 
-    with Gen7VecEnv(n_envs=n_envs, max_p=26, max_f=GEN7_MAX_FLEETS, n_threads=cpp_threads) as vec_env:
-        with contextlib.ExitStack() as stack:
-            anc_ex: Optional[ProcessPoolExecutor] = (
-                stack.enter_context(ProcessPoolExecutor(max_workers=max(1, int(anchor_workers)), mp_context=_mp_context_for_workers()))
-                if (use_anchors and int(anchor_workers) > 1)
-                else None
-            )
-
-            for local_it in range(1, int(iters) + 1):
-                if float(max_hours) > 0.0 and local_it > 1 and (time.time() - t_start) / 3600.0 >= float(max_hours):
-                    print(f"[gen7 selfplay] Reached {max_hours:.2f}h cap after {local_it - 1} iters; stopping cleanly.", flush=True)
-                    break
-
-                it = start_iter + local_it
-                t0 = time.perf_counter()
-                if int(schedule_total_iters) > 0:
-                    prog = min(1.0, float(it - 1) / max(1.0, float(int(schedule_total_iters) - 1)))
-                else:
-                    prog = min(1.0, float(local_it - 1) / max(1.0, float(iters - 1)))
-                cur_lr = float(lr_end) + 0.5 * (float(lr) - float(lr_end)) * (1.0 + math.cos(math.pi * prog))
-                cur_ent = float(ent_coef_start) + (float(ent_coef_end) - float(ent_coef_start)) * prog
-                for pg in opt.param_groups:
-                    pg["lr"] = cur_lr
-
-                # 1. GPU-Batched Self-Play + PFSP Rollout
-                t_r0 = time.perf_counter()
-                transitions, r_stats, seed_cursor = collect_gpu_selfplay_rollout(
-                    vec_env,
-                    main_model,
-                    pfsp_pool,
-                    device=dev,
-                    rollout_steps=rollout_steps,
-                    selfplay_frac=selfplay_frac,
-                    pfsp_k_opps=pfsp_k_opps,
-                    s16_frac=s16_frac,
-                    noredir_frac=noredir_frac,
-                    temperature=temperature,
-                    pbrs_coef=pbrs_coef,
-                    seed_cursor=seed_cursor,
-                    rng=rng,
-                )
-                dt_roll = time.perf_counter() - t_r0
-
-                # 2. Optional High-Tier Anchor Sparring (fast classic bots + our own Gen 6 champions; strictly zero wafflenn!)
-                anc_str = ""
-                anc_games = 0
-                if use_anchors and (local_it % max(1, int(anchor_every_iters)) == 0):
-                    save_gen7_checkpoint(anc_ckpt_tmp, main_model, opening_model=opening_model, opening_swap_t=swap_t)
-                    n_anc = int(anchor_episodes)
-                    n_pairs = max(1, (n_anc + 1) // 2)
-                    ep_list: List[Dict[str, Any]] = []
-                    for pi in range(n_pairs):
-                        opp_s = active_anchors[(it * 7 + pi) % len(active_anchors)]
-                        is_s16 = (pi % 5 == 0)
-                        sd = seed_cursor
-                        seed_cursor += 1
-                        for seat in (1, 2):
-                            if len(ep_list) >= n_anc:
-                                break
-                            ep_list.append(
-                                {
-                                    "seed": sd,
-                                    "seat": seat,
-                                    "opp_spec": opp_s,
-                                    "num_planets": 16 if is_s16 else 26,
-                                    "width": 480.0 if is_s16 else 618.0,
-                                    "height": 320.0 if is_s16 else 412.0,
-                                    "max_ticks": 240,
-                                    "allow_redirect": True,
-                                }
-                            )
-                    nw = max(1, int(anchor_workers))
-                    chunks = _pack_anchor_chunks(ep_list, nw)
-                    tasks = [
-                        {
-                            "ckpt_path": str(anc_ckpt_tmp),
-                            "episodes": ch,
-                            "arena_root": str(arena_root),
-                            "temperature": float(temperature),
-                            "pbrs_coef": float(pbrs_coef),
-                        }
-                        for ch in chunks
-                    ]
-                    if anc_ex is None:
-                        anc_outs = [_anchor_rollout_worker(tk) for tk in tasks]
-                    else:
-                        anc_outs = [f.result() for f in as_completed([anc_ex.submit(_anchor_rollout_worker, tk) for tk in tasks])]
-                    aw = ad = al = 0
-                    for tr_a, st_a in anc_outs:
-                        transitions.extend(tr_a)
-                        aw += st_a["wins"]
-                        ad += st_a["draws"]
-                        al += st_a["losses"]
-                    anc_games = aw + ad + al
-                    anc_wr = 100.0 * (aw + 0.5 * ad) / max(1, anc_games)
-                    anc_str = f" anc={aw}-{ad}-{al}({anc_wr:4.1f}%)"
-
-                # 3. Un-leashed Clipped PPO Update on GPU
-                t_u0 = time.perf_counter()
-                upd = _ppo_update_gen7(
-                    main_model,
-                    opt,
-                    transitions,
-                    ppo_epochs=ppo_epochs,
-                    batch_size=batch_size,
-                    clip_eps=clip_eps,
-                    ent_coef=cur_ent,
-                    val_coef=val_coef,
-                    target_kl=target_kl,
-                    temperature=temperature,
-                    train_value=True,
-                    device=dev,
-                )
-                dt_upd = time.perf_counter() - t_u0
-
-                iter_games = int(r_stats["games"]) + anc_games
-                total_games += iter_games
-                dt_tot = time.perf_counter() - t0
-                g_per_min = iter_games * 60.0 / max(0.05, dt_tot)
-                t_per_sec = float(r_stats["ticks_total"]) / max(0.05, dt_roll)
-                mean_len = float(r_stats["ep_len_sum"]) / max(1, int(r_stats["games"]))
-                pfsp_tot = int(r_stats["pfsp_w"] + r_stats["pfsp_d"] + r_stats["pfsp_l"])
-                pfsp_wr = 100.0 * (r_stats["pfsp_w"] + 0.5 * r_stats["pfsp_d"]) / max(1, pfsp_tot) if pfsp_tot > 0 else 50.0
-                snd_pt = float(r_stats["sends"]) / max(1, len(transitions))
-                rdr_pt = float(r_stats["redirs"]) / max(1, len(transitions))
-
-                # 4. Periodic League Snapshot Promotion & Atomic State Save
-                snap_note = ""
-                if int(snap_every_iters) > 0 and (local_it % int(snap_every_iters) == 0):
-                    pin = (total_games // 50000) > ((total_games - iter_games) // 50000)
-                    ent_s = pfsp_pool.add_snapshot(
-                        main_model,
-                        opening_model=opening_model,
-                        iter_idx=it,
-                        total_games=total_games,
-                        pinned=pin,
-                        tag=f"it{it}",
-                    )
-                    snap_note = f" +snap#{ent_s['id']}"
-
-                meta_cur = {
-                    **meta,
-                    "stage": "gen7_selfplay",
-                    "iter": it,
-                    "total_games": total_games,
-                    "seed_cursor": seed_cursor,
-                    "arch": f"L{main_model.n_layers}_D{main_model.d_model}",
-                }
-                if local_it % max(1, min(5, int(snap_every_iters))) == 0 or local_it == int(iters):
-                    save_gen7_checkpoint(
-                        out_p,
-                        main_model,
-                        opening_model=opening_model,
-                        noredir_model=noredir_model,
-                        opening_swap_t=swap_t,
-                        meta=meta_cur,
-                        fp16=True,
-                    )
-                    tmp_st = state_ckpt.with_suffix(".tmp")
-                    torch.save(
-                        {
-                            "model_config": dict(main_model.config),
-                            "model_state_dict": {k: v.detach().cpu() for k, v in main_model.state_dict().items()},
-                            "opening_model_config": dict(opening_model.config) if opening_model is not None else None,
-                            "opening_state_dict": {k: v.detach().cpu() for k, v in opening_model.state_dict().items()} if opening_model is not None else None,
-                            "opt_state_dict": opt.state_dict(),
-                            "iter": it,
-                            "total_games": total_games,
-                            "seed_cursor": seed_cursor,
-                            "meta": meta_cur,
-                        },
-                        str(tmp_st),
-                    )
-                    tmp_st.replace(state_ckpt)
-
-                print(
-                    f"[gen7 it {it:4d}] g={iter_games:3d} (tot={total_games:7,d} | {g_per_min:6.0f} g/m | {t_per_sec:6.0f} env-t/s) "
-                    f"len={mean_len:5.1f} snd/t={snd_pt:.2f} rdr/t={rdr_pt:.2f} pfsp={pfsp_wr:4.1f}%({pfsp_tot}){anc_str} | "
-                    f"pol={upd['pol']:+.3f} val={upd['val']:.3f} kl={upd['kl']:.4f} cl={upd['clip']:.2f} "
-                    f"ent={upd['ent_act']:.2f}/{upd['ent_sel']:.2f} lr={cur_lr:.1e} ({dt_roll:.1f}s+{dt_upd:.1f}s){snap_note}",
-                    flush=True,
+    try:
+        with Gen7VecEnv(n_envs=n_envs, max_p=26, max_f=GEN7_MAX_FLEETS, n_threads=cpp_threads) as vec_env:
+            with contextlib.ExitStack() as stack:
+                anc_ex: Optional[ProcessPoolExecutor] = (
+                    stack.enter_context(ProcessPoolExecutor(max_workers=max(1, int(anchor_workers)), mp_context=_mp_context_for_workers()))
+                    if (use_anchors and int(anchor_workers) > 1)
+                    else None
                 )
 
-                if on_iter_end is not None:
-                    stop_req = on_iter_end(it, total_games, out_p, pfsp_pool, main_model, opening_model)
-                    if stop_req:
+                for local_it in range(1, int(iters) + 1):
+                    if float(max_hours) > 0.0 and local_it > 1 and (time.time() - t_start) / 3600.0 >= float(max_hours):
+                        print(f"[gen7 selfplay] Reached {max_hours:.2f}h cap after {local_it - 1} iters; stopping cleanly.", flush=True)
                         break
+
+                    it = start_iter + local_it
+                    t0 = time.perf_counter()
+                    if int(schedule_total_iters) > 0:
+                        prog = min(1.0, float(it - 1) / max(1.0, float(int(schedule_total_iters) - 1)))
+                    else:
+                        prog = min(1.0, float(local_it - 1) / max(1.0, float(iters - 1)))
+                    cur_lr = float(lr_end) + 0.5 * (float(lr) - float(lr_end)) * (1.0 + math.cos(math.pi * prog))
+                    cur_ent = float(ent_coef_start) + (float(ent_coef_end) - float(ent_coef_start)) * prog
+                    for pg in opt.param_groups:
+                        pg["lr"] = cur_lr
+
+                    # 1. GPU-Batched Self-Play + PFSP Rollout (directly into compact Gen7TensorBuffer)
+                    t_r0 = time.perf_counter()
+                    roll_buf, r_stats, seed_cursor = collect_gpu_selfplay_rollout(
+                        vec_env,
+                        main_model,
+                        pfsp_pool,
+                        device=dev,
+                        rollout_steps=rollout_steps,
+                        selfplay_frac=selfplay_frac,
+                        pfsp_k_opps=pfsp_k_opps,
+                        s16_frac=s16_frac,
+                        noredir_frac=noredir_frac,
+                        temperature=temperature,
+                        pbrs_coef=pbrs_coef,
+                        seed_cursor=seed_cursor,
+                        rng=rng,
+                        opp_model_cache=opp_model_cache,
+                    )
+                    dt_roll = time.perf_counter() - t_r0
+
+                    # 2. Optional High-Tier Anchor Sparring (fast classic bots + our own Gen 6 champions; strictly zero wafflenn!)
+                    anc_str = ""
+                    anc_games = 0
+                    anc_wr_val: Optional[float] = None
+                    train_buf = roll_buf
+                    if use_anchors and (local_it % max(1, int(anchor_every_iters)) == 0):
+                        save_gen7_checkpoint(anc_ckpt_tmp, main_model, opening_model=opening_model, opening_swap_t=swap_t)
+                        n_anc = int(anchor_episodes)
+                        n_pairs = max(1, (n_anc + 1) // 2)
+                        ep_list: List[Dict[str, Any]] = []
+                        for pi in range(n_pairs):
+                            opp_s = active_anchors[(it * 7 + pi) % len(active_anchors)]
+                            is_s16 = (pi % 5 == 0)
+                            sd = seed_cursor
+                            seed_cursor += 1
+                            for seat in (1, 2):
+                                if len(ep_list) >= n_anc:
+                                    break
+                                ep_list.append(
+                                    {
+                                        "seed": sd,
+                                        "seat": seat,
+                                        "opp_spec": opp_s,
+                                        "num_planets": 16 if is_s16 else 26,
+                                        "width": 480.0 if is_s16 else 618.0,
+                                        "height": 320.0 if is_s16 else 412.0,
+                                        "max_ticks": 240,
+                                        "allow_redirect": True,
+                                    }
+                                )
+                        nw = max(1, int(anchor_workers))
+                        chunks = _pack_anchor_chunks(ep_list, nw)
+                        tasks = [
+                            {
+                                "ckpt_path": str(anc_ckpt_tmp),
+                                "episodes": ch,
+                                "arena_root": str(arena_root),
+                                "temperature": float(temperature),
+                                "pbrs_coef": float(pbrs_coef),
+                            }
+                            for ch in chunks
+                        ]
+                        if anc_ex is None:
+                            anc_outs = [_anchor_rollout_worker(tk) for tk in tasks]
+                        else:
+                            anc_outs = [f.result() for f in as_completed([anc_ex.submit(_anchor_rollout_worker, tk) for tk in tasks])]
+                        aw = ad = al = 0
+                        anc_tr_all: List[Dict[str, Any]] = []
+                        for tr_a, st_a in anc_outs:
+                            anc_tr_all.extend(tr_a)
+                            aw += st_a["wins"]
+                            ad += st_a["draws"]
+                            al += st_a["losses"]
+                        if anc_tr_all:
+                            anc_buf = _pack_dict_transitions_to_buffer(anc_tr_all, min_max_p=roll_buf.max_p)
+                            train_buf = Gen7TensorBuffer.concat([roll_buf, anc_buf])
+                        anc_games = aw + ad + al
+                        anc_wr_val = 100.0 * (aw + 0.5 * ad) / max(1, anc_games)
+                        anc_str = f" anc={aw}-{ad}-{al}({anc_wr_val:4.1f}%)"
+
+                    # 3. Un-leashed Clipped PPO Update on GPU (single upload + GPU minibatch slicing)
+                    t_u0 = time.perf_counter()
+                    upd = _ppo_update_gen7(
+                        main_model,
+                        opt,
+                        train_buf,
+                        ppo_epochs=ppo_epochs,
+                        batch_size=batch_size,
+                        clip_eps=clip_eps,
+                        ent_coef=cur_ent,
+                        val_coef=val_coef,
+                        target_kl=target_kl,
+                        temperature=temperature,
+                        train_value=True,
+                        device=dev,
+                    )
+                    dt_upd = time.perf_counter() - t_u0
+
+                    iter_games = int(r_stats["games"]) + anc_games
+                    total_games += iter_games
+                    dt_tot = time.perf_counter() - t0
+                    g_per_min = iter_games * 60.0 / max(0.05, dt_tot)
+                    t_per_sec = float(r_stats["ticks_total"]) / max(0.05, dt_roll)
+                    mean_len = float(r_stats["ep_len_sum"]) / max(1, int(r_stats["games"]))
+                    pfsp_tot = int(r_stats["pfsp_w"] + r_stats["pfsp_d"] + r_stats["pfsp_l"])
+                    pfsp_wr = 100.0 * (r_stats["pfsp_w"] + 0.5 * r_stats["pfsp_d"]) / max(1, pfsp_tot) if pfsp_tot > 0 else 50.0
+                    snd_pt = float(r_stats["sends"]) / max(1, len(train_buf))
+                    rdr_pt = float(r_stats["redirs"]) / max(1, len(train_buf))
+
+                    if tb_writer is not None:
+                        tb_writer.add_scalar("train/policy_loss", float(upd["pol"]), total_games)
+                        tb_writer.add_scalar("train/value_loss", float(upd["val"]), total_games)
+                        tb_writer.add_scalar("train/approx_kl", float(upd["kl"]), total_games)
+                        tb_writer.add_scalar("train/clip_frac", float(upd["clip"]), total_games)
+                        tb_writer.add_scalar("train/ent_act", float(upd["ent_act"]), total_games)
+                        tb_writer.add_scalar("train/ent_sel", float(upd["ent_sel"]), total_games)
+                        tb_writer.add_scalar("train/lr", float(cur_lr), total_games)
+                        tb_writer.add_scalar("train/early_stop", float(upd.get("early_stop", 0)), total_games)
+                        tb_writer.add_scalar("league/pfsp_wr", float(pfsp_wr), total_games)
+                        if anc_wr_val is not None:
+                            tb_writer.add_scalar("league/anchor_wr", float(anc_wr_val), total_games)
+                        tb_writer.add_scalar("league/ep_len", float(mean_len), total_games)
+                        tb_writer.add_scalar("league/sends_per_tick", float(snd_pt), total_games)
+                        tb_writer.add_scalar("league/redirs_per_tick", float(rdr_pt), total_games)
+                        tb_writer.add_scalar("perf/games_per_min", float(g_per_min), total_games)
+                        tb_writer.add_scalar("perf/env_ticks_per_sec", float(t_per_sec), total_games)
+                        tb_writer.add_scalar("perf/dt_roll_s", float(dt_roll), total_games)
+                        tb_writer.add_scalar("perf/dt_upd_s", float(dt_upd), total_games)
+                        if local_it % 5 == 0 or local_it == int(iters):
+                            tb_writer.flush()
+
+                    # 4. Periodic League Snapshot Promotion & Atomic State Save
+                    snap_note = ""
+                    if int(snap_every_iters) > 0 and (local_it % int(snap_every_iters) == 0):
+                        pin = (total_games // 50000) > ((total_games - iter_games) // 50000)
+                        ent_s = pfsp_pool.add_snapshot(
+                            main_model,
+                            opening_model=opening_model,
+                            iter_idx=it,
+                            total_games=total_games,
+                            pinned=pin,
+                            tag=f"it{it}",
+                        )
+                        snap_note = f" +snap#{ent_s['id']}"
+
+                    meta_cur = {
+                        **meta,
+                        "stage": "gen7_selfplay",
+                        "iter": it,
+                        "total_games": total_games,
+                        "seed_cursor": seed_cursor,
+                        "arch": f"L{main_model.n_layers}_D{main_model.d_model}",
+                    }
+                    if local_it % max(1, min(5, int(snap_every_iters))) == 0 or local_it == int(iters):
+                        save_gen7_checkpoint(
+                            out_p,
+                            main_model,
+                            opening_model=opening_model,
+                            noredir_model=noredir_model,
+                            opening_swap_t=swap_t,
+                            meta=meta_cur,
+                            fp16=True,
+                        )
+                        tmp_st = state_ckpt.with_suffix(".tmp")
+                        torch.save(
+                            {
+                                "model_config": dict(main_model.config),
+                                "model_state_dict": {k: v.detach().cpu() for k, v in main_model.state_dict().items()},
+                                "opening_model_config": dict(opening_model.config) if opening_model is not None else None,
+                                "opening_state_dict": {k: v.detach().cpu() for k, v in opening_model.state_dict().items()} if opening_model is not None else None,
+                                "opt_state_dict": opt.state_dict(),
+                                "iter": it,
+                                "total_games": total_games,
+                                "seed_cursor": seed_cursor,
+                                "meta": meta_cur,
+                            },
+                            str(tmp_st),
+                        )
+                        tmp_st.replace(state_ckpt)
+
+                    print(
+                        f"[gen7 it {it:4d}] g={iter_games:3d} (tot={total_games:7,d} | {g_per_min:6.0f} g/m | {t_per_sec:6.0f} env-t/s) "
+                        f"len={mean_len:5.1f} snd/t={snd_pt:.2f} rdr/t={rdr_pt:.2f} pfsp={pfsp_wr:4.1f}%({pfsp_tot}){anc_str} | "
+                        f"pol={upd['pol']:+.3f} val={upd['val']:.3f} kl={upd['kl']:.4f} cl={upd['clip']:.2f} "
+                        f"ent={upd['ent_act']:.2f}/{upd['ent_sel']:.2f} lr={cur_lr:.1e} ({dt_roll:.1f}s+{dt_upd:.1f}s){snap_note}",
+                        flush=True,
+                    )
+
+                    if on_iter_end is not None:
+                        stop_req = on_iter_end(it, total_games, out_p, pfsp_pool, main_model, opening_model)
+                        if stop_req:
+                            break
+    finally:
+        if tb_writer is not None:
+            try:
+                tb_writer.flush()
+                tb_writer.close()
+            except Exception:
+                pass
+        opp_model_cache.clear()
 
     pfsp_pool.save()
     return out_p
@@ -1974,6 +2439,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sp.add_argument("--seed-base", type=int, default=100000)
     sp.add_argument("--arena-root", default=str(DEFAULT_ARENA_ROOT))
     sp.add_argument("--drop-opening", action="store_true", help="Clear any persisted opening_model on resume to train a single unified net.")
+    sp.add_argument("--tb-dir", default="", help="Optional TensorBoard log directory for native tfevents scalar logging.")
     sp.add_argument("--device", default="auto")
 
     op = sub.add_parser("train_opening", help="Stage 2 Dedicated Opening Specialist (t < 10.0s) RL.")
@@ -2034,6 +2500,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             seed_base=args.seed_base,
             arena_root=Path(args.arena_root),
             drop_opening=bool(args.drop_opening),
+            tb_dir=args.tb_dir or None,
             device=args.device,
         )
     elif args.cmd == "train_opening":
