@@ -1,37 +1,45 @@
-# Gen 7 PFSP Self-Play Telemetry - `gen7_b62` (CHECKPOINT)
+# Gen 7 PFSP Self-Play Telemetry - `gen7_b63` (CHECKPOINT)
 
-- **Updated:** `2026-12-07 19:46:20 UTC` | **Elapsed:** `0.88h`
+- **Updated:** `2026-12-07 20:10:09 UTC` | **Elapsed:** `1.28h`
 
 ## Latest Held-Out Benchmark
 
 | Suite | Elo | Rank | W-D-L (Score) | Latency | Key H2H |
 |---|---:|---:|---:|---:|---|
-| `pure_26r_40k` | **1750.1 +/- 74.6** | #4/15 | 82-0-78 (51.2%) | 8.1 ms/t | wafflenn_im5:3-17 wafflenn:2-18 waffleopt:16-4 waffle:13-7 counter:15-5 |
-| `pure_26r_50k` | **1695.6 +/- 74.0** | #4/15 | 75-0-85 (46.9%) | 8.0 ms/t | wafflenn_im5:0-20 wafflenn:2-18 waffleopt:16-4 waffle:16-4 counter:19-1 |
-| `pure_16r_40k` | **1347.0 +/- 46.0** | #4/27 | 64-0-64 (50.0%) | 6.7 ms/t | wafflenn_im5:1-15 wafflenn:0-16 waffleopt:16-0 waffle:11-5 hivemind:12-4 |
-| `search_26r_40k` | **1754.5 +/- 74.9** | #4/15 | 82-0-78 (51.2%) | 29.7 ms/t | wafflenn_im5:0-20 wafflenn:1-19 waffleopt:15-5 waffle:15-5 counter:17-3 |
-| `search_26r_50k` | **1815.3 +/- 75.9** | #4/15 | 89-0-71 (55.6%) | 30.8 ms/t | wafflenn_im5:1-19 wafflenn:2-18 waffleopt:17-3 waffle:17-3 counter:18-2 |
+| `pure_26r_40k` | **1634.2 +/- 73.3** | #5/15 | 67-0-93 (41.9%) | 8.3 ms/t | wafflenn_im5:0-20 wafflenn:1-19 waffleopt:14-6 waffle:11-9 counter:13-7 |
+| `pure_26r_50k` | **1779.8 +/- 75.4** | #4/15 | 85-0-75 (53.1%) | 8.0 ms/t | wafflenn_im5:1-19 wafflenn:1-19 waffleopt:15-5 waffle:17-3 counter:17-3 |
+| `pure_16r_40k` | **1163.0 +/- 44.9** | #7/27 | 42-1-85 (33.2%) | 6.9 ms/t | wafflenn_im5:0-15 wafflenn:1-15 waffleopt:10-6 waffle:7-9 hivemind:9-7 |
 
-### Wave `gen7_b62` Automated Diagnostics & Self-Steering
+### Wave `gen7_b63` Automated Diagnostics & Self-Steering
 
-- **Health flags:** `opening_hole=False` (`wn t40 prod_d=-41`, `wo t30=+41`), `midgame_passive=False` (`wn mid rdr/t=1.27`), `eval_overfit=False`, `s16_dip=False`, `seed_gap(pure/search)=0.0/0.0`, `stagnation=0`
+- **Health flags:** `opening_hole=False` (`wn t40 prod_d=-95`, `wo t30=+60`), `midgame_passive=False` (`wn mid rdr/t=0.96`), `eval_overfit=False`, `s16_dip=False`, `seed_gap(pure/search)=0.0/0.0`, `stagnation=0`
 
 | Probe Opp | Record (Len) | Open Tempo (`hold` / `snd/t` / `rdr/t`) | Mid Tempo (`hold` / `snd/t` / `rdr/t`) | `t=20` prod | `t=40` prod (`val`) | `t=80` prod |
 |---|---:|---|---|---:|---:|---:|
-| `arena:wafflenn` | 2-0-14 (168t) | 6%/1.07/4.00 (opp 20%/0.95/1.36) | 7%/0.49/1.27 (opp 56%/0.60/0.58) | -5 | -41 (`-0.35`) | -213 |
-| `arena:waffleopt` | 13-0-3 (154t) | 6%/1.01/4.48 (opp 10%/0.74/1.45) | 8%/0.78/5.97 (opp 29%/0.76/1.37) | -6 | +48 (`+0.32`) | +26 |
+| `arena:wafflenn` | 1-0-15 (145t) | 8%/1.01/3.47 (opp 19%/0.98/1.17) | 10%/0.53/0.96 (opp 59%/0.62/0.48) | -26 | -95 (`-0.47`) | -241 |
+| `arena:waffleopt` | 10-0-6 (185t) | 10%/1.07/3.41 (opp 9%/0.81/1.46) | 22%/0.69/4.25 (opp 19%/0.89/1.03) | +28 | -20 (`+0.24`) | -65 |
 
 ### Gen 7.5 Live Flight Recorder (`ALERT` | bottleneck=`red_flag_bug`)
 - **Freeze Scan (`20` eval seeds):** `0` deadlocks | tick-0 send=`100%` | first move mean/max=`0.0/0t`
-- **Held-Out Value & Action Health (`86` probe states):** `val_mse=0.281` | `sign_acc=88.4%` | `P(HOLD) open/mid=1.6%/9.6%` | `MarginTarget=0.0%` | `hold_lp=-24.84 (min -136.46)` | `ent_act open/mid=1.44/1.62`
-- **PFSP League Health:** `pool=11` | `game_span=158,208g` | `wr_ema=[37%..81%]` | `obsolete_pinned=0`
-- **RED FLAGS:** `hold_head_collapsed (p_hold_mid=0.096, hold_lp_min=-136.46)`
+- **Held-Out Value & Action Health (`86` probe states):** `val_mse=0.241` | `sign_acc=90.7%` | `P(HOLD) open/mid=0.9%/5.8%` | `MarginTarget=0.0%` | `hold_lp=-24.38 (min -130.16)` | `ent_act open/mid=1.18/1.71`
+- **PFSP League Health:** `pool=15` | `game_span=167,088g` | `wr_ema=[41%..78%]` | `obsolete_pinned=0`
+- **RED FLAGS:** `hold_head_collapsed (p_hold_mid=0.058, hold_lp_min=-130.16)`
+- **Plateau Watch:** 2-block delta `-27.7` Elo (`search_lift=+0.0` Elo)
+
+#### Live Plateau Decoding A/B Sweep (`arena:waffleopt`, 12g/variant)
+| Variant | W-D-L | Win% | Δ vs Base | Mean Len |
+|---|---:|---:|---:|---:|
+| `argmax_hold` | 10-0-2 | 83.3% | +8.3% | 193.7t |
+| `aggressive (-0.45 hold)` | 9-0-3 | 75.0% | +0.0% | 175.1t |
+| `baseline` | 9-0-3 | 75.0% | +0.0% | 175.1t |
+| `multi_surge (thr=0.38)` | 9-0-3 | 75.0% | +0.0% | 170.8t |
+| `patient (+0.45 hold)` | 9-0-3 | 75.0% | +0.0% | 175.1t |
+| `focused_send (thr=0.62)` | 5-0-7 | 41.7% | -33.3% | 168.7t |
 
 ## Progression
 
 | Block | Games | Pure 26 Avg (40k/50k) | Search 26 Avg | 16p | Status |
 |---|---:|---:|---:|---:|---|
-| `gen7_b38` | 190,816 | 1587.2 (1503.2/1671.2) | 1629.9 | 1102.6 | CHECKPOINT |
 | `gen7_b39` | 199,136 | 1641.1 (1577.5/1704.7) | 1680.1 | 1272.5 | CHECKPOINT |
 | `gen7_b40` | 207,456 | 1551.8 (1467.8/1635.9) | 1628.2 | 1202.6 | CHECKPOINT |
 | `gen7_b41` | 215,776 | 1617.0 (1542.4/1691.5) | 1631.8 | 1209.2 | CHECKPOINT |
@@ -56,3 +64,4 @@
 | `gen7_b60` | 345,488 | 1641.6 (1617.6/1665.6) | 1675.7 | 1198.2 | CHECKPOINT |
 | `gen7_b61` | 274,576 | 1750.6 (1703.7/1797.4) | 1849.0 | 1181.3 | PR_OPEN |
 | `gen7_b62` | 283,456 | 1722.8 (1750.1/1695.6) | 1784.9 | 1347.0 | CHECKPOINT |
+| `gen7_b63` | 292,336 | 1707.0 (1634.2/1779.8) | 0.0 | 1163.0 | CHECKPOINT |
