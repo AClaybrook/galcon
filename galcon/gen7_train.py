@@ -158,8 +158,8 @@ _DEFAULT_MACHINE_TIERS: Dict[str, Dict[str, Any]] = {
         "iters_per_block": 35,
         "anchor_episodes": 16,
         "anchor_every": 3,
-        "max_cpp_threads": 10,
-        "max_anchor_workers": 10,
+        "max_cpp_threads": 8,
+        "max_anchor_workers": 6,
         "max_eval_workers": 12,
         "cpu_reserve": 2,
     },
@@ -170,8 +170,8 @@ _DEFAULT_MACHINE_TIERS: Dict[str, Dict[str, Any]] = {
         "iters_per_block": 45,
         "anchor_episodes": 16,
         "anchor_every": 3,
-        "max_cpp_threads": 10,
-        "max_anchor_workers": 10,
+        "max_cpp_threads": 8,
+        "max_anchor_workers": 6,
         "max_eval_workers": 12,
         "cpu_reserve": 2,
     },
@@ -182,8 +182,8 @@ _DEFAULT_MACHINE_TIERS: Dict[str, Dict[str, Any]] = {
         "iters_per_block": 50,
         "anchor_episodes": 20,
         "anchor_every": 3,
-        "max_cpp_threads": 20,
-        "max_anchor_workers": 18,
+        "max_cpp_threads": 16,
+        "max_anchor_workers": 10,
         "max_eval_workers": 20,
         "cpu_reserve": 2,
     },
@@ -194,8 +194,8 @@ _DEFAULT_MACHINE_TIERS: Dict[str, Dict[str, Any]] = {
         "iters_per_block": 50,
         "anchor_episodes": 24,
         "anchor_every": 3,
-        "max_cpp_threads": 24,
-        "max_anchor_workers": 20,
+        "max_cpp_threads": 20,
+        "max_anchor_workers": 14,
         "max_eval_workers": 24,
         "cpu_reserve": 2,
     },
@@ -206,8 +206,8 @@ _DEFAULT_MACHINE_TIERS: Dict[str, Dict[str, Any]] = {
         "iters_per_block": 55,
         "anchor_episodes": 32,
         "anchor_every": 4,
-        "max_cpp_threads": 40,
-        "max_anchor_workers": 28,
+        "max_cpp_threads": 32,
+        "max_anchor_workers": 20,
         "max_eval_workers": 32,
         "cpu_reserve": 4,
     },
@@ -1207,8 +1207,14 @@ class Gen7TensorBuffer:
 
     def to_device(self, dev: torch.device) -> Dict[str, torch.Tensor]:
         nb = dev.type == "cuda"
+
         def _mv(arr: np.ndarray) -> torch.Tensor:
             t = torch.from_numpy(np.ascontiguousarray(arr))
+            if nb:
+                try:
+                    t = t.pin_memory()
+                except RuntimeError:
+                    pass
             return t.to(dev, non_blocking=nb)
 
         return {
@@ -1468,6 +1474,64 @@ def _make_length_bucketed_batches(
     return batches
 
 
+def _maybe_compile_encode(
+    model: GalconGen7Transformer,
+    dev: torch.device,
+    enabled: bool,
+) -> Tuple[Any, bool]:
+    """Optionally torch.compile model.encode on bf16 CUDA GPUs with safe eager fallback."""
+    if not enabled or dev.type != "cuda" or not hasattr(torch, "compile"):
+        return model.encode, False
+    try:
+        if not torch.cuda.is_bf16_supported():
+            return model.encode, False
+        compiled = torch.compile(model.encode, mode="default", dynamic=True)
+        return compiled, True
+    except Exception as exc:
+        print(f"[gen7 compile] torch.compile skipped ({exc}); using eager encode.", flush=True)
+        return model.encode, False
+
+
+def _build_gpu_length_buckets(
+    tok_mask: torch.Tensor,
+    max_p: int,
+) -> List[Tuple[int, torch.Tensor]]:
+    """Group rollout rows into up to 4 compact token-width buckets (34/42/58/max_t) on GPU.
+
+    Preserves exact mathematical equivalence (every valid token lies strictly inside ``[:b_t]``)
+    while cutting O(T^2) attention FLOPs 2-4x on opening/early-midgame ticks and stabilizing shapes
+    for ``torch.compile``.
+    """
+    n_rows, obs_max_t = int(tok_mask.shape[0]), int(tok_mask.shape[1])
+    if n_rows == 0:
+        return []
+    dev = tok_mask.device
+    max_f_obs = max(0, obs_max_t - int(max_p))
+    if max_f_obs <= 8:
+        return [(obs_max_t, torch.arange(n_rows, device=dev, dtype=torch.long))]
+
+    # Exact 1-based end index of the rightmost True token per row (handles both contiguous & sparse masks)
+    pos_1 = torch.arange(1, obs_max_t + 1, device=dev, dtype=torch.long).unsqueeze(0)
+    row_end = (tok_mask.long() * pos_1).amax(dim=1)
+
+    caps_raw = [int(max_p) + 8, int(max_p) + 16, int(max_p) + 32, obs_max_t]
+    caps: List[int] = []
+    for c in caps_raw:
+        c_clamped = min(obs_max_t, max(int(max_p), c))
+        if not caps or c_clamped > caps[-1]:
+            caps.append(c_clamped)
+
+    buckets: List[Tuple[int, torch.Tensor]] = []
+    prev_cap = -1
+    for cap in caps:
+        mask = (row_end > prev_cap) & (row_end <= cap)
+        idx = mask.nonzero(as_tuple=False).squeeze(-1)
+        if int(idx.numel()) > 0:
+            buckets.append((cap, idx))
+        prev_cap = cap
+    return buckets
+
+
 def _ppo_update_gen7(
     model: GalconGen7Transformer,
     opt: torch.optim.Optimizer,
@@ -1487,18 +1551,22 @@ def _ppo_update_gen7(
     max_grad_norm: float = 0.5,
     temperature: float = 0.90,
     train_value: bool = True,
+    bucket_minibatches: bool = True,
+    encode_fn: Optional[Any] = None,
     device: Optional[str | torch.device] = None,
 ) -> Dict[str, float]:
-    """Run on-policy Clipped PPO on a GPU-resident tensor buffer with Primary+Secondary factorization & KataGo aux heads."""
+    """Run on-policy Clipped PPO on a GPU-resident length-bucketed tensor buffer with NaN-Guard."""
     n_samples = len(samples)
     if n_samples < 16:
         return {
             "n": n_samples, "pol": 0.0, "val": 0.0, "aux_own": 0.0, "aux_prod": 0.0,
-            "ent_act": 0.0, "ent_sel": 0.0, "p_hold": 0.0, "kl": 0.0, "clip": 0.0, "early_stop": 0,
+            "ent_act": 0.0, "ent_sel": 0.0, "p_hold": 0.0, "kl": 0.0, "clip": 0.0,
+            "early_stop": 0, "nan_skips": 0,
         }
 
     dev = _resolve_device(device) if device is not None else next(model.parameters()).device
     model.eval()  # LayerNorm-only; keep dropout off to match eval-mode rollouts identically
+    enc_call = encode_fn if encode_fn is not None else model.encode
 
     buf = samples if isinstance(samples, Gen7TensorBuffer) else _pack_dict_transitions_to_buffer(samples)
 
@@ -1520,33 +1588,49 @@ def _ppo_update_gen7(
     g = buf.to_device(dev)
     has_any_aux = bool(buf.aux_valid.any()) and (float(aux_own_coef) > 0.0 or float(aux_prod_coef) > 0.0)
     max_p = int(buf.max_p)
+    obs_max_t = int(g["tok"].shape[1])
 
     eff_bs = min(int(batch_size), max(32, n_samples // 4))
     gen = torch.Generator(device=dev)
     gen.manual_seed(n_samples * 31 + 7)
+    mb_rng = random.Random(n_samples * 131 + 17)
     inv_t = 1.0 / max(0.1, float(temperature))
     zero = torch.tensor(0.0, device=dev)
 
+    gpu_buckets = (
+        _build_gpu_length_buckets(g["tok_mask"], max_p)
+        if bucket_minibatches
+        else [(obs_max_t, torch.arange(n_samples, device=dev, dtype=torch.long))]
+    )
+
     pol_sum = val_sum = aux_o_sum = aux_p_sum = ent_a_sum = ent_s_sum = phold_sum = kl_sum = clip_sum = 0.0
     n_b = 0
+    nan_skips = 0
     stopped_early = False
 
     try:
         for _ in range(max(1, int(ppo_epochs))):
             ep_kl_sum = 0.0
             ep_b = 0
-            # Pure i.i.d. minibatch shuffling on GPU ensures every Adam step mixes s16/s26 and early/late states
-            perm = torch.randperm(n_samples, generator=gen, device=dev)
-            for s_off in range(0, n_samples, eff_bs):
-                mb_idx = perm[s_off : s_off + eff_bs]
-                if int(mb_idx.numel()) < 4:
+            # Shuffle inside each length bucket, then interleave minibatches randomly across buckets
+            epoch_batches: List[Tuple[int, torch.Tensor]] = []
+            for b_t, b_rows in gpu_buckets:
+                b_n = int(b_rows.numel())
+                if b_n < 4:
                     continue
+                b_perm = b_rows[torch.randperm(b_n, generator=gen, device=dev)]
+                for s_off in range(0, b_n, eff_bs):
+                    mb = b_perm[s_off : s_off + eff_bs]
+                    if int(mb.numel()) >= 4:
+                        epoch_batches.append((b_t, mb))
+            mb_rng.shuffle(epoch_batches)
 
-                b_tok = g["tok"].index_select(0, mb_idx).float()
-                b_coords = g["coords"].index_select(0, mb_idx).float()
-                b_ftgt = g["ftgt"].index_select(0, mb_idx).long()
+            for b_t, mb_idx in epoch_batches:
+                b_tok = g["tok"].index_select(0, mb_idx)[:, :b_t].float()
+                b_coords = g["coords"].index_select(0, mb_idx)[:, :b_t].float()
+                b_ftgt = g["ftgt"].index_select(0, mb_idx)[:, :b_t].long()
                 b_glob = g["glob"].index_select(0, mb_idx)
-                b_tok_mask = g["tok_mask"].index_select(0, mb_idx)
+                b_tok_mask = g["tok_mask"].index_select(0, mb_idx)[:, :b_t]
                 b_planet_mask = g["planet_mask"].index_select(0, mb_idx)
                 b_legal_tgt = g["legal_tgt"].index_select(0, mb_idx)
                 b_has_policy = g["has_policy"].index_select(0, mb_idx)
@@ -1554,7 +1638,7 @@ def _ppo_update_gen7(
                     continue
 
                 with _amp_ctx(dev):
-                    h_cls, h_ent = model.encode(b_tok, b_coords, b_ftgt, b_glob, b_tok_mask)
+                    h_cls, h_ent = enc_call(b_tok, b_coords, b_ftgt, b_glob, b_tok_mask)
                     if train_value:
                         act_logits, wdl_logits, val_pred = model.decode_target_and_value(
                             h_cls, h_ent, b_tok_mask, b_planet_mask, legal_target_mask=b_legal_tgt
@@ -1607,8 +1691,8 @@ def _ppo_update_gen7(
                 if bool(am.any()):
                     am_rows = mb_idx[am]
                     tslot = (b_act_idx[am] - 1).clamp(min=0)
-                    b_sel_ex = g["sel_ex"].index_select(0, am_rows).float()
-                    b_legal_s = g["legal_s"].index_select(0, am_rows)
+                    b_sel_ex = g["sel_ex"].index_select(0, am_rows)[:, :b_t].float()
+                    b_legal_s = g["legal_s"].index_select(0, am_rows)[:, :b_t]
                     with _amp_ctx(dev):
                         pct_logits, sel_logits = model.decode_pct_and_sources(
                             h_cls[am], h_ent[am], tslot, b_sel_ex, b_legal_s
@@ -1631,10 +1715,10 @@ def _ppo_update_gen7(
                         ent_pct_w = (-(logp_pct_all.exp() * logp_pct_all.clamp(min=-30.0)).sum(dim=-1)).sum() / pm_cnt
                         ent_tot = ent_tot + float(pct_ent_weight) * ent_pct_w
 
-                    b_sel_t = g["sel_t"].index_select(0, am_rows).float()
-                    b_old_lp_sel = g["old_lp_sel"].index_select(0, am_rows).float()
+                    b_sel_t = g["sel_t"].index_select(0, am_rows)[:, :b_t].float()
+                    b_old_lp_sel = g["old_lp_sel"].index_select(0, am_rows)[:, :b_t].float()
                     b_prim = g["prim_idx"].index_select(0, am_rows).long()
-                    has_prim = (b_prim >= 0) & b_legal_s.any(dim=-1)
+                    has_prim = (b_prim >= 0) & (b_prim < b_t) & b_legal_s.any(dim=-1)
 
                     if bool(has_prim.any()):
                         # Exact Primary Categorical + Secondary Bernoulli PPO update (occurrence-weighted by / pm_cnt)
@@ -1736,8 +1820,15 @@ def _ppo_update_gen7(
                 )
 
                 opt.zero_grad(set_to_none=True)
+                if not bool(torch.isfinite(loss.detach()).item()):
+                    nan_skips += 1
+                    continue
                 loss.backward()
-                nn.utils.clip_grad_norm_(model.parameters(), float(max_grad_norm))
+                gnorm = nn.utils.clip_grad_norm_(model.parameters(), float(max_grad_norm))
+                if not bool(torch.isfinite(gnorm.detach()).item()):
+                    opt.zero_grad(set_to_none=True)
+                    nan_skips += 1
+                    continue
                 opt.step()
 
                 kl_v = float((approx_kl + 0.5 * kl_sel_val).item())
@@ -1778,6 +1869,7 @@ def _ppo_update_gen7(
         "kl": round(kl_sum / max(1, n_b), 4),
         "clip": round(clip_sum / max(1, n_b), 3),
         "early_stop": 1 if stopped_early else 0,
+        "nan_skips": int(nan_skips),
     }
 
 
@@ -2408,6 +2500,7 @@ def train_selfplay(
     drop_opening: bool = False,
     migrate_gen75: bool = False,
     seed_snaps: Optional[Sequence[str | Path]] = None,
+    torch_compile: bool = False,
     tb_dir: Optional[str | Path] = None,
     device: str | torch.device = "auto",
     on_iter_end: Optional[Any] = None,
@@ -2504,6 +2597,8 @@ def train_selfplay(
 
     tb_writer = _open_tb_writer(tb_dir)
     opp_model_cache: Dict[str, Tuple[int, GalconGen7Transformer]] = {}
+    ppo_encode_fn, using_compile = _maybe_compile_encode(main_model, dev, bool(torch_compile))
+    consec_nan_iters = 0
 
     if seed_snaps and len(pfsp_pool) == 0:
         for sp_item in seed_snaps:
@@ -2573,35 +2668,12 @@ def train_selfplay(
                     for pg in opt.param_groups:
                         pg["lr"] = cur_lr
 
-                    # 1. GPU-Batched Self-Play + PFSP Rollout (directly into compact Gen7TensorBuffer)
-                    t_r0 = time.perf_counter()
-                    roll_buf, r_stats, seed_cursor = collect_gpu_selfplay_rollout(
-                        vec_env,
-                        main_model,
-                        pfsp_pool,
-                        device=dev,
-                        rollout_steps=rollout_steps,
-                        selfplay_frac=selfplay_frac,
-                        pfsp_k_opps=pfsp_k_opps,
-                        s16_frac=s16_frac,
-                        noredir_frac=noredir_frac,
-                        temperature=temperature,
-                        opp_temperature=opp_temperature,
-                        pfsp_greedy_frac=pfsp_greedy_frac,
-                        gamma=gamma,
-                        gae_lambda=gae_lambda,
-                        pbrs_coef=pbrs_coef,
-                        seed_cursor=seed_cursor,
-                        rng=rng,
-                        opp_model_cache=opp_model_cache,
-                    )
-                    dt_roll = time.perf_counter() - t_r0
-
-                    # 2. Optional High-Tier Anchor Sparring (fast classic bots + our own Gen 6 champions; strictly zero wafflenn!)
+                    # 1. Submit Async On-Policy CPU Anchor Rollouts BEFORE GPU rollout so CPU & GPU overlap!
                     anc_str = ""
                     anc_games = 0
                     anc_wr_val: Optional[float] = None
-                    train_buf = roll_buf
+                    anc_futs: Optional[List[Any]] = None
+                    anc_sync_tasks: Optional[List[Dict[str, Any]]] = None
                     if use_anchors and (local_it % max(1, int(anchor_every_iters)) == 0):
                         save_gen7_checkpoint(anc_ckpt_tmp, main_model, opening_model=opening_model, opening_swap_t=swap_t)
                         n_anc = int(anchor_episodes)
@@ -2641,10 +2713,42 @@ def train_selfplay(
                             }
                             for ch in chunks
                         ]
-                        if anc_ex is None:
-                            anc_outs = [_anchor_rollout_worker(tk) for tk in tasks]
+                        if anc_ex is not None:
+                            anc_futs = [anc_ex.submit(_anchor_rollout_worker, tk) for tk in tasks]
                         else:
-                            anc_outs = [f.result() for f in as_completed([anc_ex.submit(_anchor_rollout_worker, tk) for tk in tasks])]
+                            anc_sync_tasks = tasks
+
+                    # 2. GPU-Batched Self-Play + PFSP Rollout (runs concurrently with CPU anchor pool!)
+                    t_r0 = time.perf_counter()
+                    roll_buf, r_stats, seed_cursor = collect_gpu_selfplay_rollout(
+                        vec_env,
+                        main_model,
+                        pfsp_pool,
+                        device=dev,
+                        rollout_steps=rollout_steps,
+                        selfplay_frac=selfplay_frac,
+                        pfsp_k_opps=pfsp_k_opps,
+                        s16_frac=s16_frac,
+                        noredir_frac=noredir_frac,
+                        temperature=temperature,
+                        opp_temperature=opp_temperature,
+                        pfsp_greedy_frac=pfsp_greedy_frac,
+                        gamma=gamma,
+                        gae_lambda=gae_lambda,
+                        pbrs_coef=pbrs_coef,
+                        seed_cursor=seed_cursor,
+                        rng=rng,
+                        opp_model_cache=opp_model_cache,
+                    )
+                    dt_roll = time.perf_counter() - t_r0
+
+                    # Harvest overlapped CPU anchor workers (usually already finished during dt_roll!)
+                    train_buf = roll_buf
+                    if anc_futs is not None or anc_sync_tasks is not None:
+                        if anc_futs is not None:
+                            anc_outs = [f.result() for f in as_completed(anc_futs)]
+                        else:
+                            anc_outs = [_anchor_rollout_worker(tk) for tk in (anc_sync_tasks or [])]
                         aw = ad = al = 0
                         anc_tr_all: List[Dict[str, Any]] = []
                         for tr_a, st_a in anc_outs:
@@ -2659,27 +2763,67 @@ def train_selfplay(
                         anc_wr_val = 100.0 * (aw + 0.5 * ad) / max(1, anc_games)
                         anc_str = f" anc={aw}-{ad}-{al}({anc_wr_val:4.1f}%)"
 
-                    # 3. On-Policy Clipped PPO Update on GPU (Primary+Secondary + KataGo Aux Heads)
+                    # 3. Length-Bucketed GPU PPO Update (Primary+Secondary + KataGo Aux Heads + NaN-Guard)
                     t_u0 = time.perf_counter()
-                    upd = _ppo_update_gen7(
-                        main_model,
-                        opt,
-                        train_buf,
-                        ppo_epochs=ppo_epochs,
-                        batch_size=batch_size,
-                        clip_eps=clip_eps,
-                        ent_coef=cur_ent,
-                        val_coef=val_coef,
-                        sel_ent_weight=sel_ent_weight,
-                        pct_ent_weight=pct_ent_weight,
-                        aux_own_coef=aux_own_coef,
-                        aux_prod_coef=aux_prod_coef,
-                        aux_detach_trunk=(aux_warmup_rem > 0),
-                        target_kl=target_kl,
-                        temperature=temperature,
-                        train_value=True,
-                        device=dev,
-                    )
+                    try:
+                        upd = _ppo_update_gen7(
+                            main_model,
+                            opt,
+                            train_buf,
+                            ppo_epochs=ppo_epochs,
+                            batch_size=batch_size,
+                            clip_eps=clip_eps,
+                            ent_coef=cur_ent,
+                            val_coef=val_coef,
+                            sel_ent_weight=sel_ent_weight,
+                            pct_ent_weight=pct_ent_weight,
+                            aux_own_coef=aux_own_coef,
+                            aux_prod_coef=aux_prod_coef,
+                            aux_detach_trunk=(aux_warmup_rem > 0),
+                            target_kl=target_kl,
+                            temperature=temperature,
+                            train_value=True,
+                            bucket_minibatches=True,
+                            encode_fn=ppo_encode_fn,
+                            device=dev,
+                        )
+                    except Exception as exc:
+                        if using_compile:
+                            print(f"[gen7 compile] Compiled PPO error ({exc}); falling back to eager encode.", flush=True)
+                            using_compile = False
+                            ppo_encode_fn = main_model.encode
+                            upd = _ppo_update_gen7(
+                                main_model,
+                                opt,
+                                train_buf,
+                                ppo_epochs=ppo_epochs,
+                                batch_size=batch_size,
+                                clip_eps=clip_eps,
+                                ent_coef=cur_ent,
+                                val_coef=val_coef,
+                                sel_ent_weight=sel_ent_weight,
+                                pct_ent_weight=pct_ent_weight,
+                                aux_own_coef=aux_own_coef,
+                                aux_prod_coef=aux_prod_coef,
+                                aux_detach_trunk=(aux_warmup_rem > 0),
+                                target_kl=target_kl,
+                                temperature=temperature,
+                                train_value=True,
+                                bucket_minibatches=True,
+                                encode_fn=ppo_encode_fn,
+                                device=dev,
+                            )
+                        else:
+                            raise
+                    if int(upd.get("nan_skips", 0)) > 0:
+                        consec_nan_iters += 1
+                        if using_compile and consec_nan_iters >= 2:
+                            print("[gen7 compile] NaN-Guard triggered 2 iters in a row; falling back to eager encode.", flush=True)
+                            using_compile = False
+                            ppo_encode_fn = main_model.encode
+                            consec_nan_iters = 0
+                    else:
+                        consec_nan_iters = 0
                     if aux_warmup_rem > 0:
                         aux_warmup_rem -= 1
                     dt_upd = time.perf_counter() - t_u0
@@ -3110,6 +3254,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sp.add_argument("--drop-opening", action="store_true", help="Clear any persisted opening_model on resume to train a single unified net.")
     sp.add_argument("--migrate-gen75", action="store_true", help="One-time Gen 7.5 migration (+2.0 hold bias, fresh AdamW, aux trunk warmup).")
     sp.add_argument("--seed-snaps", default="", help="Comma-separated historical Gen 7 checkpoint paths to seed an empty PFSP pool.")
+    sp.add_argument("--torch-compile", action="store_true", help="Compile model.encode with torch.compile on bf16 CUDA GPUs (with NaN-Guard fallback).")
     sp.add_argument("--tb-dir", default="", help="Optional TensorBoard log directory for native tfevents scalar logging.")
     sp.add_argument("--device", default="auto")
 
@@ -3185,6 +3330,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             drop_opening=bool(args.drop_opening),
             migrate_gen75=bool(args.migrate_gen75),
             seed_snaps=seed_snap_list or None,
+            torch_compile=bool(args.torch_compile),
             tb_dir=args.tb_dir or None,
             device=args.device,
         )

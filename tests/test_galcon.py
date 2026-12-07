@@ -6377,11 +6377,11 @@ def test_gen75_phantom_hold_aux_heads_pfsp_and_machine_tiers(tmp_path) -> None:
     p_g4_solo = select_gen7_machine_profile("NVIDIA RTX PRO 6000", 102.0, 48, sp_cfg)
 
     assert p_t4["tier"] == "t4" and p_t4["batch_size"] == 512 and p_t4["cpp_threads"] <= 2
-    assert p_l4["tier"] == "l4" and p_l4["batch_size"] == 1024 and p_l4["cpp_threads"] == 10
+    assert p_l4["tier"] == "l4" and p_l4["batch_size"] == 1024 and p_l4["cpp_threads"] == 8 and p_l4["anchor_workers"] == 6
     assert p_a100["tier"] == "a100" and p_a100["envs"] == 192 and p_a100["batch_size"] == 1536
-    assert p_g4_3l["tier"] == "g4_shared" and p_g4_3l["envs"] == 192 and p_g4_3l["cpp_threads"] == 14
-    assert p_g4_2l["tier"] == "g4_shared_wide" and p_g4_2l["envs"] == 256 and p_g4_2l["cpp_threads"] == 24
-    assert p_g4_solo["tier"] == "g4_solo" and p_g4_solo["envs"] == 384 and p_g4_solo["ppo_epochs"] == 2 and p_g4_solo["cpp_threads"] == 40
+    assert p_g4_3l["tier"] == "g4_shared" and p_g4_3l["envs"] == 192 and p_g4_3l["cpp_threads"] == 14 and p_g4_3l["anchor_workers"] == 10
+    assert p_g4_2l["tier"] == "g4_shared_wide" and p_g4_2l["envs"] == 256 and p_g4_2l["cpp_threads"] == 20 and p_g4_2l["anchor_workers"] == 14
+    assert p_g4_solo["tier"] == "g4_solo" and p_g4_solo["envs"] == 384 and p_g4_solo["ppo_epochs"] == 2 and p_g4_solo["cpp_threads"] == 32
     # Gentle damped LR monotonicity across batch sizes (512 < 1024 < 1536 < 2048)
     assert p_t4["lr"] < p_l4["lr"] < p_a100["lr"] < p_g4_solo["lr"]
     assert p_g4_solo["lr"] / p_l4["lr"] < 1.32  # damped bs^0.35, never full linear scaling
@@ -6391,6 +6391,157 @@ def test_gen75_phantom_hold_aux_heads_pfsp_and_machine_tiers(tmp_path) -> None:
     for ci, cell in enumerate(nb["cells"]):
         if cell.get("cell_type") == "code":
             compile("".join(cell.get("source", [])), f"train_gen7_colab.ipynb#cell{ci}", "exec")
+
+
+def test_gen75_bucketed_ppo_parity_async_anchors_and_watchdog(tmp_path) -> None:
+    """Verify length-bucketed GPU PPO exact parity, NaN-Guard, async anchors, and live flight recorder/A-B sweeper."""
+    import json
+    from pathlib import Path
+
+    import numpy as np
+    import torch
+
+    from galcon.gen7_model import GEN7_GLOB_DIM, GEN7_SEL_EXTRA_DIM, GEN7_TOKEN_DIM, build_galcon_gen7_transformer
+    from galcon.gen7_train import (
+        _build_gpu_length_buckets,
+        _pack_dict_transitions_to_buffer,
+        _ppo_update_gen7,
+        train_selfplay,
+    )
+    from galcon.gen7_watchdog import (
+        audit_pfsp_league,
+        run_gen7_flight_recorder,
+        run_live_ab_sweep,
+    )
+
+    repo_root = Path(__file__).resolve().parent.parent
+
+    # 1. Length-bucketed GPU slicing matches full-width encode() bit-for-bit across all 4 fleet buckets
+    torch.manual_seed(60)
+    model = build_galcon_gen7_transformer(d_model=32, n_heads=4, n_layers=2, dim_ff=64).eval()
+    items = []
+    for idx, fc in enumerate([0, 4, 8, 12, 16, 22, 32, 48] * 4):
+        pc = 26
+        tn = pc + fc
+        tok = np.random.RandomState(idx + 1).randn(tn, GEN7_TOKEN_DIM).astype(np.float16) * 0.2
+        coords = np.random.RandomState(idx + 99).rand(tn, 2).astype(np.float16)
+        ftgt = np.array([-1] * pc + [j % pc for j in range(fc)], dtype=np.int16)
+        items.append(
+            {
+                "p_cnt": pc, "f_cnt": fc, "tok": tok, "coords": coords, "ftgt": ftgt,
+                "legal_tgt": np.ones(pc, dtype=np.uint8),
+                "glob": np.full(GEN7_GLOB_DIM, 0.3, dtype=np.float32),
+                "act_idx": (idx % pc) + 1, "pct_bucket": 9, "has_pct": 1, "has_policy": 1,
+                "prim_idx": 0, "sel_t": np.ones(tn, dtype=np.uint8),
+                "sel_ex": np.ones((tn, GEN7_SEL_EXTRA_DIM), dtype=np.float16) * 0.2,
+                "legal_s": np.ones(tn, dtype=np.uint8),
+                "old_lp_act": -1.5, "old_lp_pct": -1.0, "old_lp_prim": -1.0,
+                "old_lp_sel": np.full(tn, -0.5, dtype=np.float16),
+                "adv": 0.4 if idx % 2 == 0 else -0.4, "ret": 0.2, "wdl": 2, "has_wdl": 1,
+                "stream_group": "sp",
+            }
+        )
+    buf = _pack_dict_transitions_to_buffer(items)
+    g = buf.to_device(torch.device("cpu"))
+    buckets = _build_gpu_length_buckets(g["tok_mask"], buf.max_p)
+    assert len(buckets) == 4  # caps 34, 42, 58, 74
+    seen_rows = 0
+    with torch.no_grad():
+        for b_t, b_rows in buckets:
+            seen_rows += int(b_rows.numel())
+            # Zero active tokens ever truncated beyond b_t
+            assert not bool(g["tok_mask"][b_rows, b_t:].any())
+            hc_full, he_full = model.encode(
+                g["tok"][b_rows].float(), g["coords"][b_rows].float(),
+                g["ftgt"][b_rows].long(), g["glob"][b_rows], g["tok_mask"][b_rows],
+            )
+            hc_trim, he_trim = model.encode(
+                g["tok"][b_rows, :b_t].float(), g["coords"][b_rows, :b_t].float(),
+                g["ftgt"][b_rows, :b_t].long(), g["glob"][b_rows], g["tok_mask"][b_rows, :b_t],
+            )
+            assert torch.allclose(hc_full, hc_trim, atol=1e-5)
+            assert torch.allclose(he_full[:, :b_t], he_trim, atol=1e-5)
+    assert seen_rows == len(buf)
+
+    # 2. Bucketed PPO update succeeds & NaN-Guard skips corrupted batches without poisoning weights
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    upd = _ppo_update_gen7(model, opt, buf, ppo_epochs=1, batch_size=8, bucket_minibatches=True, device="cpu")
+    assert upd["nan_skips"] == 0 and np.isfinite(upd["pol"]) and np.isfinite(upd["val"])
+
+    bad_buf = _pack_dict_transitions_to_buffer(items)
+    bad_buf.tok[:] = np.nan
+    w_before = model.hold_head[-1].weight.detach().clone()
+    upd_bad = _ppo_update_gen7(model, opt, bad_buf, ppo_epochs=1, batch_size=8, bucket_minibatches=True, device="cpu")
+    assert upd_bad["nan_skips"] >= 1
+    assert torch.equal(model.hold_head[-1].weight.detach(), w_before)
+
+    # 3. Async overlapped anchor smoke + --torch-compile safe fallback on CPU
+    ck_async = tmp_path / "async_g75.pt"
+    train_selfplay(
+        out_path=ck_async, league_dir=tmp_path / "async_league",
+        d_model=32, n_heads=4, n_layers=1, dim_ff=64,
+        iters=1, n_envs=2, rollout_steps=12, ppo_epochs=1, batch_size=16,
+        snap_every_iters=1, anchor_episodes=0, torch_compile=True, device="cpu",
+    )
+    assert ck_async.is_file()
+
+    # 4. Live Flight Recorder, Cached Value-Calibration Tape, PFSP Audit & Plateau A/B Sweeper
+    fake_l = tmp_path / "wd_league"
+    fake_l.mkdir()
+    (fake_l / "league_state.json").write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {"id": 1, "total_games": 0, "games": 200, "wr_ema": 0.99, "pinned": True},
+                    {"id": 2, "total_games": 100000, "games": 50, "wr_ema": 0.45, "pinned": False},
+                    {"id": 3, "total_games": 105000, "games": 50, "wr_ema": 0.48, "pinned": False},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    pfsp_a = audit_pfsp_league(fake_l)
+    assert pfsp_a["obsolete_pinned"] == 1 and pfsp_a["game_span"] == 5000
+
+    g7_ckpt = repo_root / "checkpoints" / "galcon_gen7_pure.pt"
+    ckpt_use = g7_ckpt if g7_ckpt.is_file() else ck_async
+    tape_p = tmp_path / "probe_tape.npz"
+    plat_hist = [
+        {"pure_26r_avg": 1700.0},
+        {"pure_26r_avg": 1705.0},
+        {"pure_26r_avg": 1702.0},
+    ]
+    rep = run_gen7_flight_recorder(
+        ckpt_use,
+        tape_path=tape_p,
+        league_dir=fake_l,
+        history=plat_hist,
+        summary={"pure_26r_avg": 1704.0, "search_26r_avg": 1810.0},
+        arena_root=tmp_path / "no_arena",  # uses fast built-in GalconTacticalBot fallback
+        freeze_seeds=(40003, 50000),
+        tape_seeds=(60000,),
+        run_ab_on_plateau=False,
+        workers=1,
+    )
+    assert tape_p.is_file()
+    assert rep["freeze"]["tick0_deadlocks"] == 0
+    assert rep["plateau_detected"] is True
+    assert rep["policy_value"]["n_states"] >= 1
+    assert np.isfinite(rep["policy_value"]["val_mse"])
+    assert "Live Flight Recorder" in rep["markdown"]
+
+    # Verify cached probe tape reloads cleanly and fast A/B sweeper ranks variants
+    ab_rows = run_live_ab_sweep(
+        ckpt_use,
+        arena_root=tmp_path / "no_arena",
+        seeds=(40000,),
+        workers=1,
+        variants=(
+            ("baseline", {"hold_bias": 0.0, "margin_hold": True}),
+            ("aggressive", {"hold_bias": -0.45, "margin_hold": True}),
+        ),
+    )
+    assert len(ab_rows) == 2 and all("delta_wr" in r for r in ab_rows)
 
 
 
