@@ -1,7 +1,7 @@
 {
-  "updated_utc": "2026-12-07 01:34:10 UTC",
-  "tag": "gen7_b31",
-  "status": "CHECKPOINT",
+  "updated_utc": "2026-12-07 01:46:12 UTC",
+  "tag": "gen7_b32",
+  "status": "PR_OPEN",
   "history": [
     {
       "tag": "gen7_b1",
@@ -375,6 +375,19 @@
       "search_26r_50k": 1738.0,
       "pure_26r_avg": 1596.25,
       "search_26r_avg": 1657.4
+    },
+    {
+      "tag": "gen7_b32",
+      "total_games": 140896,
+      "status": "PR_OPEN",
+      "pr": "https://github.com/AClaybrook/galcon/pull/53",
+      "pure_26r_40k": 1574.1,
+      "pure_26r_50k": 1724.4,
+      "pure_16r_40k": 1181.3,
+      "search_26r_40k": 1655.3,
+      "search_26r_50k": 1716.0,
+      "pure_26r_avg": 1649.25,
+      "search_26r_avg": 1685.65
     }
   ]
 }
