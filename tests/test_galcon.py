@@ -6007,6 +6007,19 @@ def test_gen7_pfsp_selfplay_opening_and_notebook(tmp_path) -> None:
     st_after = torch.load(str(ldir / "trainer_state.pt"), map_location="cpu", weights_only=False)
     assert st_after.get("opening_state_dict") is not None
 
+    # 2b. Resuming with drop_opening=True clears stale opening_model in both checkpoint and trainer_state.pt
+    train_selfplay(
+        out_path=ckpt,
+        league_dir=ldir,
+        d_model=32, n_heads=2, n_layers=1, dim_ff=64,
+        iters=1, n_envs=4, rollout_steps=16, ppo_epochs=1, batch_size=32,
+        snap_every_iters=1, anchor_episodes=0, drop_opening=True, device="cpu",
+    )
+    _, o_dropped, _, _, _ = load_gen7_bundle(ckpt)
+    assert o_dropped is None
+    st_dropped = torch.load(str(ldir / "trainer_state.pt"), map_location="cpu", weights_only=False)
+    assert st_dropped.get("opening_state_dict") is None
+
     # 3. Validate configs/colab_gen7_dials.json and compile every code cell in notebooks/train_gen7_colab.ipynb
     repo_root = Path(__file__).resolve().parent.parent
     dials = json.loads((repo_root / "configs" / "colab_gen7_dials.json").read_text(encoding="utf-8"))

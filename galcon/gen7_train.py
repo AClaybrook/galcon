@@ -1401,6 +1401,7 @@ def train_selfplay(
     anchor_workers: int = 4,
     seed_base: int = 100000,
     arena_root: Path = DEFAULT_ARENA_ROOT,
+    drop_opening: bool = False,
     device: str | torch.device = "auto",
     on_iter_end: Optional[Any] = None,
 ) -> Path:
@@ -1446,6 +1447,10 @@ def train_selfplay(
         main_model = build_galcon_gen7_transformer(
             d_model=d_model, n_heads=n_heads, n_layers=n_layers, dim_ff=dim_ff, dropout=0.0
         )
+
+    if drop_opening and opening_model is not None:
+        print("[gen7 selfplay] --drop-opening active: cleared stale opening_model; training unified net.", flush=True)
+        opening_model = None
 
     main_model.to(dev)
     opt = torch.optim.AdamW(main_model.parameters(), lr=float(lr), weight_decay=1e-4)
@@ -1968,6 +1973,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sp.add_argument("--anchor-workers", type=int, default=4)
     sp.add_argument("--seed-base", type=int, default=100000)
     sp.add_argument("--arena-root", default=str(DEFAULT_ARENA_ROOT))
+    sp.add_argument("--drop-opening", action="store_true", help="Clear any persisted opening_model on resume to train a single unified net.")
     sp.add_argument("--device", default="auto")
 
     op = sub.add_parser("train_opening", help="Stage 2 Dedicated Opening Specialist (t < 10.0s) RL.")
@@ -2027,6 +2033,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             anchor_workers=args.anchor_workers,
             seed_base=args.seed_base,
             arena_root=Path(args.arena_root),
+            drop_opening=bool(args.drop_opening),
             device=args.device,
         )
     elif args.cmd == "train_opening":
