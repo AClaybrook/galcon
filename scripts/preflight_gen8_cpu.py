@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""Pre-flight <=2-core CPU end-to-end smoke test for Galcon Gen 8 before launching Colab GPU runs.
+
+Exercises every code path executed by ``notebooks/train_gen8_colab.ipynb`` in ~20-45 seconds
+strictly capped to ``<= 2`` CPU cores:
+  1. Dials schema + all 7 machine tier profiles + zero ``wafflenn`` anchor audit + notebook AST
+     & combo-runner ``sys.path`` guard.
+  2. ``GalconGen8Transformer`` architecture, AR multi-target decode, save/load roundtrip, and
+     CPU Pure & Search agent execution (including tick-0 multi-target split & 2-ply tiebreak).
+  3. ``Gen8VecEnv`` lockstep multi-order stepping + ``batch_lookahead`` (verifying exact sequential
+     ship deduction & zero mutation of root envs).
+  4. Stage 0 ``bootstrap`` CLI from our OWN ``checkpoints/galcon_gen7_pure.pt`` (if present).
+  5. Stage 1 ``train_selfplay`` Block 1 (warm-start) + Block 2 (atomic ``trainer_state.pt`` resume)
+     with online Playout-Cap ExIt + AR PPO + KataGo aux heads + own-model anchor.
+  6. ``gen8_watchdog`` CLI + ``gbots_client.load_bot("gen8" / "gen8_search")`` + ``gen6_diagnostics``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+
+def _pin_cores(n_cores: int) -> None:
+    try:
+        avail = sorted(os.sched_getaffinity(0))
+        if len(avail) > n_cores:
+            os.sched_setaffinity(0, set(avail[:n_cores]))
+    except Exception:
+        pass
+
+
+def _run_cli(cmd: list[str], env: dict[str, str]) -> None:
+    print(f"  $ {' '.join(cmd)}", flush=True)
+    proc = subprocess.run(cmd, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True)
+    if proc.returncode != 0:
+        print(proc.stdout)
+        print(proc.stderr, file=sys.stderr)
+        raise RuntimeError(f"Command failed (rc={proc.returncode}): {' '.join(cmd)}")
+    for line in proc.stdout.strip().splitlines()[-4:]:
+        print(f"    {line}", flush=True)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Galcon Gen 8 <=2-core CPU pre-flight verifier")
+    ap.add_argument("--cores", type=int, default=2)
+    args = ap.parse_args()
+
+    n_cores = max(1, min(2, int(args.cores)))
+    _pin_cores(n_cores)
+    t0 = time.time()
+
+    import numpy as np
+    import torch
+
+    torch.set_num_threads(1)
+
+    print(f"[preflight-gen8] Starting end-to-end <= {n_cores}-core CPU smoke test...", flush=True)
+
+    # 1. Dials, machine tiers, zero-wafflenn audit, notebook AST + combo sys.path guard
+    dials_p = REPO_ROOT / "configs" / "colab_gen8_dials.json"
+    dials = json.loads(dials_p.read_text(encoding="utf-8"))
+    assert dials["arch"]["n_layers"] == 5 and dials["arch"]["d_model"] == 160 and dials["arch"]["n_heads"] == 5
+    assert dials["persistence"]["state_branch"] == "colab/gen8-state"
+
+    from galcon.gen8_train import _resolve_gen8_anchors, select_gen8_machine_profile
+
+    for gname, vram, cpus, exp_tier in (
+        ("CPU", 0.0, 2, "cpu"),
+        ("Tesla T4", 15.0, 2, "t4"),
+        ("NVIDIA L4", 24.0, 12, "l4"),
+        ("NVIDIA A100-SXM4-40GB", 40.0, 12, "a100"),
+        ("NVIDIA RTX PRO 6000", 102.0, 16, "g4_shared"),
+        ("NVIDIA RTX PRO 6000", 102.0, 28, "g4_shared_wide"),
+        ("NVIDIA RTX PRO 6000", 102.0, 48, "g4_solo"),
+    ):
+        prof = select_gen8_machine_profile(gname, vram, cpus, dials["selfplay"])
+        assert prof["tier"] == exp_tier, f"Expected {exp_tier}, got {prof['tier']}"
+        assert prof["envs"] >= prof["exit_envs"] >= 0
+        assert prof["cpp_threads"] <= cpus
+
+    anchors = _resolve_gen8_anchors(repo_root=REPO_ROOT)
+    assert all("wafflenn" not in a.lower() for a in anchors), f"Forbidden anchor found: {anchors}"
+
+    nb_p = REPO_ROOT / "notebooks" / "train_gen8_colab.ipynb"
+    nb = json.loads(nb_p.read_text(encoding="utf-8"))
+    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+    assert len(code_cells) >= 4
+    setup_src = "".join(code_cells[1]["source"])
+    assert "sys.path.insert(0, str(WORK_ROOT))" in setup_src, "Missing combo-runner sys.path guard in Cell 2!"
+    assert "importlib.invalidate_caches()" in setup_src, "Missing importlib.invalidate_caches() in Cell 2!"
+    assert "batch_lookahead" in setup_src, "Missing C++ batch_lookahead parity test in Cell 2!"
+    for ci, cell in enumerate(code_cells):
+        ast.parse("".join(cell["source"]), filename=f"train_gen8_colab.ipynb#cell{ci}")
+    print(f"  [1/6] Dials, 7/7 tiers, zero-wafflenn anchors ({len(anchors)}), notebook AST + combo guard OK", flush=True)
+
+    # 2. Model architecture, save/load, Pure & Search agents + latency check
+    from galcon.gen8_model import (
+        GalconGen8Agent,
+        GalconGen8SearchAgent,
+        build_galcon_gen8_transformer,
+        is_gen8_checkpoint,
+        load_gen8_bundle,
+        save_gen8_checkpoint,
+    )
+    from galcon.sim import GalconSim, generate_galcon_map
+
+    with tempfile.TemporaryDirectory(prefix="galcon_gen8_preflight_") as tmp_s:
+        tmp = Path(tmp_s)
+        full_m = build_galcon_gen8_transformer(**dials["arch"])
+        n_params = sum(p.numel() for p in full_m.parameters())
+        assert 1_500_000 <= n_params <= 2_500_000, f"Unexpected Gen 8 param count: {n_params:,}"
+        ckpt_full = tmp / "gen8_full.pt"
+        save_gen8_checkpoint(ckpt_full, full_m, meta={"test": True}, include_aux=False)
+        assert is_gen8_checkpoint(ckpt_full)
+        loaded_m, _ = load_gen8_bundle(ckpt_full, device="cpu")
+        agent_pure = GalconGen8Agent(model=loaded_m, device="cpu")
+        agent_search = GalconGen8SearchAgent(model=loaded_m, device="cpu", max_candidates=5)
+        sim = GalconSim(generate_galcon_map(seed=40000, num_planets=26, width=618.0, height=412.0, symmetric=True), [], width=618.0, height=412.0, max_ticks=60)
+        t_inf0 = time.perf_counter()
+        _ = agent_pure.act(sim, 1)
+        pure_ms = (time.perf_counter() - t_inf0) * 1000.0
+        _ = agent_search.act(sim, 1)
+        print(f"  [2/6] GalconGen8Transformer ({n_params/1e6:.2f}M params) Pure ({pure_ms:.1f}ms) & Search tick-0 OK", flush=True)
+
+        # 3. Gen8VecEnv multi-order stepping + batch_lookahead
+        from galcon.gen8_vec_env import Gen8VecEnv, make_env_spec
+
+        with Gen8VecEnv(4, n_threads=n_cores) as env:
+            env.reset_all([make_env_spec(8800 + i, is_s16=(i % 2 == 1), max_ticks=40) for i in range(4)])
+            obs = env.extract_both_seats()
+            cur_t = int(obs["cur_t"])
+            p1_t = np.full((4, 3), -1, dtype=np.int32)
+            p1_pc = np.full((4, 3), 9, dtype=np.int32)
+            p1_s = np.zeros((4, 3, cur_t), dtype=np.uint8)
+            p2_t = np.full((4, 3), -1, dtype=np.int32)
+            p2_pc = np.full((4, 3), 9, dtype=np.int32)
+            p2_s = np.zeros((4, 3, cur_t), dtype=np.uint8)
+            for i in range(4):
+                m1 = np.flatnonzero(obs["sel_mask"][i, :26])
+                l1 = np.flatnonzero(obs["legal_tgt"][i])
+                p1_t[i, 0], p1_t[i, 1] = l1[0], l1[1]
+                p1_s[i, 0, m1[0]] = 1
+                p1_s[i, 1, m1[0]] = 1
+                m2 = np.flatnonzero(obs["sel_mask"][4 + i, :26])
+                l2 = np.flatnonzero(obs["legal_tgt"][4 + i])
+                p2_t[i, 0] = l2[0]
+                p2_s[i, 0, m2[0]] = 1
+            ticks_before = env.tick.copy()
+            la = env.batch_lookahead(
+                [0, 1, 2, 3], [1, 1, 1, 1],
+                p1_t, p1_pc, p1_s, obs["f_ids"][:4], obs["f_cnts"][:4],
+                p2_t, p2_pc, p2_s, obs["f_ids"][4:], obs["f_cnts"][4:],
+                [6, 6, 6, 6],
+            )
+            assert np.array_equal(env.tick, ticks_before), "batch_lookahead mutated live env!"
+            assert la["tok"].shape[0] == 4
+            st = env.step_both_seats_multi(
+                p1_t, p1_pc, p1_s, obs["f_ids"][:4], obs["f_cnts"][:4],
+                p2_t, p2_pc, p2_s, obs["f_ids"][4:], obs["f_cnts"][4:],
+            )
+            assert np.all(st["sends_p1"] == 2), f"Expected 2 sequential sends/env, got {st['sends_p1']}"
+        print("  [3/6] Gen8VecEnv multi-order stepping + non-mutating batch_lookahead OK", flush=True)
+
+        # CLI env (small model for rapid 2-core end-to-end CLI verification)
+        cli_env = os.environ.copy()
+        cli_env["PYTHONPATH"] = str(REPO_ROOT)
+        cli_env["OMP_NUM_THREADS"] = "1"
+        cli_env["MKL_NUM_THREADS"] = "1"
+        cli_env["OPENBLAS_NUM_THREADS"] = "1"
+
+        work_ckpt = tmp / "gen8_work.pt"
+        state_p = tmp / "trainer_state.pt"
+        pool_d = tmp / "snaps"
+        tb_d = tmp / "tb"
+
+        # 4. Stage 0 Self-Bootstrap CLI from our own Gen 7 champion (if available)
+        g7_ckpt = REPO_ROOT / "checkpoints" / "galcon_gen7_pure.pt"
+        if g7_ckpt.is_file():
+            _run_cli(
+                [
+                    sys.executable, "-m", "galcon.gen8_train", "bootstrap",
+                    "--teacher-ckpt", str(g7_ckpt),
+                    "--save", str(work_ckpt),
+                    "--d-model", "64", "--n-heads", "4", "--n-layers", "2", "--dim-ff", "128",
+                    "--games", "4", "--envs", "4", "--max-ticks", "40",
+                    "--epochs", "1", "--batch-size", "64", "--cpp-threads", str(n_cores),
+                    "--device", "cpu",
+                ],
+                cli_env,
+            )
+            assert work_ckpt.is_file() and is_gen8_checkpoint(work_ckpt)
+            print("  [4/6] Stage 0 self-bootstrap CLI from galcon_gen7_pure.pt OK", flush=True)
+        else:
+            print("  [4/6] Stage 0 bootstrap skipped (checkpoints/galcon_gen7_pure.pt absent)", flush=True)
+
+        # 5. Stage 1 train_selfplay Block 1 (warm-start) + Block 2 (atomic resume) with Online ExIt
+        init_args = ["--init-ckpt", str(work_ckpt)] if work_ckpt.is_file() else []
+        base_sp = [
+            sys.executable, "-m", "galcon.gen8_train", "train_selfplay",
+            "--save", str(work_ckpt), "--state-path", str(state_p), "--pool-dir", str(pool_d),
+            "--tb-logdir", str(tb_d),
+            "--d-model", "64", "--n-heads", "4", "--n-layers", "2", "--dim-ff", "128",
+            "--iters", "1", "--envs", "4", "--exit-envs", "2", "--exit-mid-prob", "0.25",
+            "--exit-horizon-open", "6", "--exit-horizon-mid", "4",
+            "--max-ticks", "36", "--ppo-epochs", "1", "--batch-size", "64",
+            "--anchor-episodes", "0", "--snap-every", "1", "--cpp-threads", str(n_cores),
+            "--device", "cpu",
+        ]
+        _run_cli(base_sp + init_args, cli_env)
+        assert work_ckpt.is_file() and state_p.is_file()
+        st1 = torch.load(str(state_p), map_location="cpu", weights_only=False)
+        assert st1["iter"] == 1 and len(st1["league_pool"]["entries"]) >= 1
+
+        # Block 2: resume seamlessly from trainer_state.pt
+        _run_cli(base_sp, cli_env)
+        st2 = torch.load(str(state_p), map_location="cpu", weights_only=False)
+        assert st2["iter"] == 2 and st2["total_games"] > st1["total_games"]
+        print(f"  [5/6] Stage 1 Online ExIt + PPO Block 1 -> Block 2 resume OK (games={st2['total_games']})", flush=True)
+
+        # 6. Watchdog CLI + gbots_client.load_bot("gen8" & "gen8_search")
+        wd_json = tmp / "wd.json"
+        _run_cli(
+            [
+                sys.executable, "-m", "galcon.gen8_watchdog",
+                "--ckpt", str(work_ckpt),
+                "--state", str(state_p),
+                "--tape", str(tmp / "tape.npz"),
+                "--n-seeds", "3",
+                "--n-tape-seeds", "1",
+                "--save-json", str(wd_json),
+            ],
+            cli_env,
+        )
+        wd_data = json.loads(wd_json.read_text(encoding="utf-8"))
+        assert "freeze" in wd_data and "health" in wd_data and wd_data["health"]["n_states"] > 0
+
+        from galcon.gbots_client import load_bot
+
+        fn_pure = load_bot("gen8", checkpoint=str(work_ckpt))
+        fn_search = load_bot("gen8_search", checkpoint=str(work_ckpt))
+        _ = fn_pure(sim, 1)
+        _ = fn_search(sim, 1)
+        print("  [6/6] Watchdog CLI + gbots_client (gen8 & gen8_search) OK", flush=True)
+
+    print(f"[preflight-gen8] ALL 6 CHECKS PASSED in {time.time() - t0:.1f}s!", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

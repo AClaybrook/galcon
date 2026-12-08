@@ -1,0 +1,1708 @@
+"""Gen 8 Autoregressive Multi-Target Edge-Bias Relational Transformer & Adaptive Search Agent.
+
+Architectural breakthroughs over Gen 7.5 (``GalconGen7Transformer``):
+1. **Decoupled Autoregressive Multi-Target Action Head (``K <= 3`` opening, ``K <= 2`` midgame):**
+   Encodes the 5-layer relational trunk ONCE per tick, then runs a lightweight O(T) autoregressive
+   sub-order decoder with exact sequential ship deduction matching ``GalconSim.apply_orders``:
+   - **Decoupled Binary ``ACT / STOP`` Gate:** Completely separated from the P-way target softmax
+     and fed ``[h_cls_k, max_pool_legal(h_ent), mean_pool_legal(h_ent)]``, eliminating flat-softmax
+     ``HOLD`` collapse (no fighting ``ln(26) = 3.26`` nats).
+   - **Pure P-Way Target Head:** Softmax over remaining legal un-picked target planets.
+   - **Decoupled ``prim_head`` != ``sec_head`` + Separate Fleet Redirect Bias (``-2.5``):**
+     Eliminates Gen 7's softmax-vs-sigmoid shared-logit conflict that caused ``rdr/t = 3.5-4.0``
+     spam, backed by 14-dim pairwise source features (including ``target_net_deficit``,
+     ``source_surplus``, and ``cur_tgt_margin_without_me``).
+   - **Primary-Conditioned ``pct_head(h_tgt, h_prim, h_cls_k, prim_ex)``:** Chooses exact ship %
+     conditioned on BOTH the target planet and primary sending planet.
+2. **Physics-Augmented Features + Static 8-Dim Pairwise Edge-Bias MLP (100% Fused-SDPA):**
+   Derives chronological production-adjusted 1/3/8/15s planet projections, exact capture need &
+   source surplus, neutral ROI, and fleet divert safety vectorized on GPU/CPU, feeding an
+   8-feature surface-ETA pairwise edge-bias MLP into PyTorch fused SDPA (``5L / D=160 / H=5 / ff=320``).
+3. **KataGo Multi-Horizon Foresight + Continuous Score-Margin Heads:**
+   Predicts future planet ownership (``+3s/+7s/+12s``), prod share, AND continuous
+   ``(prod_diff, ship_diff)`` margins at ``+3s/+7s/+12s/+20s`` (training-only, stripped at inference).
+4. **Opening-Aware Zero-Python Adaptive 1-Ply / 2-Ply Search (``GalconGen8SearchAgent``):**
+   Active from tick 0 (``H=16`` opening, ``H=8`` midgame), natively evaluates AR multi-target plans,
+   ``HOLD``, redirect-stripped variants, and tactical/tick-0-split proposals via C++
+   ``sim_batch_lookahead_gen8`` with optional adaptive 2-ply reactive refinement on close ties.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import math
+import os
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from galcon.fast_sim_cpp import HAS_FAST_SIM_CPP, FastGalconCppSim, _LIB
+from galcon.gen6_model import (
+    _combine_disjoint_orders,
+    _make_t1_tactical_variant,
+    _make_tactical_candidates,
+    _orders_canonical_key,
+    _py_heuristic_fallback,
+)
+from galcon.gen7_model import (
+    GEN7_GLOB_DIM,
+    GEN7_MAX_FLEETS,
+    GEN7_MAX_PLANETS,
+    GEN7_NUM_PCT_BUCKETS,
+    GEN7_OPENING_SWAP_T,
+    GEN7_TOKEN_DIM,
+    EncodedGen7State,
+    _SwiGLU,
+    Gen7RelationalBlock,
+    decode_gen7_orders,
+    extract_gen7_state,
+)
+from galcon.sim import GalconSim, Order, PRODUCTION_DIVISOR, RedirOrder, SHIP_RADIUS, SendOrder
+
+GEN8_MAX_PLANETS = GEN7_MAX_PLANETS
+GEN8_MAX_FLEETS = GEN7_MAX_FLEETS
+GEN8_TOKEN_DIM = 48
+GEN8_GLOB_DIM = 16
+GEN8_PAIR_DIM = 8
+GEN8_SEL_EXTRA_DIM = 14
+GEN8_NUM_PCT_BUCKETS = GEN7_NUM_PCT_BUCKETS  # 20 buckets: 5%..100%
+GEN8_MAX_SUBORDERS = 3
+GEN8_OPENING_K_MAX = 3
+GEN8_MIDGAME_K_MAX = 2
+GEN8_OPENING_SWAP_T = GEN7_OPENING_SWAP_T
+GEN8_DEFAULT_GATE_THRESHOLD = 0.50
+GEN8_DEFAULT_SEL_THRESHOLD = 0.50
+GEN8_DEFAULT_REDIR_THRESHOLD = 0.50
+GEN8_AUX_HORIZONS: Tuple[int, int, int] = (12, 28, 48)  # +3s / +7s / +12s at 4 Hz
+GEN8_MARGIN_HORIZONS: Tuple[int, int, int, int] = (12, 28, 48, 80)  # +3s / +7s / +12s / +20s
+
+
+def _safe_norm(x: torch.Tensor, lo: float = -5.0, hi: float = 5.0) -> torch.Tensor:
+    return x.clamp(lo, hi)
+
+
+def augment_gen8_batch(
+    tok: torch.Tensor,            # (B, T, 40) float32
+    coords: torch.Tensor,         # (B, T, 2) float32
+    ftgt: torch.Tensor,           # (B, T) int64
+    glob: torch.Tensor,           # (B, 12) float32
+    tok_mask: torch.Tensor,       # (B, T) bool
+    planet_mask: torch.Tensor,    # (B, P) bool
+    raw_ships: torch.Tensor,      # (B, T) float32
+    raw_x: torch.Tensor,          # (B, T) float32
+    raw_y: torch.Tensor,          # (B, T) float32
+    raw_p_rad: torch.Tensor,      # (B, P) float32
+    raw_p_ships: torch.Tensor,    # (B, P) float32
+    raw_p_own_sign: torch.Tensor, # (B, P) float32 (+1 mine, -1 enemy, 0 neutral)
+    map_diag: torch.Tensor,       # (B,) float32
+    fleet_speed: torch.Tensor,    # (B,) float32
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Vectorized GPU/CPU Gen 8 physics feature augmentation from Gen 7 extracted buffers.
+
+    Returns ``(tok8 (B, T, 48), glob8 (B, 16), pair_feat (B, T, T, 8))``.
+    """
+    B, T, _ = tok.shape
+    P = planet_mask.shape[1]
+    dev = tok.device
+    dtype = torch.float32
+
+    tok8 = torch.zeros((B, T, GEN8_TOKEN_DIM), dtype=dtype, device=dev)
+    tok8[:, :, :GEN7_TOKEN_DIM] = tok.float()
+
+    # --- 1. Derived Planet Tactical Physics (fills planet cols 26..47) ---
+    p_tok = tok[:, :P].float()
+    p_mine = p_tok[:, :, 2]          # (B, P)
+    p_enemy = p_tok[:, :, 3]
+    p_neut = p_tok[:, :, 4]
+    p_prod = p_tok[:, :, 7] * 100.0  # raw production (0..100)
+    p_sh = raw_p_ships.float()
+    inc0 = p_tok[:, :, 11] * 100.0
+    inc1 = p_tok[:, :, 12] * 100.0
+    eta0 = p_tok[:, :, 13] * 20.0
+    eta1 = p_tok[:, :, 14] * 20.0
+    dmy = p_tok[:, :, 16]
+    den = p_tok[:, :, 17]
+    arr_my = p_tok[:, :, 18:22] * 100.0   # +1s, +3s, +8s, +15s friendly arrivals
+    arr_en = p_tok[:, :, 22:26] * 100.0   # +1s, +3s, +8s, +15s enemy arrivals
+
+    horizons = torch.tensor([1.0, 3.0, 8.0, 15.0], dtype=dtype, device=dev).view(1, 1, 4)
+    prod_rate = p_prod.unsqueeze(-1) / float(PRODUCTION_DIVISOR)  # ships/sec
+    # Production-adjusted net ship projections at +1s/+3s/+8s/+15s
+    # Mine grows at +prod_rate; enemy grows at -prod_rate; neutral doesn't grow until captured.
+    base_signed = raw_p_own_sign.float().unsqueeze(-1) * p_sh.unsqueeze(-1)
+    # Approximate post-capture growth when a neutral flips before horizon h:
+    neut_net = arr_my - arr_en
+    neut_cap_my = (arr_my > (p_sh.unsqueeze(-1) + arr_en)).float()
+    neut_cap_en = (arr_en > (p_sh.unsqueeze(-1) + arr_my)).float()
+    neut_rem_t = (horizons - torch.minimum(eta0.unsqueeze(-1), eta1.unsqueeze(-1))).clamp(min=0.0)
+    proj_neut_net = (
+        torch.where(
+            neut_cap_my > 0.5,
+            (arr_my - p_sh.unsqueeze(-1) - arr_en) + prod_rate * neut_rem_t,
+            torch.where(
+                neut_cap_en > 0.5,
+                -(arr_en - p_sh.unsqueeze(-1) - arr_my) - prod_rate * neut_rem_t,
+                neut_net * 0.25,
+            ),
+        )
+    )
+    proj_owned_net = base_signed + raw_p_own_sign.float().unsqueeze(-1) * prod_rate * horizons + arr_my - arr_en
+    proj_net = torch.where(p_neut.unsqueeze(-1) > 0.5, proj_neut_net, proj_owned_net)  # (B, P, 4)
+    proj_own_sign = torch.tanh(proj_net / 12.0)  # smooth projected owner in [-1, +1]
+
+    # Exact capture/defense need & safe sendable surplus
+    # For enemy: ships + inc1 + 4s growth - inc0; for neutral: ships + 0.5*inc1 - inc0; for mine: inc1 - (ships + inc0)
+    need_enemy = (p_sh + inc1 + (p_prod / float(PRODUCTION_DIVISOR)) * 4.0 - inc0).clamp(min=0.0)
+    need_neut = (p_sh + 0.5 * inc1 - inc0).clamp(min=0.0)
+    need_mine = (inc1 - (p_sh + inc0)).clamp(min=0.0)
+    t_need = p_enemy * need_enemy + p_neut * need_neut + p_mine * need_mine
+    src_surplus = p_mine * (p_sh + inc0 - inc1).clamp(min=0.0)
+
+    neutral_roi = p_neut * ((p_prod + 10.0) / (p_sh + 10.0))
+    contested = ((inc0 > 0.5) & (inc1 > 0.5)).float()
+    my_first = ((eta0 + 0.1) < eta1).float() * (inc0 > 0.5).float()
+    tot_map_prod = (p_prod * planet_mask.float()).sum(dim=1, keepdim=True).clamp(min=1.0)
+    prod_share = p_prod / tot_map_prod
+
+    pm_f = planet_mask.float()
+    tok8[:, :P, 26:30] = _safe_norm(proj_net / 100.0) * pm_f.unsqueeze(-1)
+    tok8[:, :P, 30:34] = proj_own_sign * pm_f.unsqueeze(-1)
+    tok8[:, :P, 34] = _safe_norm(t_need / 100.0, 0.0, 5.0) * pm_f
+    tok8[:, :P, 35] = _safe_norm(src_surplus / 100.0, 0.0, 5.0) * pm_f
+    tok8[:, :P, 36] = _safe_norm(neutral_roi / 5.0, 0.0, 4.0) * pm_f
+    tok8[:, :P, 37] = contested * pm_f
+    tok8[:, :P, 38] = my_first * pm_f
+    tok8[:, :P, 39] = prod_share * pm_f
+
+    my_tot_ships = (glob[:, 3] * 500.0).clamp(min=1.0).unsqueeze(1)  # (B, 1)
+    tok8[:, :P, 40] = _safe_norm(p_sh / my_tot_ships, 0.0, 2.0) * pm_f
+    tok8[:, :P, 41] = _safe_norm(proj_net[:, :, 1] / 50.0) * pm_f  # +3s sharp
+    tok8[:, :P, 42] = _safe_norm(proj_net[:, :, 2] / 50.0) * pm_f  # +8s sharp
+    tok8[:, :P, 43] = _safe_norm(inc1 / (p_sh + inc0 + 5.0), 0.0, 4.0) * pm_f
+    tok8[:, :P, 44] = _safe_norm(inc0 / (p_sh + inc1 + 5.0), 0.0, 4.0) * pm_f
+    tok8[:, :P, 45] = (den - dmy).clamp(-1.0, 1.0) * pm_f
+    tok8[:, :P, 46] = _safe_norm(neutral_roi / (dmy * 4.0 + 0.5), 0.0, 5.0) * pm_f
+    tok8[:, :P, 47] = ((p_prod >= 95.0).float() * pm_f)
+
+    # --- 2. Derived Fleet Divert-Safety Physics (fills fleet cols 40..47) ---
+    if T > P:
+        f_tok = tok[:, P:].float()
+        f_mask = tok_mask[:, P:].float()
+        f_mine = f_tok[:, :, 2]
+        f_sign = 2.0 * f_mine - 1.0  # +1 mine, -1 enemy
+        f_sh = raw_ships[:, P:].float()
+        f_tgt_safe = ftgt[:, P:].clamp(0, P - 1)
+        f_has_tgt = (ftgt[:, P:] >= 0) & tok_mask[:, P:]
+        f_ht_f = f_has_tgt.float()
+
+        # Projected +8s net at fleet's current target, and margin WITHOUT this fleet!
+        tgt_proj8 = torch.gather(proj_net[:, :, 2], 1, f_tgt_safe)
+        tgt_bal = torch.gather(p_tok[:, :, 15] * 100.0, 1, f_tgt_safe)
+        tgt_sh = torch.gather(p_sh, 1, f_tgt_safe)
+        # Signed margin from this fleet's owner perspective after removing this fleet:
+        margin_without_me = f_sign * (tgt_proj8 - f_sign * f_sh)
+        bal_without_me = f_sign * (tgt_bal - f_sign * f_sh)
+
+        tok8[:, P:, 40] = _safe_norm(margin_without_me / 100.0) * f_ht_f
+        tok8[:, P:, 41] = (margin_without_me > 5.0).float() * f_ht_f  # safe surplus fleet!
+        tok8[:, P:, 42] = _safe_norm(f_sh / my_tot_ships, 0.0, 2.0) * f_mask
+        tok8[:, P:, 43] = _safe_norm(f_sh / (tgt_sh + 5.0), 0.0, 4.0) * f_ht_f
+        tok8[:, P:, 44] = _safe_norm(bal_without_me / 100.0) * f_ht_f
+        tok8[:, P:, 45] = ((margin_without_me < 0.0) & ((f_sign * tgt_proj8) > 0.0)).float() * f_ht_f  # critical capture fleet!
+        tok8[:, P:, 46] = (margin_without_me > 15.0).float() * f_ht_f  # heavy overkill
+        tok8[:, P:, 47] = torch.tanh(f_sh / (tgt_sh + 10.0)) * f_ht_f
+
+    # --- 3. Enriched Global Vector (16 dims) ---
+    glob8 = torch.zeros((B, GEN8_GLOB_DIM), dtype=dtype, device=dev)
+    glob8[:, :GEN7_GLOB_DIM] = glob.float()
+    # Replace hard step glob[1] with smooth exp(-t / 10s) opening curve (t_frac * 60s / 10s = t_frac * 6.0)
+    glob8[:, 1] = torch.exp(-glob[:, 0].float() * 6.0)
+    n_pl = planet_mask.float().sum(dim=1)
+    glob8[:, 12] = n_pl / 32.0
+    glob8[:, 13] = (map_diag.float() / 750.0).clamp(0.0, 2.0)
+    my_pl_ships = (p_sh * p_mine * pm_f).sum(dim=1)
+    en_pl_ships = (p_sh * p_enemy * pm_f).sum(dim=1)
+    my_all = (glob[:, 3].float() * 500.0).clamp(min=1.0)
+    en_all = (glob[:, 4].float() * 500.0).clamp(min=1.0)
+    glob8[:, 14] = ((my_all - my_pl_ships) / my_all).clamp(0.0, 1.0)
+    neut_prod = (p_prod * p_neut * pm_f).sum(dim=1)
+    glob8[:, 15] = (neut_prod / tot_map_prod.squeeze(1)).clamp(0.0, 1.0)
+
+    # --- 4. Static 8-Feature Surface-ETA Pairwise Edge Tensor (B, T, T, 8) ---
+    # Exact surface-to-surface travel time (planets subtract both radii; fleets subtract target radius + SHIP_RADIUS)
+    dx = raw_x.float().unsqueeze(2) - raw_x.float().unsqueeze(1)  # (B, T, T)
+    dy = raw_y.float().unsqueeze(2) - raw_y.float().unsqueeze(1)
+    dist_u = torch.sqrt((dx * dx + dy * dy).clamp(min=1e-12))
+
+    rad_all = torch.full((B, T), float(SHIP_RADIUS), dtype=dtype, device=dev)
+    rad_all[:, :P] = raw_p_rad.float()
+    surf_d = (dist_u - rad_all.unsqueeze(2) - rad_all.unsqueeze(1)).clamp(min=0.0)
+    spd = fleet_speed.float().clamp(min=1e-3).view(B, 1, 1)
+    surf_eta = surf_d / spd  # seconds
+
+    idx = torch.arange(T, device=dev).view(1, 1, T)
+    ft_i = ftgt.unsqueeze(2)  # (B, T, 1)
+    ft_j = ftgt.unsqueeze(1)  # (B, 1, T)
+    is_ft = ((ft_i == idx) & (ft_i >= 0)).float()
+    is_tf = is_ft.transpose(1, 2)
+    eye = torch.eye(T, dtype=torch.bool, device=dev).unsqueeze(0)
+    same_tgt = ((ft_i >= 0) & (ft_i == ft_j) & (~eye)).float()
+
+    mine_all = tok[:, :, 2].float()
+    enemy_all = tok[:, :, 3].float()
+    same_own = (mine_all.unsqueeze(2) * mine_all.unsqueeze(1)) + (enemy_all.unsqueeze(2) * enemy_all.unsqueeze(1))
+    opp_own = (mine_all.unsqueeze(2) * enemy_all.unsqueeze(1)) + (enemy_all.unsqueeze(2) * mine_all.unsqueeze(1))
+
+    # For fleet i -> planet j: ETA savings if redirected to j vs current target
+    cur_eta_i = (tok[:, :, 28].float() * 20.0).unsqueeze(2)  # (B, T, 1)
+    is_fleet_i = tok[:, :, 1].float().unsqueeze(2)           # (B, T, 1)
+    is_pl_j = tok[:, :, 0].float().unsqueeze(1)              # (B, 1, T)
+    redir_delta = is_fleet_i * is_pl_j * ((cur_eta_i - surf_eta) / 10.0).clamp(-2.0, 2.0)
+
+    pair_feat = torch.stack(
+        [
+            (surf_eta / 20.0).clamp(0.0, 2.0),
+            (torch.log1p(surf_eta) / 3.0).clamp(0.0, 2.0),
+            is_ft,
+            is_tf,
+            same_tgt,
+            same_own,
+            opp_own,
+            redir_delta,
+        ],
+        dim=-1,
+    )
+    return tok8, glob8, pair_feat
+
+
+def compute_gen8_sel_extra_batch(
+    target_slot: torch.Tensor,      # (B,) int64 in [0..max_p-1]
+    rem_ships: torch.Tensor,        # (B, T) float32 remaining ships on planets / fleet ships
+    raw_ships: torch.Tensor,        # (B, T) float32 initial ships
+    raw_x: torch.Tensor,            # (B, T) float32
+    raw_y: torch.Tensor,            # (B, T) float32
+    raw_p_rad: torch.Tensor,        # (B, max_p) float32
+    raw_p_ships: torch.Tensor,      # (B, max_p) float32
+    raw_p_own_sign: torch.Tensor,   # (B, max_p) float32
+    ftgt: torch.Tensor,             # (B, T) int64
+    sel_mask: torch.Tensor,         # (B, T) bool initial selectable sources
+    used_fleet: torch.Tensor,       # (B, T) bool fleets already redirected on earlier AR sub-step
+    tok8: torch.Tensor,             # (B, T, 48) float32 augmented tokens
+    committed_to_tgt: torch.Tensor, # (B, max_p) float32 ships already dispatched to each target this tick
+    map_diag: torch.Tensor,         # (B,) float32
+    fleet_speed: torch.Tensor,      # (B,) float32
+    max_p: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute rich 14-dim target-conditioned source features ``(B, T, 14)`` and dynamic ``legal_sel (B, T)``."""
+    B, T = raw_x.shape
+    dev = raw_x.device
+    b_idx = torch.arange(B, device=dev)
+    safe_t = target_slot.clamp(0, max_p - 1)
+    valid_t = (target_slot >= 0) & (target_slot < max_p)
+
+    tx = raw_x[b_idx, safe_t].unsqueeze(1)
+    ty = raw_y[b_idx, safe_t].unsqueeze(1)
+    tr = raw_p_rad[b_idx, safe_t].unsqueeze(1)
+    t_ships = raw_p_ships[b_idx, safe_t].unsqueeze(1)
+    t_sign = raw_p_own_sign[b_idx, safe_t].unsqueeze(1)
+    t_need = (tok8[b_idx, safe_t, 34] * 100.0).unsqueeze(1)          # (B, 1)
+    t_comm = committed_to_tgt[b_idx, safe_t].unsqueeze(1)            # (B, 1)
+    rem_need = (t_need - t_comm).clamp(min=0.0)
+
+    dx = raw_x - tx
+    dy = raw_y - ty
+    dist = torch.sqrt((dx * dx + dy * dy).clamp(min=0.0))
+    surf_dist = (dist - tr - float(SHIP_RADIUS)).clamp(min=0.0)
+    eta = surf_dist / fleet_speed.unsqueeze(1).clamp(min=1e-3)
+
+    is_fleet_b = torch.zeros((B, T), dtype=torch.float32, device=dev)
+    if T > max_p:
+        is_fleet_b[:, max_p:] = 1.0
+
+    cur_eta = tok8[:, :, 28] * 20.0
+    eta_delta = torch.where(is_fleet_b > 0.5, ((cur_eta - eta) / 10.0).clamp(-2.0, 2.0), torch.zeros_like(eta))
+
+    ftgt_safe = ftgt.clamp(0, max_p - 1)
+    cur_tgt_sign = torch.gather(raw_p_own_sign, 1, ftgt_safe)
+    cur_tgt_sign = torch.where((is_fleet_b > 0.5) & (ftgt >= 0), cur_tgt_sign, torch.zeros_like(cur_tgt_sign))
+
+    src_surplus_norm = torch.where(is_fleet_b > 0.5, torch.zeros_like(eta), tok8[:, :, 35])
+    cur_tgt_margin_norm = torch.where(is_fleet_b > 0.5, tok8[:, :, 40], torch.zeros_like(eta))
+    rem_frac = (rem_ships / raw_ships.clamp(min=1.0)).clamp(0.0, 1.0)
+    is_threatened = torch.where(is_fleet_b > 0.5, torch.zeros_like(eta), (tok8[:, :, 43] > 0.5).float())
+
+    ex = torch.stack(
+        [
+            (dist / map_diag.unsqueeze(1).clamp(min=1.0)).clamp(0.0, 1.5),
+            (eta / 20.0).clamp(0.0, 2.0),
+            is_fleet_b,
+            eta_delta,
+            (rem_ships / 100.0).clamp(0.0, 5.0),
+            (rem_ships / (rem_need + 5.0)).clamp(0.0, 4.0),
+            cur_tgt_sign,
+            t_sign.expand(B, T),
+            (rem_need / 100.0).clamp(0.0, 5.0).expand(B, T),
+            src_surplus_norm.clamp(0.0, 5.0),
+            cur_tgt_margin_norm.clamp(-5.0, 5.0),
+            rem_frac,
+            (t_comm / 100.0).clamp(0.0, 5.0).expand(B, T),
+            is_threatened,
+        ],
+        dim=-1,
+    )
+
+    legal = sel_mask.clone()
+    # Planets must still have >= 1 remaining ship; fleets cannot have been redirected earlier this tick
+    legal[:, :max_p] = legal[:, :max_p] & (rem_ships[:, :max_p] >= 1.0 - 1e-6)
+    legal[b_idx, safe_t] = False
+    if T > max_p:
+        legal[:, max_p:] = legal[:, max_p:] & (~used_fleet[:, max_p:]) & (ftgt[:, max_p:] != safe_t.unsqueeze(1))
+    legal = legal & valid_t.unsqueeze(1)
+    return ex, legal
+
+
+def compute_dynamic_legal_targets(
+    planet_mask: torch.Tensor,   # (B, P) bool
+    sel_mask: torch.Tensor,      # (B, T) bool
+    rem_ships: torch.Tensor,     # (B, T) float32
+    used_tgt: torch.Tensor,      # (B, P) bool
+    used_fleet: torch.Tensor,    # (B, T) bool
+    ftgt: torch.Tensor,          # (B, T) int64
+    max_p: int,
+) -> torch.Tensor:
+    """Return ``legal_tgt (B, P)`` for targets not yet picked that still have >= 1 legal source."""
+    B, T = sel_mask.shape
+    pl_avail = sel_mask[:, :max_p] & (rem_ships[:, :max_p] >= 1.0 - 1e-6)  # (B, P)
+    n_pl = pl_avail.sum(dim=1, keepdim=True)  # (B, 1)
+    other_pl = (n_pl - pl_avail.long()) > 0   # (B, P)
+
+    if T > max_p:
+        fl_avail = sel_mask[:, max_p:] & (~used_fleet[:, max_p:])  # (B, F)
+        n_fl = fl_avail.sum(dim=1, keepdim=True)  # (B, 1)
+        f_tgt = ftgt[:, max_p:]                   # (B, F)
+        # Count available fleets currently targeting each planet slot j
+        p_idx = torch.arange(max_p, device=sel_mask.device).view(1, max_p, 1)
+        same_fl = (fl_avail.unsqueeze(1) & (f_tgt.unsqueeze(1) == p_idx)).sum(dim=-1)  # (B, P)
+        other_fl = (n_fl - same_fl) > 0
+        has_src = other_pl | other_fl
+    else:
+        has_src = other_pl
+
+    return planet_mask & (~used_tgt) & has_src
+
+
+class GalconGen8Transformer(nn.Module):
+    """Gen 8 Edge-Bias Relational Transformer with Decoupled Autoregressive Multi-Target Decoder."""
+
+    def __init__(
+        self,
+        *,
+        token_dim: int = GEN8_TOKEN_DIM,
+        glob_dim: int = GEN8_GLOB_DIM,
+        pair_dim: int = GEN8_PAIR_DIM,
+        sel_extra_dim: int = GEN8_SEL_EXTRA_DIM,
+        d_model: int = 160,
+        n_heads: int = 5,
+        n_layers: int = 5,
+        dim_ff: int = 320,
+        num_pct_buckets: int = GEN8_NUM_PCT_BUCKETS,
+        num_val_queries: int = 4,
+        max_suborders: int = GEN8_MAX_SUBORDERS,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.d_model = int(d_model)
+        self.n_heads = int(n_heads)
+        self.n_layers = int(n_layers)
+        self.num_pct_buckets = int(num_pct_buckets)
+        self.max_suborders = int(max_suborders)
+        self.config: Dict[str, Any] = {
+            "model_class": "GalconGen8Transformer",
+            "token_dim": int(token_dim),
+            "glob_dim": int(glob_dim),
+            "pair_dim": int(pair_dim),
+            "sel_extra_dim": int(sel_extra_dim),
+            "d_model": int(d_model),
+            "n_heads": int(n_heads),
+            "n_layers": int(n_layers),
+            "dim_ff": int(dim_ff),
+            "num_pct_buckets": int(num_pct_buckets),
+            "num_val_queries": int(num_val_queries),
+            "max_suborders": int(max_suborders),
+            "dropout": float(dropout),
+        }
+
+        self.tok_in = nn.Sequential(
+            nn.Linear(token_dim, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+        self.glob_in = nn.Sequential(
+            nn.Linear(glob_dim, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model),
+        )
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, d_model))
+
+        # Static 8-feature pairwise edge-bias MLP -> (B, H, T, T), computed ONCE before layers
+        self.pair_mlp = nn.Sequential(
+            nn.Linear(pair_dim, 16),
+            nn.SiLU(),
+            nn.Linear(16, n_heads),
+        )
+        self.w_cls_to_ent = nn.Parameter(torch.zeros(n_heads))
+        self.w_ent_to_cls = nn.Parameter(torch.zeros(n_heads))
+
+        self.layers = nn.ModuleList(
+            [Gen7RelationalBlock(d_model, n_heads, dim_ff, dropout=dropout) for _ in range(n_layers)]
+        )
+        self.final_norm = nn.LayerNorm(d_model)
+
+        # Autoregressive sub-order step context (step k embedding + dynamic ship summary)
+        self.step_emb = nn.Embedding(max(4, max_suborders + 1), d_model)
+        self.step_ctx_proj = nn.Linear(4, d_model)
+
+        # Head 1: Decoupled Binary ACT / STOP Gate (sees [CLS_k, max_pool(legal_P), mean_pool(legal_P)])
+        self.act_gate_head = nn.Sequential(
+            nn.Linear(d_model * 3, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, 1),
+        )
+        # Neutral k=0 prior (~55% act) and selective k=1,2 prior (prevents multi-order spam on init)
+        init_gate_b = torch.zeros(max(4, max_suborders + 1), dtype=torch.float32)
+        init_gate_b[0] = 0.20
+        if init_gate_b.numel() > 1:
+            init_gate_b[1] = -0.80
+        if init_gate_b.numel() > 2:
+            init_gate_b[2:] = -1.20
+        self.step_gate_bias = nn.Parameter(init_gate_b)
+
+        # Head 2: Pure P-way target planet scorer (completely decoupled from HOLD)
+        self.tgt_head = nn.Sequential(
+            nn.Linear(d_model * 2 + 2, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, 1),
+        )
+
+        # Head 3: Decoupled Primary Categorical (prim_head) != Secondary Bernoulli (sec_head)
+        self.sel_own_proj = nn.Linear(d_model, d_model)
+        self.sel_tgt_proj = nn.Linear(d_model, d_model, bias=False)
+        self.sel_prod_proj = nn.Linear(d_model, d_model, bias=False)
+        self.sel_ex_proj = nn.Linear(sel_extra_dim, d_model, bias=False)
+        self.sel_step_proj = nn.Linear(d_model, d_model, bias=False)
+
+        self.prim_head = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(d_model, d_model // 2),
+            nn.SiLU(),
+            nn.Linear(d_model // 2, 1),
+        )
+        self.sec_head = nn.Sequential(
+            nn.SiLU(),
+            nn.Linear(d_model, d_model // 2),
+            nn.SiLU(),
+            nn.Linear(d_model // 2, 1),
+        )
+        # Separate planet (-1.5) vs fleet (-2.5) secondary selection biases to prevent redirect spam!
+        nn.init.constant_(self.sec_head[-1].bias, -1.5)
+        self.sec_fleet_bias = nn.Parameter(torch.tensor(-1.0))  # total fleet bias = -2.5
+
+        # Head 4: Target + Primary-Source conditioned send percent (20 buckets: 5%..100%)
+        self.pct_head = nn.Sequential(
+            nn.Linear(d_model * 3 + sel_extra_dim, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, num_pct_buckets),
+        )
+
+        # Head 5: Multi-Query Attention Pooling + [CLS] -> 3-Class WDL Value Head
+        self.val_queries = nn.Parameter(torch.randn(num_val_queries, d_model) * 0.04)
+        self.val_key = nn.Linear(d_model, d_model, bias=False)
+        self.val_val = nn.Linear(d_model, d_model, bias=False)
+        self.val_wdl_head = nn.Sequential(
+            nn.Linear((num_val_queries + 1) * d_model, d_model),
+            nn.LayerNorm(d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model // 2),
+            nn.SiLU(),
+            nn.Linear(d_model // 2, 3),
+        )
+
+        # Training-only KataGo auxiliary foresight heads (stripped at inference!)
+        self.aux_own_head = nn.Sequential(
+            nn.Linear(d_model, d_model // 2),
+            nn.SiLU(),
+            nn.Linear(d_model // 2, len(GEN8_AUX_HORIZONS) * 3),
+        )
+        self.aux_prod_head = nn.Sequential(
+            nn.Linear(d_model, d_model // 2),
+            nn.SiLU(),
+            nn.Linear(d_model // 2, len(GEN8_AUX_HORIZONS)),
+        )
+        self.aux_margin_head = nn.Sequential(
+            nn.Linear(d_model, d_model // 2),
+            nn.SiLU(),
+            nn.Linear(d_model // 2, len(GEN8_MARGIN_HORIZONS) * 2),
+        )
+        for h_mod in (self.aux_own_head, self.aux_prod_head, self.aux_margin_head):
+            nn.init.normal_(h_mod[-1].weight, mean=0.0, std=0.01)
+            nn.init.zeros_(h_mod[-1].bias)
+
+    def _build_attn_bias(self, pair_feat: torch.Tensor, tok_mask: torch.Tensor) -> torch.Tensor:
+        """Build ``(B, H, 1+T, 1+T)`` attention bias via static pairwise MLP."""
+        B, T, _, _ = pair_feat.shape
+        H = self.n_heads
+        ent_bias = self.pair_mlp(pair_feat).permute(0, 3, 1, 2)  # (B, H, T, T)
+        dtype = ent_bias.dtype
+
+        full_bias = ent_bias.new_zeros((B, H, T + 1, T + 1))
+        full_bias[:, :, 1:, 1:] = ent_bias
+        full_bias[:, :, 0, 1:] = self.w_cls_to_ent.to(dtype).view(1, H, 1)
+        full_bias[:, :, 1:, 0] = self.w_ent_to_cls.to(dtype).view(1, H, 1)
+
+        if not (tok_mask.device.type == "cpu" and bool(tok_mask.all())):
+            mask_val = -1e4 if dtype == torch.float16 else -1e9
+            pad_ent = ~tok_mask
+            full_bias[:, :, :, 1:] = full_bias[:, :, :, 1:].masked_fill(pad_ent[:, None, None, :], mask_val)
+        return full_bias
+
+    def encode(
+        self,
+        tok8: torch.Tensor,
+        pair_feat: torch.Tensor,
+        glob8: torch.Tensor,
+        tok_mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Encode ``[CLS] + planets + fleets`` -> ``(h_cls (B, D), h_ent (B, T, D))``."""
+        cls_emb = self.glob_in(glob8).unsqueeze(1) + self.cls_token
+        ent_emb = self.tok_in(tok8)
+        x = torch.cat([cls_emb, ent_emb], dim=1)
+        attn_bias = self._build_attn_bias(pair_feat, tok_mask)
+        for layer in self.layers:
+            x = layer(x, attn_bias)
+        x = self.final_norm(x)
+        return x[:, 0], x[:, 1:]
+
+    def make_step_cls(
+        self,
+        h_cls: torch.Tensor,
+        step_k: int,
+        step_summary: torch.Tensor,  # (B, 4) float32
+    ) -> torch.Tensor:
+        k_idx = min(int(step_k), self.step_emb.num_embeddings - 1)
+        return h_cls + self.step_emb.weight[k_idx].unsqueeze(0) + self.step_ctx_proj(step_summary.to(h_cls.dtype))
+
+    def decode_gate_and_target(
+        self,
+        h_cls_k: torch.Tensor,           # (B, D)
+        h_ent: torch.Tensor,             # (B, T, D)
+        planet_mask: torch.Tensor,       # (B, P) bool
+        legal_target_mask: torch.Tensor, # (B, P) bool
+        step_k: int,
+        committed_to_tgt: Optional[torch.Tensor] = None,  # (B, P) float32
+        used_tgt: Optional[torch.Tensor] = None,          # (B, P) bool
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return decoupled ``(gate_logit (B,), tgt_logits (B, P))``."""
+        B, P = planet_mask.shape
+        hp = h_ent[:, :P]
+        eff_mask = planet_mask & legal_target_mask
+        eff_f = eff_mask.to(hp.dtype).unsqueeze(-1)  # (B, P, 1)
+        any_legal = eff_mask.any(dim=-1)
+
+        # Max-pool and mean-pool strictly over legal remaining targets -> gate sees local urgency!
+        neg_big = torch.full_like(hp, -1e4 if hp.dtype == torch.float16 else -1e9)
+        hp_legal_max = torch.where(eff_mask.unsqueeze(-1), hp, neg_big).max(dim=1).values
+        hp_legal_max = torch.where(any_legal.unsqueeze(-1), hp_legal_max, torch.zeros_like(hp_legal_max))
+        hp_legal_mean = (hp * eff_f).sum(dim=1) / eff_f.sum(dim=1).clamp(min=1.0)
+
+        k_idx = min(int(step_k), self.step_gate_bias.numel() - 1)
+        gate_logit = self.act_gate_head(torch.cat([h_cls_k, hp_legal_max, hp_legal_mean], dim=-1)).squeeze(-1)
+        gate_logit = gate_logit + self.step_gate_bias[k_idx]
+        gate_logit = torch.where(any_legal, gate_logit, torch.full_like(gate_logit, -20.0))
+
+        comm_col = (
+            (committed_to_tgt / 100.0).clamp(0.0, 5.0).unsqueeze(-1).to(hp.dtype)
+            if committed_to_tgt is not None
+            else torch.zeros((B, P, 1), dtype=hp.dtype, device=hp.device)
+        )
+        used_col = (
+            used_tgt.to(hp.dtype).unsqueeze(-1)
+            if used_tgt is not None
+            else torch.zeros((B, P, 1), dtype=hp.dtype, device=hp.device)
+        )
+        tgt_in = torch.cat([hp, h_cls_k.unsqueeze(1).expand(B, P, -1), comm_col, used_col], dim=-1)
+        tgt_logits = self.tgt_head(tgt_in).squeeze(-1)
+        mask_val = -1e4 if tgt_logits.dtype == torch.float16 else -1e9
+        tgt_logits = tgt_logits.masked_fill(~eff_mask, mask_val)
+        return gate_logit, tgt_logits
+
+    def decode_sources(
+        self,
+        h_cls_k: torch.Tensor,        # (B, D)
+        h_ent: torch.Tensor,          # (B, T, D)
+        target_slot: torch.Tensor,    # (B,) int64
+        sel_extra: torch.Tensor,      # (B, T, 14)
+        legal_sel: torch.Tensor,      # (B, T) bool
+        max_p: int,
+        *,
+        h_own: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return decoupled ``(prim_logits (B, T), sec_logits (B, T))``."""
+        B, T, _ = h_ent.shape
+        safe_slot = target_slot.clamp(0, T - 1)
+        h_tgt = h_ent[torch.arange(B, device=h_ent.device), safe_slot]
+
+        own_proj = h_own if h_own is not None else self.sel_own_proj(h_ent)
+        pair = (
+            own_proj
+            + self.sel_tgt_proj(h_tgt).unsqueeze(1)
+            + self.sel_prod_proj(h_ent * h_tgt.unsqueeze(1))
+            + self.sel_ex_proj(sel_extra.to(h_ent.dtype))
+            + self.sel_step_proj(h_cls_k).unsqueeze(1)
+        )
+        prim_logits = self.prim_head(pair).squeeze(-1)
+        sec_logits = self.sec_head(pair).squeeze(-1)
+        if T > max_p:
+            sec_logits = torch.cat(
+                [sec_logits[:, :max_p], sec_logits[:, max_p:] + self.sec_fleet_bias.to(sec_logits.dtype)],
+                dim=1,
+            )
+        mask_val = -1e4 if prim_logits.dtype == torch.float16 else -1e9
+        prim_logits = prim_logits.masked_fill(~legal_sel, mask_val)
+        sec_logits = sec_logits.masked_fill(~legal_sel, -20.0)
+        return prim_logits, sec_logits
+
+    def decode_pct(
+        self,
+        h_cls_k: torch.Tensor,       # (B, D)
+        h_ent: torch.Tensor,         # (B, T, D)
+        target_slot: torch.Tensor,   # (B,) int64
+        prim_slot: torch.Tensor,     # (B,) int64
+        sel_extra: torch.Tensor,     # (B, T, 14)
+    ) -> torch.Tensor:
+        """Compute primary+target-conditioned ``pct_logits (B, 20)``."""
+        B, T, _ = h_ent.shape
+        b_idx = torch.arange(B, device=h_ent.device)
+        h_tgt = h_ent[b_idx, target_slot.clamp(0, T - 1)]
+        h_prim = h_ent[b_idx, prim_slot.clamp(0, T - 1)]
+        ex_prim = sel_extra[b_idx, prim_slot.clamp(0, T - 1)].to(h_ent.dtype)
+        return self.pct_head(torch.cat([h_tgt, h_prim, h_cls_k, ex_prim], dim=-1))
+
+    def decode_wdl_logits(
+        self,
+        h_cls: torch.Tensor,
+        h_ent: torch.Tensor,
+        tok_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        B, _, D = h_ent.shape
+        k = self.val_key(h_ent)
+        v = self.val_val(h_ent)
+        q_logits = torch.einsum("qd,btd->bqt", self.val_queries.to(k.dtype), k) * (D ** -0.5)
+        if not (tok_mask.device.type == "cpu" and bool(tok_mask.all())):
+            mask_val = -1e4 if q_logits.dtype == torch.float16 else -1e9
+            q_logits = q_logits.masked_fill(~tok_mask.unsqueeze(1), mask_val)
+        q_pool = torch.matmul(F.softmax(q_logits, dim=-1), v).reshape(B, -1)
+        return self.val_wdl_head(torch.cat([q_pool, h_cls], dim=-1))
+
+    def decode_value_only(
+        self,
+        h_cls: torch.Tensor,
+        h_ent: torch.Tensor,
+        tok_mask: torch.Tensor,
+        *,
+        wdl_temp: float = 1.0,
+    ) -> torch.Tensor:
+        wdl_logits = self.decode_wdl_logits(h_cls, h_ent, tok_mask)
+        if wdl_temp != 1.0:
+            wdl_logits = wdl_logits / float(wdl_temp)
+        wdl_p = F.softmax(wdl_logits.float(), dim=-1)
+        return (wdl_p[:, 2] - wdl_p[:, 0]).clamp(-1.0, 1.0)
+
+    def decode_aux(
+        self,
+        h_cls: torch.Tensor,
+        h_ent: torch.Tensor,
+        max_p: int,
+        *,
+        detach_trunk: bool = False,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Training-only KataGo foresight heads -> ``(own (B,P,3,3), prod (B,3), margin (B,4,2))``."""
+        hp = h_ent[:, :max_p]
+        hc = h_cls
+        if detach_trunk:
+            hp = hp.detach()
+            hc = hc.detach()
+        own = self.aux_own_head(hp).view(hp.shape[0], hp.shape[1], len(GEN8_AUX_HORIZONS), 3)
+        prod = self.aux_prod_head(hc)
+        margin = torch.tanh(self.aux_margin_head(hc).view(hc.shape[0], len(GEN8_MARGIN_HORIZONS), 2))
+        return own, prod, margin
+
+
+def _is_gen8_aux_key(key: str) -> bool:
+    return (
+        key.startswith("aux_own_head.")
+        or key.startswith("aux_prod_head.")
+        or key.startswith("aux_margin_head.")
+    )
+
+
+def load_gen8_state_dict(model: GalconGen8Transformer, state_dict: Dict[str, torch.Tensor]) -> bool:
+    """Load Gen 8 weights strictly on core keys while tolerating absent training-only aux keys."""
+    res = model.load_state_dict(state_dict, strict=False)
+    bad_missing = [k for k in res.missing_keys if not _is_gen8_aux_key(k)]
+    bad_unexpected = [k for k in res.unexpected_keys if not _is_gen8_aux_key(k)]
+    if bad_missing or bad_unexpected:
+        raise RuntimeError(
+            f"Gen 8 state_dict mismatch: missing={bad_missing[:8]} unexpected={bad_unexpected[:8]}"
+        )
+    return len(res.missing_keys) == 0
+
+
+def build_galcon_gen8_transformer(
+    *,
+    d_model: int = 160,
+    n_heads: int = 5,
+    n_layers: int = 5,
+    dim_ff: int = 320,
+    dropout: float = 0.0,
+) -> GalconGen8Transformer:
+    return GalconGen8Transformer(
+        d_model=d_model,
+        n_heads=n_heads,
+        n_layers=n_layers,
+        dim_ff=dim_ff,
+        dropout=dropout,
+    )
+
+
+def save_gen8_checkpoint(
+    path: str | Path,
+    model: GalconGen8Transformer,
+    *,
+    meta: Optional[Dict[str, Any]] = None,
+    fp16: bool = False,
+    include_aux: bool = False,
+) -> Path:
+    sd: Dict[str, torch.Tensor] = {}
+    for k, v in model.state_dict().items():
+        if not include_aux and _is_gen8_aux_key(k):
+            continue
+        t = v.detach().cpu()
+        if fp16 and t.is_floating_point():
+            t = t.half()
+        sd[k] = t
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload: Dict[str, Any] = {
+        "format": "galcon_gen8_v1",
+        "model_config": dict(model.config),
+        "model_state_dict": sd,
+        "meta": dict(meta or {}),
+    }
+    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
+    torch.save(payload, str(tmp))
+    tmp.replace(p)
+    return p
+
+
+def is_gen8_checkpoint(path: str | Path) -> bool:
+    try:
+        ck = torch.load(str(path), map_location="cpu", weights_only=False)
+        return isinstance(ck, dict) and str(ck.get("format", "")).startswith("galcon_gen8")
+    except Exception:
+        return False
+
+
+def load_gen8_bundle(
+    path: str | Path,
+    *,
+    device: str | torch.device = "cpu",
+) -> Tuple[GalconGen8Transformer, Dict[str, Any]]:
+    ck = torch.load(str(path), map_location=device, weights_only=False)
+    cfg = dict(ck["model_config"])
+    cfg.pop("model_class", None)
+    model = GalconGen8Transformer(**cfg).to(device)
+    load_gen8_state_dict(model, ck["model_state_dict"])
+    model.eval()
+    return model, dict(ck.get("meta", {}))
+
+
+def _enc7_to_batch_tensors(
+    encs: Sequence[EncodedGen7State],
+    device: torch.device,
+) -> Dict[str, torch.Tensor]:
+    B = len(encs)
+    max_p = max(len(e.planet_ids) for e in encs)
+    max_f = max(len(e.fleet_ids) for e in encs)
+    max_t = max_p + max_f
+    tok = np.zeros((B, max_t, GEN7_TOKEN_DIM), dtype=np.float32)
+    coords = np.zeros((B, max_t, 2), dtype=np.float32)
+    ftgt = np.full((B, max_t), -1, dtype=np.int64)
+    sel_mask = np.zeros((B, max_t), dtype=np.bool_)
+    tok_mask = np.zeros((B, max_t), dtype=np.bool_)
+    planet_mask = np.zeros((B, max_p), dtype=np.bool_)
+    legal_tgt = np.zeros((B, max_p), dtype=np.bool_)
+    glob = np.empty((B, GEN7_GLOB_DIM), dtype=np.float32)
+    raw_ships = np.zeros((B, max_t), dtype=np.float32)
+    raw_x = np.zeros((B, max_t), dtype=np.float32)
+    raw_y = np.zeros((B, max_t), dtype=np.float32)
+    raw_p_rad = np.zeros((B, max_p), dtype=np.float32)
+    raw_p_ships = np.zeros((B, max_p), dtype=np.float32)
+    raw_p_own_sign = np.zeros((B, max_p), dtype=np.float32)
+    map_diag = np.empty(B, dtype=np.float32)
+    fleet_speed = np.empty(B, dtype=np.float32)
+
+    for i, e in enumerate(encs):
+        pc = len(e.planet_ids)
+        fc = len(e.fleet_ids)
+        tok[i, :pc] = e.tok[:pc]
+        coords[i, :pc] = e.coords[:pc]
+        sel_mask[i, :pc] = e.sel_mask[:pc]
+        tok_mask[i, :pc] = True
+        planet_mask[i, :pc] = True
+        legal_tgt[i, :pc] = e.legal_targets
+        raw_ships[i, :pc] = e.raw_ships[:pc]
+        raw_x[i, :pc] = e.raw_x[:pc]
+        raw_y[i, :pc] = e.raw_y[:pc]
+        raw_p_rad[i, :pc] = e.raw_p_rad
+        raw_p_ships[i, :pc] = e.raw_p_ships
+        raw_p_own_sign[i, :pc] = e.raw_p_own_sign
+        if fc > 0:
+            tok[i, max_p : max_p + fc] = e.tok[pc : pc + fc]
+            coords[i, max_p : max_p + fc] = e.coords[pc : pc + fc]
+            ftgt[i, max_p : max_p + fc] = e.ftgt[pc : pc + fc]
+            sel_mask[i, max_p : max_p + fc] = e.sel_mask[pc : pc + fc]
+            tok_mask[i, max_p : max_p + fc] = True
+            raw_ships[i, max_p : max_p + fc] = e.raw_ships[pc : pc + fc]
+            raw_x[i, max_p : max_p + fc] = e.raw_x[pc : pc + fc]
+            raw_y[i, max_p : max_p + fc] = e.raw_y[pc : pc + fc]
+        glob[i] = e.glob
+        map_diag[i] = float(e.map_diag)
+        fleet_speed[i] = float(e.fleet_speed)
+
+    return {
+        "tok": torch.from_numpy(tok).to(device),
+        "coords": torch.from_numpy(coords).to(device),
+        "ftgt": torch.from_numpy(ftgt).to(device),
+        "sel_mask": torch.from_numpy(sel_mask).to(device),
+        "tok_mask": torch.from_numpy(tok_mask).to(device),
+        "planet_mask": torch.from_numpy(planet_mask).to(device),
+        "legal_tgt": torch.from_numpy(legal_tgt).to(device),
+        "glob": torch.from_numpy(glob).to(device),
+        "raw_ships": torch.from_numpy(raw_ships).to(device),
+        "raw_x": torch.from_numpy(raw_x).to(device),
+        "raw_y": torch.from_numpy(raw_y).to(device),
+        "raw_p_rad": torch.from_numpy(raw_p_rad).to(device),
+        "raw_p_ships": torch.from_numpy(raw_p_ships).to(device),
+        "raw_p_own_sign": torch.from_numpy(raw_p_own_sign).to(device),
+        "map_diag": torch.from_numpy(map_diag).to(device),
+        "fleet_speed": torch.from_numpy(fleet_speed).to(device),
+        "max_p": max_p,
+        "max_f": max_f,
+    }
+
+
+def _extract_gen8_cpp_one(
+    sim: GalconSim,
+    player: int,
+    mirror_x: bool,
+    mirror_y: bool,
+) -> EncodedGen7State:
+    """Use C++ ``sim_extract_gen7_batch`` for single-state inference when available, else Python fallback."""
+    if not (HAS_FAST_SIM_CPP and _LIB is not None and FastGalconCppSim.can_represent(sim)):
+        return extract_gen7_state(sim, player, mirror_x=mirror_x, mirror_y=mirror_y)
+
+    csim = FastGalconCppSim.from_sim(sim)
+    try:
+        p_ids = sorted(sim.planets.keys())[:GEN8_MAX_PLANETS]
+        mp = max(1, len(p_ids))
+        mf = min(GEN8_MAX_FLEETS, max(1, len(sim.fleets)))
+        mt = mp + mf
+        c_ptrs = (ctypes.c_void_p * 1)(csim._require_handle())
+        pl_arr = np.array([int(player)], dtype=np.int32)
+        mx_arr = np.array([1 if mirror_x else 0], dtype=np.int32)
+        my_arr = np.array([1 if mirror_y else 0], dtype=np.int32)
+
+        out_tok = np.zeros((1, mt, GEN7_TOKEN_DIM), dtype=np.float32)
+        out_coords = np.zeros((1, mt, 2), dtype=np.float32)
+        out_ftgt = np.full((1, mt), -1, dtype=np.int32)
+        out_sel = np.zeros((1, mt), dtype=np.uint8)
+        out_tmask = np.zeros((1, mt), dtype=np.uint8)
+        out_pmask = np.zeros((1, mp), dtype=np.uint8)
+        out_ltgt = np.zeros((1, mp), dtype=np.uint8)
+        out_glob = np.zeros((1, GEN7_GLOB_DIM), dtype=np.float32)
+        out_rsh = np.zeros((1, mt), dtype=np.float32)
+        out_rx = np.zeros((1, mt), dtype=np.float32)
+        out_ry = np.zeros((1, mt), dtype=np.float32)
+        out_prad = np.zeros((1, mp), dtype=np.float32)
+        out_psh = np.zeros((1, mp), dtype=np.float32)
+        out_pown = np.zeros((1, mp), dtype=np.float32)
+        out_fids = np.zeros((1, mf), dtype=np.int32)
+        out_pc = np.zeros(1, dtype=np.int32)
+        out_fc = np.zeros(1, dtype=np.int32)
+
+        _LIB.sim_extract_gen7_batch(
+            0, 1, ctypes.addressof(c_ptrs),
+            pl_arr.ctypes.data, mx_arr.ctypes.data, my_arr.ctypes.data,
+            mp, mf,
+            out_tok.ctypes.data, out_coords.ctypes.data, out_ftgt.ctypes.data,
+            out_sel.ctypes.data, out_tmask.ctypes.data, out_pmask.ctypes.data, out_ltgt.ctypes.data,
+            out_glob.ctypes.data, out_rsh.ctypes.data, out_rx.ctypes.data, out_ry.ctypes.data,
+            out_prad.ctypes.data, out_psh.ctypes.data, out_pown.ctypes.data,
+            out_fids.ctypes.data, out_pc.ctypes.data, out_fc.ctypes.data,
+        )
+        pc = int(out_pc[0])
+        fc = int(out_fc[0])
+        tn = pc + fc
+        tok_c = np.concatenate([out_tok[0, :pc], out_tok[0, mp : mp + fc]], axis=0) if fc > 0 else out_tok[0, :pc].copy()
+        crd_c = np.concatenate([out_coords[0, :pc], out_coords[0, mp : mp + fc]], axis=0) if fc > 0 else out_coords[0, :pc].copy()
+        ftg_c = np.concatenate([out_ftgt[0, :pc], out_ftgt[0, mp : mp + fc]], axis=0) if fc > 0 else out_ftgt[0, :pc].copy()
+        sel_c = (np.concatenate([out_sel[0, :pc], out_sel[0, mp : mp + fc]], axis=0) if fc > 0 else out_sel[0, :pc]).astype(np.bool_)
+        rsh_c = np.concatenate([out_rsh[0, :pc], out_rsh[0, mp : mp + fc]], axis=0) if fc > 0 else out_rsh[0, :pc].copy()
+        rx_c = np.concatenate([out_rx[0, :pc], out_rx[0, mp : mp + fc]], axis=0) if fc > 0 else out_rx[0, :pc].copy()
+        ry_c = np.concatenate([out_ry[0, :pc], out_ry[0, mp : mp + fc]], axis=0) if fc > 0 else out_ry[0, :pc].copy()
+        assert tok_c.shape[0] == tn
+        diag = max(1.0, math.hypot(max(1.0, float(sim.width)), max(1.0, float(sim.height))))
+        return EncodedGen7State(
+            player=int(player),
+            planet_ids=p_ids[:pc],
+            fleet_ids=[int(out_fids[0, k]) for k in range(fc)],
+            tok=tok_c,
+            coords=crd_c,
+            ftgt=ftg_c,
+            sel_mask=sel_c,
+            legal_targets=out_ltgt[0, :pc].astype(np.bool_).copy(),
+            glob=out_glob[0].copy(),
+            raw_ships=rsh_c,
+            raw_x=rx_c,
+            raw_y=ry_c,
+            raw_p_rad=out_prad[0, :pc].copy(),
+            raw_p_ships=out_psh[0, :pc].copy(),
+            raw_p_own_sign=out_pown[0, :pc].copy(),
+            map_diag=diag,
+            fleet_speed=max(1e-3, float(sim.fleet_speed)),
+            allow_redirect=bool(sim.allow_redirect),
+        )
+    finally:
+        csim.close()
+
+
+def decode_gen8_suborders_to_orders(
+    sim: GalconSim,
+    enc: EncodedGen7State,
+    suborders: Sequence[Tuple[int, int, np.ndarray]],
+) -> List[Order]:
+    """Convert a sequence of ``(tgt_slot, pct_bucket, sel_bits)`` into ``List[Order]``."""
+    p_cnt = len(enc.planet_ids)
+    rem_ships = enc.raw_ships[:p_cnt].astype(np.float64).copy()
+    used_f = np.zeros(len(enc.fleet_ids), dtype=np.bool_)
+    orders: List[Order] = []
+
+    for tgt_slot, pct_bucket, sel_bits in suborders:
+        if tgt_slot < 0 or tgt_slot >= p_cnt:
+            continue
+        dst_id = enc.planet_ids[tgt_slot]
+        pct = max(5, min(100, (int(pct_bucket) + 1) * 5))
+        for i in range(p_cnt):
+            if i == tgt_slot or not sel_bits[i]:
+                continue
+            sent = float(math.floor(rem_ships[i] * pct / 100.0 + 0.5))
+            if sent >= 1.0 - 1e-9 and rem_ships[i] >= 1.0 - 1e-9:
+                orders.append(SendOrder(src_id=enc.planet_ids[i], dst_id=dst_id, percent=pct))
+                rem_ships[i] = max(0.0, rem_ships[i] - sent)
+        if sim.allow_redirect:
+            for k, fid in enumerate(enc.fleet_ids):
+                if used_f[k] or not sel_bits[p_cnt + k]:
+                    continue
+                fl = sim.fleets.get(fid)
+                if fl is not None and fl.owner == enc.player and fl.target != dst_id:
+                    orders.append(RedirOrder(fleet_id=fid, dst_id=dst_id))
+                    used_f[k] = True
+    return orders
+
+
+def orders_to_gen8_suborders(
+    enc: EncodedGen7State,
+    orders: Sequence[Order],
+    *,
+    k_max: int = GEN8_MAX_SUBORDERS,
+) -> List[Tuple[int, int, np.ndarray]]:
+    """Group an arbitrary ``List[Order]`` by destination planet into up to ``k_max`` Gen 8 sub-orders."""
+    p_cnt = len(enc.planet_ids)
+    f_cnt = len(enc.fleet_ids)
+    tn = p_cnt + f_cnt
+    pid_to_slot = {pid: i for i, pid in enumerate(enc.planet_ids)}
+    fid_to_slot = {fid: p_cnt + k for k, fid in enumerate(enc.fleet_ids)}
+
+    grouped: Dict[int, Tuple[List[int], List[int], List[int]]] = {}
+    order_dsts: List[int] = []
+    for o in orders:
+        dst_slot = pid_to_slot.get(int(o.dst_id), -1)
+        if dst_slot < 0:
+            continue
+        if dst_slot not in grouped:
+            if len(order_dsts) >= k_max:
+                continue
+            grouped[dst_slot] = ([], [], [])
+            order_dsts.append(dst_slot)
+        src_l, pct_l, fl_l = grouped[dst_slot]
+        if isinstance(o, SendOrder):
+            s_slot = pid_to_slot.get(int(o.src_id), -1)
+            if 0 <= s_slot < p_cnt and s_slot != dst_slot:
+                src_l.append(s_slot)
+                pct_l.append(int(o.percent))
+        elif isinstance(o, RedirOrder):
+            f_slot = fid_to_slot.get(int(o.fleet_id), -1)
+            if p_cnt <= f_slot < tn:
+                fl_l.append(f_slot)
+
+    out: List[Tuple[int, int, np.ndarray]] = []
+    for dst_slot in order_dsts:
+        src_l, pct_l, fl_l = grouped[dst_slot]
+        sel = np.zeros(tn, dtype=np.bool_)
+        for s in src_l:
+            sel[s] = True
+        for f in fl_l:
+            sel[f] = True
+        if not np.any(sel):
+            continue
+        if pct_l:
+            # Ship-weighted mean percent quantized to nearest 5% bucket
+            w_sum = sum(max(1.0, float(enc.raw_ships[s])) for s in src_l)
+            avg_pct = sum(max(1.0, float(enc.raw_ships[s])) * p for s, p in zip(src_l, pct_l)) / max(1.0, w_sum)
+            pb = max(0, min(GEN8_NUM_PCT_BUCKETS - 1, int(round(avg_pct / 5.0)) - 1))
+        else:
+            pb = 9  # 50% default for redirect-only sub-order
+        out.append((dst_slot, pb, sel))
+    return out
+
+
+class GalconGen8Agent:
+    """Fast Pure-Neural Autoregressive Multi-Target CPU/GPU Inference Agent for ``GalconGen8Transformer``."""
+
+    def __init__(
+        self,
+        checkpoint_path: Optional[str | Path] = None,
+        *,
+        model: Optional[GalconGen8Transformer] = None,
+        gate_bias: float = 0.0,
+        gate_threshold: float = GEN8_DEFAULT_GATE_THRESHOLD,
+        sel_threshold: float = GEN8_DEFAULT_SEL_THRESHOLD,
+        redir_threshold: float = GEN8_DEFAULT_REDIR_THRESHOLD,
+        opening_k_max: int = GEN8_OPENING_K_MAX,
+        midgame_k_max: int = GEN8_MIDGAME_K_MAX,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        self.device = torch.device(device)
+        self.gate_bias = float(gate_bias)
+        self.gate_threshold = float(gate_threshold)
+        self.sel_threshold = float(sel_threshold)
+        self.redir_threshold = float(redir_threshold)
+        self.opening_k_max = max(1, min(GEN8_MAX_SUBORDERS, int(opening_k_max)))
+        self.midgame_k_max = max(1, min(GEN8_MAX_SUBORDERS, int(midgame_k_max)))
+        self._mirror_cache: Dict[Tuple[object, ...], Tuple[bool, bool]] = {}
+
+        if model is not None:
+            self.main_model = model.to(self.device).eval()
+        elif checkpoint_path is not None:
+            self.main_model, _ = load_gen8_bundle(checkpoint_path, device=self.device)
+        else:
+            raise ValueError("Provide either checkpoint_path or model")
+
+    def reset(self) -> None:
+        self._mirror_cache.clear()
+
+    def _get_mirror(self, sim: GalconSim, player: int) -> Tuple[bool, bool]:
+        pids = sorted(sim.planets.keys())
+        if pids:
+            p0, pl = sim.planets[pids[0]], sim.planets[pids[-1]]
+            p1 = sim.planets[pids[1]] if len(pids) > 1 else p0
+            geom_key: Tuple[object, ...] = (
+                round(float(sim.width), 2), round(float(sim.height), 2), len(pids),
+                int(p0.id), round(float(p0.x), 2), round(float(p0.y), 2),
+                int(p1.id), round(float(p1.x), 2), round(float(p1.y), 2),
+                int(pl.id), round(float(pl.x), 2), round(float(pl.y), 2),
+                int(player),
+            )
+        else:
+            geom_key = (id(sim), int(player))
+        if int(sim.tick) == 0 or geom_key not in self._mirror_cache:
+            w, h = float(sim.width), float(sim.height)
+            best_prod, bx, by = -1.0, 0.0, 0.0
+            for pid in pids:
+                p = sim.planets[pid]
+                if p.owner == player and p.production > best_prod:
+                    best_prod, bx, by = float(p.production), float(p.x), float(p.y)
+            self._mirror_cache[geom_key] = (bx > w * 0.5, by > h * 0.5)
+            if len(self._mirror_cache) > 64:
+                self._mirror_cache = {geom_key: self._mirror_cache[geom_key]}
+        return self._mirror_cache[geom_key]
+
+    @torch.inference_mode()
+    def _decode_ar_suborders(
+        self,
+        enc: EncodedGen7State,
+        h_cls: torch.Tensor,
+        h_ent: torch.Tensor,
+        tok8: torch.Tensor,
+        batch: Dict[str, torch.Tensor],
+        *,
+        k_max: int,
+        force_first_target: Optional[int] = None,
+    ) -> Tuple[List[Tuple[int, int, np.ndarray]], float, torch.Tensor, torch.Tensor]:
+        """Run greedy AR multi-target decoding from pre-encoded ``(h_cls, h_ent)``."""
+        P = int(batch["max_p"])
+        T = tok8.shape[1]
+        rem_ships = batch["raw_ships"].clone()
+        init_my_ships = (batch["raw_ships"][:, :P] * (batch["raw_p_own_sign"] > 0.5).float()).sum(dim=1).clamp(min=1.0)
+        used_tgt = torch.zeros((1, P), dtype=torch.bool, device=self.device)
+        used_fleet = torch.zeros((1, T), dtype=torch.bool, device=self.device)
+        committed = torch.zeros((1, P), dtype=torch.float32, device=self.device)
+        h_own = self.main_model.sel_own_proj(h_ent)
+        open_smooth = torch.exp(-batch["glob"][:, 0] * 6.0)
+
+        suborders: List[Tuple[int, int, np.ndarray]] = []
+        tot_lp = 0.0
+        first_gate_logit = torch.zeros(1, device=self.device)
+        first_tgt_logits = torch.full((1, P), -1e9, device=self.device)
+
+        for k in range(k_max):
+            lt_k = compute_dynamic_legal_targets(
+                batch["planet_mask"], batch["sel_mask"], rem_ships, used_tgt, used_fleet, batch["ftgt"], P
+            )
+            if not bool(lt_k.any()):
+                break
+            rem_my = (rem_ships[:, :P] * (batch["raw_p_own_sign"] > 0.5).float()).sum(dim=1)
+            step_sum = torch.stack(
+                [
+                    (rem_my / init_my_ships).clamp(0.0, 1.0),
+                    (committed.sum(dim=1) / 100.0).clamp(0.0, 5.0),
+                    lt_k.float().mean(dim=1),
+                    open_smooth,
+                ],
+                dim=-1,
+            )
+            h_cls_k = self.main_model.make_step_cls(h_cls, k, step_sum)
+            gate_l, tgt_l = self.main_model.decode_gate_and_target(
+                h_cls_k, h_ent, batch["planet_mask"], lt_k, k, committed_to_tgt=committed, used_tgt=used_tgt
+            )
+            if k == 0:
+                if self.gate_bias != 0.0:
+                    gate_l = gate_l + self.gate_bias
+                first_gate_logit = gate_l
+                first_tgt_logits = tgt_l
+
+            p_act = float(torch.sigmoid(gate_l[0]).item())
+            if force_first_target is not None and k == 0:
+                do_act = True
+                tgt_slot = int(force_first_target)
+                tot_lp += float(F.logsigmoid(gate_l[0]).item())
+                tot_lp += float(F.log_softmax(tgt_l[0], dim=-1)[tgt_slot].item())
+            else:
+                do_act = p_act >= self.gate_threshold
+                if not do_act:
+                    tot_lp += float(F.logsigmoid(-gate_l[0]).item())
+                    break
+                tot_lp += float(F.logsigmoid(gate_l[0]).item())
+                tgt_slot = int(torch.argmax(tgt_l[0]).item())
+                tot_lp += float(F.log_softmax(tgt_l[0], dim=-1)[tgt_slot].item())
+
+            t_ten = torch.tensor([tgt_slot], dtype=torch.long, device=self.device)
+            sel_ex, legal_sel = compute_gen8_sel_extra_batch(
+                t_ten, rem_ships, batch["raw_ships"], batch["raw_x"], batch["raw_y"],
+                batch["raw_p_rad"], batch["raw_p_ships"], batch["raw_p_own_sign"],
+                batch["ftgt"], batch["sel_mask"], used_fleet, tok8, committed,
+                batch["map_diag"], batch["fleet_speed"], P,
+            )
+            if not bool(legal_sel.any()):
+                break
+
+            prim_l, sec_l = self.main_model.decode_sources(
+                h_cls_k, h_ent, t_ten, sel_ex, legal_sel, P, h_own=h_own
+            )
+            prim_i = int(torch.argmax(prim_l[0]).item())
+            p_prim = torch.tensor([prim_i], dtype=torch.long, device=self.device)
+            pct_l = self.main_model.decode_pct(h_cls_k, h_ent, t_ten, p_prim, sel_ex)
+            pct_b = int(torch.argmax(pct_l[0]).item())
+
+            sec_p = torch.sigmoid(sec_l[0]).cpu().numpy()
+            leg_np = legal_sel[0].cpu().numpy()
+            thr = np.full(T, self.sel_threshold, dtype=np.float32)
+            if T > P:
+                thr[P:] = self.redir_threshold
+            sel_bits = leg_np & (sec_p >= thr)
+            sel_bits[prim_i] = True
+            suborders.append((tgt_slot, pct_b, sel_bits))
+
+            # Update dynamic remaining ships, used targets, and used fleets for next sub-order
+            used_tgt[0, tgt_slot] = True
+            pct_val = float((pct_b + 1) * 5)
+            sel_t = torch.from_numpy(sel_bits).to(self.device)
+            pl_sel = sel_t[:P]
+            sent_p = torch.floor(rem_ships[0, :P] * (pct_val / 100.0) + 0.5) * pl_sel.float()
+            rem_ships[0, :P] = (rem_ships[0, :P] - sent_p).clamp(min=0.0)
+            comm_add = sent_p.sum()
+            if T > P:
+                fl_sel = sel_t[P:]
+                used_fleet[0, P:] = used_fleet[0, P:] | fl_sel
+                comm_add = comm_add + (rem_ships[0, P:] * fl_sel.float()).sum()
+            committed[0, tgt_slot] = committed[0, tgt_slot] + comm_add
+
+        return suborders, tot_lp, first_gate_logit, first_tgt_logits
+
+    @torch.inference_mode()
+    def act(self, sim: GalconSim, player: int) -> List[Order]:
+        if not any(p.owner == player for p in sim.planets.values()) and not any(
+            fl.owner == player for fl in sim.fleets.values()
+        ):
+            return []
+        mx, my = self._get_mirror(sim, player)
+        enc = _extract_gen8_cpp_one(sim, player, mx, my)
+        if len(enc.planet_ids) == 0 or not np.any(enc.legal_targets):
+            return []
+
+        batch = _enc7_to_batch_tensors([enc], self.device)
+        tok8, glob8, pair_feat = augment_gen8_batch(
+            batch["tok"], batch["coords"], batch["ftgt"], batch["glob"],
+            batch["tok_mask"], batch["planet_mask"], batch["raw_ships"],
+            batch["raw_x"], batch["raw_y"], batch["raw_p_rad"], batch["raw_p_ships"],
+            batch["raw_p_own_sign"], batch["map_diag"], batch["fleet_speed"],
+        )
+        h_cls, h_ent = self.main_model.encode(tok8, pair_feat, glob8, batch["tok_mask"])
+        match_t = float(sim.tick) * float(sim.tick_dt)
+        k_max = self.opening_k_max if match_t < GEN8_OPENING_SWAP_T else self.midgame_k_max
+        suborders, _, _, _ = self._decode_ar_suborders(enc, h_cls, h_ent, tok8, batch, k_max=k_max)
+        if not suborders:
+            return []
+        return decode_gen8_suborders_to_orders(sim, enc, suborders)
+
+
+def _make_tick0_split_candidate(sim: GalconSim, player: int) -> List[Order]:
+    """Fast opening multi-neutral split proposal (top-2/3 highest-ROI nearby neutrals on t < 6s)."""
+    if float(sim.tick) * float(sim.tick_dt) >= 6.0:
+        return []
+    my_p = [p for p in sim.planets.values() if p.owner == player and p.ships >= 25.0]
+    if not my_p:
+        return []
+    home = max(my_p, key=lambda p: p.ships)
+    speed = max(1.0, float(sim.fleet_speed))
+    inc_my: Dict[int, float] = {}
+    for fl in sim.fleets.values():
+        if fl.owner == player:
+            inc_my[fl.target] = inc_my.get(fl.target, 0.0) + float(fl.ships)
+    cands: List[Tuple[float, Any, float]] = []
+    for p in sim.planets.values():
+        if p.owner != 0:
+            continue
+        need = float(p.ships) - inc_my.get(p.id, 0.0) + 2.0
+        if need <= 0.5 or need > home.ships * 0.70:
+            continue
+        eta = max(0.0, math.hypot(p.x - home.x, p.y - home.y) - p.radius - home.radius) / speed
+        if eta > 8.5:
+            continue
+        roi = (float(p.production) + 12.0) / (need + 5.0 * eta + 6.0)
+        cands.append((roi, p, need))
+    cands.sort(key=lambda x: -x[0])
+    orders: List[Order] = []
+    rem = float(home.ships)
+    for _, tp, need in cands[:3]:
+        if rem < need + 8.0:
+            continue
+        pct = max(5, min(95, int(round((need / max(1.0, rem)) * 20.0)) * 5))
+        sent = float(math.floor(rem * pct / 100.0 + 0.5))
+        if sent >= need * 0.85 and rem - sent >= 4.0:
+            orders.append(SendOrder(src_id=home.id, dst_id=tp.id, percent=pct))
+            rem -= sent
+    return orders if len(orders) >= 2 else []
+
+
+class GalconGen8SearchAgent(GalconGen8Agent):
+    """Opening-aware, C++-accelerated adaptive 1-ply / 2-ply lookahead search over ``GalconGen8Transformer``."""
+
+    def __init__(
+        self,
+        checkpoint_path: Optional[str | Path] = None,
+        *,
+        model: Optional[GalconGen8Transformer] = None,
+        gate_bias: float = 0.0,
+        gate_threshold: float = GEN8_DEFAULT_GATE_THRESHOLD,
+        sel_threshold: float = GEN8_DEFAULT_SEL_THRESHOLD,
+        redir_threshold: float = GEN8_DEFAULT_REDIR_THRESHOLD,
+        search_start_t: float = 0.0,
+        top_k: int = 3,
+        max_candidates: int = 7,
+        rollout_horizon_open: int = 16,
+        rollout_horizon_mid: int = 8,
+        heur_horizon: int = 24,
+        val_weight: float = 0.85,
+        val_weight_open: float = 0.60,
+        wdl_temp: float = 1.0,
+        prior_weight: float = 0.03,
+        enable_opp_reply: bool = True,
+        enable_2ply_tiebreak: bool = True,
+        tiebreak_margin: float = 0.07,
+        device: str | torch.device = "cpu",
+    ) -> None:
+        super().__init__(
+            checkpoint_path=checkpoint_path,
+            model=model,
+            gate_bias=gate_bias,
+            gate_threshold=gate_threshold,
+            sel_threshold=sel_threshold,
+            redir_threshold=redir_threshold,
+            device=device,
+        )
+        self.search_start_t = float(search_start_t)
+        self.top_k = max(2, int(top_k))
+        self.max_candidates = max(3, int(max_candidates))
+        self.rollout_horizon_open = max(4, int(rollout_horizon_open))
+        self.rollout_horizon_mid = max(2, int(rollout_horizon_mid))
+        self.heur_horizon = max(4, int(heur_horizon))
+        self.val_weight = float(val_weight)
+        self.val_weight_open = float(val_weight_open)
+        self.wdl_temp = max(0.25, float(wdl_temp))
+        self.prior_weight = float(prior_weight)
+        self.enable_opp_reply = bool(enable_opp_reply)
+        self.enable_2ply_tiebreak = bool(enable_2ply_tiebreak)
+        self.tiebreak_margin = float(tiebreak_margin)
+
+    @torch.inference_mode()
+    def _eval_candidates_batch(
+        self,
+        sim: GalconSim,
+        player: int,
+        enc: EncodedGen7State,
+        mx: bool,
+        my: bool,
+        ordered: Sequence[Tuple[List[Order], float]],
+        opp_orders: List[Order],
+        horizon: int,
+    ) -> Dict[int, float]:
+        opp_player = 2 if player == 1 else 1
+        match_t = float(sim.tick) * float(sim.tick_dt)
+        vw = self.val_weight_open if match_t < GEN8_OPENING_SWAP_T else self.val_weight
+
+        terminal_scores: Dict[int, float] = {}
+        leaf_heur: List[float] = []
+        leaf_cand_idx: List[int] = []
+        leaf_batch_dict: Optional[Dict[str, torch.Tensor]] = None
+
+        if HAS_FAST_SIM_CPP and _LIB is not None and FastGalconCppSim.can_represent(sim):
+            root_cpp = FastGalconCppSim.from_sim(sim)
+            try:
+                C = len(ordered)
+                mp = max(1, len(enc.planet_ids))
+                mf = GEN8_MAX_FLEETS
+                mt = mp + mf
+                km = GEN8_MAX_SUBORDERS
+
+                c_ptrs = (ctypes.c_void_p * C)(*[root_cpp._require_handle() for _ in range(C)])
+                pl_arr = np.full(C, int(player), dtype=np.int32)
+                mx_arr = np.full(C, 1 if mx else 0, dtype=np.int32)
+                my_arr = np.full(C, 1 if my else 0, dtype=np.int32)
+                h_arr = np.full(C, int(horizon), dtype=np.int32)
+
+                cand_tgt = np.full((C, km), -1, dtype=np.int32)
+                cand_pct = np.full((C, km), 9, dtype=np.int32)
+                cand_sel = np.zeros((C, km, mt), dtype=np.uint8)
+                cand_fids = np.zeros((C, mf), dtype=np.int32)
+                fc_root = min(mf, len(enc.fleet_ids))
+                if fc_root > 0:
+                    cand_fids[:, :fc_root] = np.asarray(enc.fleet_ids[:fc_root], dtype=np.int32)
+                cand_fcnt = np.full(C, fc_root, dtype=np.int32)
+
+                for ci, (ords, _) in enumerate(ordered):
+                    subs = orders_to_gen8_suborders(enc, ords, k_max=km)
+                    for k, (ts, pb, sb) in enumerate(subs[:km]):
+                        cand_tgt[ci, k] = int(ts)
+                        cand_pct[ci, k] = int(pb)
+                        cand_sel[ci, k, :mp] = sb[:mp].astype(np.uint8)
+                        if fc_root > 0:
+                            cand_sel[ci, k, mp : mp + fc_root] = sb[mp : mp + fc_root].astype(np.uint8)
+
+                opp_tgt = np.full((C, km), -1, dtype=np.int32)
+                opp_pct = np.full((C, km), 9, dtype=np.int32)
+                opp_sel = np.zeros((C, km, mt), dtype=np.uint8)
+                opp_fids = np.zeros((C, mf), dtype=np.int32)
+                opp_fcnt = np.zeros(C, dtype=np.int32)
+                if opp_orders:
+                    opp_enc_tmp = _extract_gen8_cpp_one(sim, opp_player, False, False)
+                    o_fc = min(mf, len(opp_enc_tmp.fleet_ids))
+                    if o_fc > 0:
+                        opp_fids[:, :o_fc] = np.asarray(opp_enc_tmp.fleet_ids[:o_fc], dtype=np.int32)
+                    opp_fcnt[:] = o_fc
+                    o_subs = orders_to_gen8_suborders(opp_enc_tmp, opp_orders, k_max=km)
+                    for k, (ts, pb, sb) in enumerate(o_subs[:km]):
+                        opp_tgt[:, k] = int(ts)
+                        opp_pct[:, k] = int(pb)
+                        opp_sel[:, k, :mp] = sb[:mp].astype(np.uint8)
+                        if o_fc > 0:
+                            opp_sel[:, k, mp : mp + o_fc] = sb[mp : mp + o_fc].astype(np.uint8)
+
+                out_done = np.zeros(C, dtype=np.int32)
+                out_win = np.zeros(C, dtype=np.int32)
+                out_heur = np.zeros(C, dtype=np.float32)
+                out_tok = np.zeros((C, mt, GEN7_TOKEN_DIM), dtype=np.float32)
+                out_coords = np.zeros((C, mt, 2), dtype=np.float32)
+                out_ftgt = np.full((C, mt), -1, dtype=np.int32)
+                out_sel = np.zeros((C, mt), dtype=np.uint8)
+                out_tmask = np.zeros((C, mt), dtype=np.uint8)
+                out_pmask = np.zeros((C, mp), dtype=np.uint8)
+                out_ltgt = np.zeros((C, mp), dtype=np.uint8)
+                out_glob = np.zeros((C, GEN7_GLOB_DIM), dtype=np.float32)
+                out_rsh = np.zeros((C, mt), dtype=np.float32)
+                out_rx = np.zeros((C, mt), dtype=np.float32)
+                out_ry = np.zeros((C, mt), dtype=np.float32)
+                out_prad = np.zeros((C, mp), dtype=np.float32)
+                out_psh = np.zeros((C, mp), dtype=np.float32)
+                out_pown = np.zeros((C, mp), dtype=np.float32)
+                out_pc = np.zeros(C, dtype=np.int32)
+                out_fc = np.zeros(C, dtype=np.int32)
+
+                _LIB.sim_batch_lookahead_gen8(
+                    0, C, ctypes.addressof(c_ptrs),
+                    pl_arr.ctypes.data, mx_arr.ctypes.data, my_arr.ctypes.data, h_arr.ctypes.data,
+                    int(self.heur_horizon), mp, mf, km,
+                    cand_tgt.ctypes.data, cand_pct.ctypes.data, cand_sel.ctypes.data,
+                    cand_fids.ctypes.data, cand_fcnt.ctypes.data,
+                    opp_tgt.ctypes.data, opp_pct.ctypes.data, opp_sel.ctypes.data,
+                    opp_fids.ctypes.data, opp_fcnt.ctypes.data,
+                    out_done.ctypes.data, out_win.ctypes.data, out_heur.ctypes.data,
+                    out_tok.ctypes.data, out_coords.ctypes.data, out_ftgt.ctypes.data,
+                    out_sel.ctypes.data, out_tmask.ctypes.data, out_pmask.ctypes.data, out_ltgt.ctypes.data,
+                    out_glob.ctypes.data, out_rsh.ctypes.data, out_rx.ctypes.data, out_ry.ctypes.data,
+                    out_prad.ctypes.data, out_psh.ctypes.data, out_pown.ctypes.data,
+                    out_pc.ctypes.data, out_fc.ctypes.data,
+                )
+                for ci in range(C):
+                    if out_done[ci]:
+                        w = int(out_win[ci])
+                        terminal_scores[ci] = 2.0 if w == player else (0.0 if w == 0 else -2.0)
+                    else:
+                        leaf_cand_idx.append(ci)
+                        leaf_heur.append(float(out_heur[ci]))
+
+                if leaf_cand_idx:
+                    idx_a = np.asarray(leaf_cand_idx, dtype=np.int64)
+                    cur_f = int(out_fc[idx_a].max()) if idx_a.size > 0 else 0
+                    cur_t = mp + cur_f
+                    leaf_batch_dict = {
+                        "tok": torch.from_numpy(out_tok[idx_a, :cur_t]).to(self.device),
+                        "coords": torch.from_numpy(out_coords[idx_a, :cur_t]).to(self.device),
+                        "ftgt": torch.from_numpy(out_ftgt[idx_a, :cur_t].astype(np.int64)).to(self.device),
+                        "tok_mask": torch.from_numpy(out_tmask[idx_a, :cur_t].astype(np.bool_)).to(self.device),
+                        "planet_mask": torch.from_numpy(out_pmask[idx_a].astype(np.bool_)).to(self.device),
+                        "glob": torch.from_numpy(out_glob[idx_a]).to(self.device),
+                        "raw_ships": torch.from_numpy(out_rsh[idx_a, :cur_t]).to(self.device),
+                        "raw_x": torch.from_numpy(out_rx[idx_a, :cur_t]).to(self.device),
+                        "raw_y": torch.from_numpy(out_ry[idx_a, :cur_t]).to(self.device),
+                        "raw_p_rad": torch.from_numpy(out_prad[idx_a]).to(self.device),
+                        "raw_p_ships": torch.from_numpy(out_psh[idx_a]).to(self.device),
+                        "raw_p_own_sign": torch.from_numpy(out_pown[idx_a]).to(self.device),
+                        "map_diag": torch.full((len(leaf_cand_idx),), float(enc.map_diag), device=self.device),
+                        "fleet_speed": torch.full((len(leaf_cand_idx),), float(enc.fleet_speed), device=self.device),
+                    }
+            finally:
+                root_cpp.close()
+        else:
+            leaf_encs: List[EncodedGen7State] = []
+            for ci, (ords, _) in enumerate(ordered):
+                wsim = sim.clone()
+                wsim.step({player: ords, opp_player: opp_orders})
+                for _ in range(max(0, int(horizon) - 1)):
+                    if wsim.done or wsim.tick >= wsim.max_ticks:
+                        break
+                    wsim.step({})
+                if wsim.done:
+                    w = wsim.winner()
+                    terminal_scores[ci] = 2.0 if w == player else (0.0 if w == 0 else -2.0)
+                else:
+                    leaf_encs.append(extract_gen7_state(wsim, player, mirror_x=mx, mirror_y=my))
+                    leaf_heur.append(_py_heuristic_fallback(wsim, player))
+                    leaf_cand_idx.append(ci)
+            if leaf_encs:
+                leaf_batch_dict = _enc7_to_batch_tensors(leaf_encs, self.device)
+
+        val_by_ci: Dict[int, float] = dict(terminal_scores)
+        if leaf_batch_dict is not None and leaf_cand_idx:
+            ltok8, lglob8, lpair = augment_gen8_batch(
+                leaf_batch_dict["tok"], leaf_batch_dict["coords"], leaf_batch_dict["ftgt"],
+                leaf_batch_dict["glob"], leaf_batch_dict["tok_mask"], leaf_batch_dict["planet_mask"],
+                leaf_batch_dict["raw_ships"], leaf_batch_dict["raw_x"], leaf_batch_dict["raw_y"],
+                leaf_batch_dict["raw_p_rad"], leaf_batch_dict["raw_p_ships"], leaf_batch_dict["raw_p_own_sign"],
+                leaf_batch_dict["map_diag"], leaf_batch_dict["fleet_speed"],
+            )
+            lh_cls, lh_ent = self.main_model.encode(ltok8, lpair, lglob8, leaf_batch_dict["tok_mask"])
+            v_np = self.main_model.decode_value_only(lh_cls, lh_ent, leaf_batch_dict["tok_mask"], wdl_temp=self.wdl_temp).cpu().numpy()
+            for j, ci in enumerate(leaf_cand_idx):
+                val_by_ci[ci] = vw * float(v_np[j]) + (1.0 - vw) * float(leaf_heur[j])
+        return val_by_ci
+
+    @torch.inference_mode()
+    def act(self, sim: GalconSim, player: int) -> List[Order]:
+        match_t = float(sim.tick) * float(sim.tick_dt)
+        if match_t < self.search_start_t:
+            return super().act(sim, player)
+        if not any(p.owner == player for p in sim.planets.values()) and not any(
+            fl.owner == player for fl in sim.fleets.values()
+        ):
+            return []
+
+        mx, my = self._get_mirror(sim, player)
+        enc = _extract_gen8_cpp_one(sim, player, mx, my)
+        p_cnt = len(enc.planet_ids)
+        if p_cnt == 0 or not np.any(enc.legal_targets):
+            return []
+
+        opp_player = 2 if player == 1 else 1
+        batch = _enc7_to_batch_tensors([enc], self.device)
+        tok8, glob8, pair_feat = augment_gen8_batch(
+            batch["tok"], batch["coords"], batch["ftgt"], batch["glob"],
+            batch["tok_mask"], batch["planet_mask"], batch["raw_ships"],
+            batch["raw_x"], batch["raw_y"], batch["raw_p_rad"], batch["raw_p_ships"],
+            batch["raw_p_own_sign"], batch["map_diag"], batch["fleet_speed"],
+        )
+        h_cls, h_ent = self.main_model.encode(tok8, pair_feat, glob8, batch["tok_mask"])
+
+        k_max = self.opening_k_max if match_t < GEN8_OPENING_SWAP_T else self.midgame_k_max
+        ar_subs, ar_lp, gate0_l, tgt0_l = self._decode_ar_suborders(enc, h_cls, h_ent, tok8, batch, k_max=k_max)
+
+        cands_by_key: Dict[Tuple[Tuple[int, int, int, int], ...], Tuple[List[Order], float]] = {}
+
+        def _add(ords: List[Order], lp: float) -> None:
+            key = _orders_canonical_key(ords)
+            prev = cands_by_key.get(key)
+            if prev is None or lp > prev[1]:
+                cands_by_key[key] = (ords, lp)
+
+        hold_lp = float(F.logsigmoid(-gate0_l[0]).item())
+        _add([], hold_lp)
+
+        ar_orders = decode_gen8_suborders_to_orders(sim, enc, ar_subs) if ar_subs else []
+        if ar_orders:
+            _add(ar_orders, ar_lp)
+            if len(ar_subs) >= 2:
+                _add(decode_gen8_suborders_to_orders(sim, enc, ar_subs[:1]), ar_lp - 0.08)
+            var = _make_t1_tactical_variant(sim, ar_orders, player=player)
+            if var:
+                _add(var, ar_lp - 0.12)
+
+        # Top-K alternative first targets
+        top_k_n = min(self.top_k, p_cnt)
+        top_idxs = torch.topk(tgt0_l[0], k=top_k_n).indices.tolist()
+        alt_orders_list: List[Tuple[List[Order], float]] = []
+        for t_idx in top_idxs:
+            if not enc.legal_targets[t_idx]:
+                continue
+            s_alt, lp_alt, _, _ = self._decode_ar_suborders(
+                enc, h_cls, h_ent, tok8, batch, k_max=1, force_first_target=int(t_idx)
+            )
+            o_alt = decode_gen8_suborders_to_orders(sim, enc, s_alt)
+            if o_alt:
+                _add(o_alt, lp_alt)
+                alt_orders_list.append((o_alt, lp_alt))
+
+        if len(alt_orders_list) >= 2:
+            comp = _combine_disjoint_orders(alt_orders_list[0][0], alt_orders_list[1][0])
+            if len(comp) > len(alt_orders_list[0][0]):
+                _add(comp, max(alt_orders_list[0][1], alt_orders_list[1][1]) - 0.08)
+
+        # Opening multi-neutral split + tactical rescue/snipe/surplus-redir proposals
+        t0_split = _make_tick0_split_candidate(sim, player)
+        if t0_split:
+            _add(t0_split, max(hold_lp, ar_lp) - 0.15)
+        for tact_o in _make_tactical_candidates(sim, player):
+            _add(tact_o, max(hold_lp, ar_lp) - 0.25)
+
+        ordered = sorted(cands_by_key.values(), key=lambda kv: -kv[1])
+        if len(ordered) > self.max_candidates:
+            kept = ordered[: self.max_candidates]
+            if not any(len(o) == 0 for o, _ in kept):
+                kept[-1] = ([], hold_lp)
+            ordered = kept
+        if len(ordered) <= 1:
+            return ordered[0][0] if ordered else []
+
+        opp_orders: List[Order] = []
+        if self.enable_opp_reply and any(p.owner == opp_player for p in sim.planets.values()):
+            opp_orders = super().act(sim, opp_player)
+
+        horizon = self.rollout_horizon_open if match_t < GEN8_OPENING_SWAP_T else self.rollout_horizon_mid
+        val_by_ci = self._eval_candidates_batch(sim, player, enc, mx, my, ordered, opp_orders, horizon)
+
+        best_lp = max(lp for _, lp in ordered)
+        scored = [
+            (val_by_ci[ci] + self.prior_weight * max(-1.5, ordered[ci][1] - best_lp), ci)
+            for ci in range(len(ordered))
+        ]
+        scored.sort(key=lambda x: -x[0])
+
+        # Adaptive 2-ply reactive refinement on close ties (3t reactive reply + 6t follow-through)
+        if (
+            self.enable_2ply_tiebreak
+            and match_t >= 2.0
+            and len(scored) >= 2
+            and abs(scored[0][0] - scored[1][0]) < self.tiebreak_margin
+        ):
+            top2_cis = [scored[0][1], scored[1][1]]
+            ref_scores: List[Tuple[float, int]] = []
+            for ci in top2_cis:
+                wsim = sim.clone()
+                wsim.step({player: ordered[ci][0], opp_player: opp_orders})
+                for _ in range(2):
+                    if wsim.done:
+                        break
+                    wsim.step({})
+                if wsim.done:
+                    w = wsim.winner()
+                    v2 = 2.0 if w == player else (0.0 if w == 0 else -2.0)
+                else:
+                    o_self_2 = super().act(wsim, player)
+                    o_opp_2 = super().act(wsim, opp_player) if self.enable_opp_reply else []
+                    enc2 = _extract_gen8_cpp_one(wsim, player, mx, my)
+                    v_map = self._eval_candidates_batch(wsim, player, enc2, mx, my, [(o_self_2, 0.0)], o_opp_2, 6)
+                    v2 = v_map[0]
+                ref_scores.append((0.5 * scored[[c for _, c in scored].index(ci)][0] + 0.5 * v2, ci))
+            ref_scores.sort(key=lambda x: -x[0])
+            return ordered[ref_scores[0][1]][0]
+
+        return ordered[scored[0][1]][0]
+
+
+__all__ = [
+    "GEN8_AUX_HORIZONS",
+    "GEN8_DEFAULT_GATE_THRESHOLD",
+    "GEN8_DEFAULT_REDIR_THRESHOLD",
+    "GEN8_DEFAULT_SEL_THRESHOLD",
+    "GEN8_GLOB_DIM",
+    "GEN8_MARGIN_HORIZONS",
+    "GEN8_MAX_FLEETS",
+    "GEN8_MAX_PLANETS",
+    "GEN8_MAX_SUBORDERS",
+    "GEN8_MIDGAME_K_MAX",
+    "GEN8_NUM_PCT_BUCKETS",
+    "GEN8_OPENING_K_MAX",
+    "GEN8_OPENING_SWAP_T",
+    "GEN8_PAIR_DIM",
+    "GEN8_SEL_EXTRA_DIM",
+    "GEN8_TOKEN_DIM",
+    "GalconGen8Agent",
+    "GalconGen8SearchAgent",
+    "GalconGen8Transformer",
+    "augment_gen8_batch",
+    "build_galcon_gen8_transformer",
+    "compute_dynamic_legal_targets",
+    "compute_gen8_sel_extra_batch",
+    "decode_gen8_suborders_to_orders",
+    "is_gen8_checkpoint",
+    "load_gen8_bundle",
+    "load_gen8_state_dict",
+    "orders_to_gen8_suborders",
+    "save_gen8_checkpoint",
+]

@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -3634,11 +3635,13 @@ struct Gen7ExtractScratch {
     int32_t own_idx[SIM_MAX_FLEETS];
     int32_t en_idx[SIM_MAX_FLEETS];
     int32_t pick[SIM_MAX_FLEETS];
+    double f_gap[SIM_MAX_FLEETS * SIM_MAX_PLANETS];
 };
 
 static inline Gen7ExtractScratch& get_gen7_scratch() {
-    static thread_local Gen7ExtractScratch s;
-    return s;
+    static thread_local std::unique_ptr<Gen7ExtractScratch> s;
+    if (!s) s.reset(new Gen7ExtractScratch());
+    return *s;
 }
 
 static inline void gen7_reach_dijkstra(
@@ -4044,6 +4047,17 @@ static void extract_gen7_obs_one(
     for (int32_t i = 0; i < p_cnt; ++i) own_fl_to_tgt[i] = 0;
 
     if (f_cnt > 0) {
+        // Precompute fleet-to-planet surface travel time once (O(F*P) instead of O(F^2*P)).
+        for (int32_t q = 0; q < nf_raw; ++q) {
+            const double qx = sc.f_x[q], qy = sc.f_y[q];
+            double* fg_row = sc.f_gap + (size_t)q * (size_t)p_cnt;
+            for (int32_t u = 0; u < p_cnt; ++u) {
+                const double ddx = px[u] - qx;
+                const double ddy = py[u] - qy;
+                double fg = std::sqrt(ddx * ddx + ddy * ddy) - p_rad[u] - st->ship_radius;
+                fg_row[u] = (fg > 0.0) ? (fg / speed) : 0.0;
+            }
+        }
         for (int32_t j = 0; j < p_cnt; ++j) sc.has_cache[j] = 0;
         for (int32_t ks = 0; ks < f_cnt; ++ks) {
             const int32_t f_idx = sc.pick[ks];
@@ -4110,12 +4124,9 @@ static void extract_gen7_obs_one(
                     const int32_t q_sd = sc.f_mine[q] ? 0 : 1;
                     if (q_sd != sd) continue;
                     double best_to = 1e9, best_ta = 1e9, best_ca = 0.0;
-                    const double qx = sc.f_x[q], qy = sc.f_y[q];
+                    const double* fg_row = sc.f_gap + (size_t)q * (size_t)p_cnt;
                     for (int32_t u = 0; u < p_cnt; ++u) {
-                        const double ddx = px[u] - qx;
-                        const double ddy = py[u] - qy;
-                        double fg = std::sqrt(ddx * ddx + ddy * ddy) - p_rad[u] - st->ship_radius;
-                        fg = (fg > 0.0) ? (fg / speed) : 0.0;
+                        const double fg = fg_row[u];
                         const double hop_u = (u == ti) ? 0.0 : GEN7_HOP;
                         if (u == ti || p_rel[u] == sd) {
                             const double cand_to = fg + hop_u + to_p[u];
@@ -4460,5 +4471,337 @@ extern "C" void sim_batch_step_gen7(
         pool->parallel_for(n_sims, &batch_step_worker, &ctx);
     } else {
         batch_step_worker(0, n_sims, &ctx);
+    }
+}
+
+struct BatchStepGen8Ctx {
+    SimState* const* sims;
+    int32_t max_p;
+    int32_t max_f;
+    int32_t max_t;
+    int32_t k_max;
+    const int32_t* p1_tgt;   // (n_sims, k_max)
+    const int32_t* p1_pct;   // (n_sims, k_max)
+    const uint8_t* p1_sel;   // (n_sims, k_max, max_t)
+    const int32_t* p1_fids;  // (n_sims, max_f)
+    const int32_t* p1_fcnt;  // (n_sims,)
+    const int32_t* p2_tgt;
+    const int32_t* p2_pct;
+    const uint8_t* p2_sel;
+    const int32_t* p2_fids;
+    const int32_t* p2_fcnt;
+    int32_t* out_done;
+    int32_t* out_winner;
+    int32_t* out_tick;
+    double* out_phi_p1;
+    int32_t* out_sends_p1;
+    int32_t* out_redirs_p1;
+    int32_t* out_sends_p2;
+    int32_t* out_redirs_p2;
+};
+
+static void batch_step_gen8_worker(int32_t start, int32_t end, void* raw_ctx) {
+    const BatchStepGen8Ctx* c = static_cast<const BatchStepGen8Ctx*>(raw_ctx);
+    const size_t mt = (size_t)c->max_t;
+    const size_t mf = (size_t)c->max_f;
+    const size_t km = (size_t)c->k_max;
+    for (int32_t i = start; i < end; ++i) {
+        SimState* st = c->sims[i];
+        if (!st || st->done) {
+            c->out_done[i] = st ? st->done : 1;
+            c->out_winner[i] = st ? st->winner : 0;
+            c->out_tick[i] = st ? st->tick : 0;
+            c->out_phi_p1[i] = st ? sim_potential_one(st, 1) : 0.0;
+            c->out_sends_p1[i] = 0;
+            c->out_redirs_p1[i] = 0;
+            c->out_sends_p2[i] = 0;
+            c->out_redirs_p2[i] = 0;
+            continue;
+        }
+        int32_t p_ord[SIM_MAX_PLANETS];
+        sort_planet_order(st, p_ord);
+        const int32_t p_cnt = (st->n_planets < c->max_p) ? st->n_planets : c->max_p;
+        const size_t bi = (size_t)i;
+        int32_t tot_s1 = 0, tot_r1 = 0, tot_s2 = 0, tot_r2 = 0;
+        const int32_t* f1_ptr = c->p1_fids ? (c->p1_fids + bi * mf) : nullptr;
+        const int32_t f1_cnt = c->p1_fcnt ? c->p1_fcnt[i] : 0;
+        const int32_t* f2_ptr = c->p2_fids ? (c->p2_fids + bi * mf) : nullptr;
+        const int32_t f2_cnt = c->p2_fcnt ? c->p2_fcnt[i] : 0;
+        for (size_t k = 0; k < km; ++k) {
+            const size_t idx_k = bi * km + k;
+            const int32_t t1 = c->p1_tgt[idx_k];
+            if (t1 >= 0 && t1 < p_cnt) {
+                int32_t sk = 0, rk = 0;
+                apply_gen7_action_one(
+                    st, 1, p_ord, p_cnt, c->max_p,
+                    t1, c->p1_pct[idx_k], c->p1_sel + idx_k * mt,
+                    f1_ptr, f1_cnt, &sk, &rk
+                );
+                tot_s1 += sk;
+                tot_r1 += rk;
+            }
+        }
+        for (size_t k = 0; k < km; ++k) {
+            const size_t idx_k = bi * km + k;
+            const int32_t t2 = c->p2_tgt[idx_k];
+            if (t2 >= 0 && t2 < p_cnt) {
+                int32_t sk = 0, rk = 0;
+                apply_gen7_action_one(
+                    st, 2, p_ord, p_cnt, c->max_p,
+                    t2, c->p2_pct[idx_k], c->p2_sel + idx_k * mt,
+                    f2_ptr, f2_cnt, &sk, &rk
+                );
+                tot_s2 += sk;
+                tot_r2 += rk;
+            }
+        }
+        st->step_one_tick();
+        c->out_done[i] = st->done;
+        c->out_winner[i] = st->winner;
+        c->out_tick[i] = st->tick;
+        c->out_phi_p1[i] = sim_potential_one(st, 1);
+        c->out_sends_p1[i] = tot_s1;
+        c->out_redirs_p1[i] = tot_r1;
+        c->out_sends_p2[i] = tot_s2;
+        c->out_redirs_p2[i] = tot_r2;
+    }
+}
+
+extern "C" void sim_batch_step_gen8(
+    SimBatchPool* pool,
+    int32_t n_sims,
+    SimState* const* sims,
+    int32_t max_p,
+    int32_t max_f,
+    int32_t k_max,
+    const int32_t* p1_tgt,
+    const int32_t* p1_pct,
+    const uint8_t* p1_sel,
+    const int32_t* p1_fids,
+    const int32_t* p1_fcnt,
+    const int32_t* p2_tgt,
+    const int32_t* p2_pct,
+    const uint8_t* p2_sel,
+    const int32_t* p2_fids,
+    const int32_t* p2_fcnt,
+    int32_t* out_done,
+    int32_t* out_winner,
+    int32_t* out_tick,
+    double* out_phi_p1,
+    int32_t* out_sends_p1,
+    int32_t* out_redirs_p1,
+    int32_t* out_sends_p2,
+    int32_t* out_redirs_p2
+) {
+    if (n_sims <= 0 || k_max <= 0) return;
+    BatchStepGen8Ctx ctx{
+        sims, max_p, max_f, max_p + max_f, k_max,
+        p1_tgt, p1_pct, p1_sel, p1_fids, p1_fcnt,
+        p2_tgt, p2_pct, p2_sel, p2_fids, p2_fcnt,
+        out_done, out_winner, out_tick, out_phi_p1,
+        out_sends_p1, out_redirs_p1, out_sends_p2, out_redirs_p2
+    };
+    if (pool) {
+        pool->parallel_for(n_sims, &batch_step_gen8_worker, &ctx);
+    } else {
+        batch_step_gen8_worker(0, n_sims, &ctx);
+    }
+}
+
+struct BatchLookaheadGen8Ctx {
+    SimState* const* sims;
+    const int32_t* players;
+    const int32_t* mirror_xs;
+    const int32_t* mirror_ys;
+    const int32_t* horizons;
+    int32_t heur_horizon;
+    int32_t max_p;
+    int32_t max_f;
+    int32_t max_t;
+    int32_t k_max;
+    const int32_t* cand_tgt;  // (n_items, k_max)
+    const int32_t* cand_pct;  // (n_items, k_max)
+    const uint8_t* cand_sel;  // (n_items, k_max, max_t)
+    const int32_t* cand_fids; // (n_items, max_f)
+    const int32_t* cand_fcnt; // (n_items,)
+    const int32_t* opp_tgt;   // (n_items, k_max)
+    const int32_t* opp_pct;   // (n_items, k_max)
+    const uint8_t* opp_sel;   // (n_items, k_max, max_t)
+    const int32_t* opp_fids;  // (n_items, max_f)
+    const int32_t* opp_fcnt;  // (n_items,)
+    int32_t* out_done;
+    int32_t* out_winner;
+    float* out_heur;
+    float* out_tok;
+    float* out_coords;
+    int32_t* out_ftgt;
+    uint8_t* out_sel_mask;
+    uint8_t* out_tok_mask;
+    uint8_t* out_planet_mask;
+    uint8_t* out_legal_tgt;
+    float* out_glob;
+    float* out_raw_ships;
+    float* out_raw_x;
+    float* out_raw_y;
+    float* out_raw_p_rad;
+    float* out_raw_p_ships;
+    float* out_raw_p_own_sign;
+    int32_t* out_p_cnts;
+    int32_t* out_f_cnts;
+};
+
+static void batch_lookahead_gen8_worker(int32_t start, int32_t end, void* raw_ctx) {
+    const BatchLookaheadGen8Ctx* c = static_cast<const BatchLookaheadGen8Ctx*>(raw_ctx);
+    const size_t mp = (size_t)c->max_p;
+    const size_t mf = (size_t)c->max_f;
+    const size_t mt = (size_t)c->max_t;
+    const size_t km = (size_t)c->k_max;
+    static thread_local std::unique_ptr<SimState> tls_tmp_ptr;
+    if (!tls_tmp_ptr) tls_tmp_ptr.reset(new SimState());
+    SimState& tls_tmp = *tls_tmp_ptr;
+
+    for (int32_t i = start; i < end; ++i) {
+        const size_t bi = (size_t)i;
+        const SimState* root = c->sims[i];
+        const int32_t pl = c->players[i];
+        if (!root) {
+            c->out_done[i] = 1;
+            c->out_winner[i] = 0;
+            c->out_heur[i] = 0.0f;
+            c->out_p_cnts[i] = 0;
+            c->out_f_cnts[i] = 0;
+            continue;
+        }
+        copy_sim_state_fast(root, &tls_tmp);
+        if (!tls_tmp.done) {
+            int32_t p_ord[SIM_MAX_PLANETS];
+            sort_planet_order(&tls_tmp, p_ord);
+            const int32_t p_cnt = (tls_tmp.n_planets < c->max_p) ? tls_tmp.n_planets : c->max_p;
+            const int32_t* cf_ptr = c->cand_fids ? (c->cand_fids + bi * mf) : nullptr;
+            const int32_t cf_cnt = c->cand_fcnt ? c->cand_fcnt[i] : 0;
+            const int32_t* of_ptr = c->opp_fids ? (c->opp_fids + bi * mf) : nullptr;
+            const int32_t of_cnt = c->opp_fcnt ? c->opp_fcnt[i] : 0;
+            // Apply Player 1 then Player 2 deterministically (matching GalconSim.apply_orders).
+            for (int32_t pid_turn = 1; pid_turn <= 2; ++pid_turn) {
+                const bool is_cand = (pid_turn == pl);
+                const int32_t* tgt_arr = is_cand ? c->cand_tgt : c->opp_tgt;
+                const int32_t* pct_arr = is_cand ? c->cand_pct : c->opp_pct;
+                const uint8_t* sel_arr = is_cand ? c->cand_sel : c->opp_sel;
+                const int32_t* f_ptr = is_cand ? cf_ptr : of_ptr;
+                const int32_t f_cnt = is_cand ? cf_cnt : of_cnt;
+                if (!tgt_arr || !pct_arr || !sel_arr) continue;
+                for (size_t k = 0; k < km; ++k) {
+                    const size_t idx_k = bi * km + k;
+                    const int32_t tk = tgt_arr[idx_k];
+                    if (tk >= 0 && tk < p_cnt) {
+                        apply_gen7_action_one(
+                            &tls_tmp, pid_turn, p_ord, p_cnt, c->max_p,
+                            tk, pct_arr[idx_k], sel_arr + idx_k * mt,
+                            f_ptr, f_cnt, nullptr, nullptr
+                        );
+                    }
+                }
+            }
+            const int32_t h_steps = (c->horizons && c->horizons[i] > 0) ? c->horizons[i] : 1;
+            for (int32_t t = 0; t < h_steps && !tls_tmp.done; ++t) {
+                tls_tmp.step_one_tick();
+            }
+        }
+        c->out_done[i] = tls_tmp.done;
+        c->out_winner[i] = tls_tmp.winner;
+        c->out_heur[i] = (float)sim_eval_heuristic(&tls_tmp, pl, c->heur_horizon);
+        if (!tls_tmp.done) {
+            extract_gen7_obs_one(
+                &tls_tmp,
+                pl,
+                c->mirror_xs[i],
+                c->mirror_ys[i],
+                c->max_p,
+                c->max_f,
+                c->max_p,
+                c->max_t,
+                c->out_tok + bi * mt * 40u,
+                c->out_coords + bi * mt * 2u,
+                c->out_ftgt + bi * mt,
+                c->out_sel_mask + bi * mt,
+                c->out_tok_mask + bi * mt,
+                c->out_planet_mask + bi * mp,
+                c->out_legal_tgt + bi * mp,
+                c->out_glob + bi * 12u,
+                c->out_raw_ships + bi * mt,
+                c->out_raw_x + bi * mt,
+                c->out_raw_y + bi * mt,
+                c->out_raw_p_rad + bi * mp,
+                c->out_raw_p_ships + bi * mp,
+                c->out_raw_p_own_sign + bi * mp,
+                nullptr,
+                nullptr,
+                c->out_p_cnts + i,
+                c->out_f_cnts + i
+            );
+        } else {
+            c->out_p_cnts[i] = 0;
+            c->out_f_cnts[i] = 0;
+        }
+    }
+}
+
+extern "C" void sim_batch_lookahead_gen8(
+    SimBatchPool* pool,
+    int32_t n_items,
+    SimState* const* sims,
+    const int32_t* players,
+    const int32_t* mirror_xs,
+    const int32_t* mirror_ys,
+    const int32_t* horizons,
+    int32_t heur_horizon,
+    int32_t max_p,
+    int32_t max_f,
+    int32_t k_max,
+    const int32_t* cand_tgt,
+    const int32_t* cand_pct,
+    const uint8_t* cand_sel,
+    const int32_t* cand_fids,
+    const int32_t* cand_fcnt,
+    const int32_t* opp_tgt,
+    const int32_t* opp_pct,
+    const uint8_t* opp_sel,
+    const int32_t* opp_fids,
+    const int32_t* opp_fcnt,
+    int32_t* out_done,
+    int32_t* out_winner,
+    float* out_heur,
+    float* out_tok,
+    float* out_coords,
+    int32_t* out_ftgt,
+    uint8_t* out_sel_mask,
+    uint8_t* out_tok_mask,
+    uint8_t* out_planet_mask,
+    uint8_t* out_legal_tgt,
+    float* out_glob,
+    float* out_raw_ships,
+    float* out_raw_x,
+    float* out_raw_y,
+    float* out_raw_p_rad,
+    float* out_raw_p_ships,
+    float* out_raw_p_own_sign,
+    int32_t* out_p_cnts,
+    int32_t* out_f_cnts
+) {
+    if (n_items <= 0 || k_max <= 0 || max_p <= 0 || max_p > SIM_MAX_PLANETS || max_f < 0 || max_f > SIM_MAX_FLEETS) return;
+    BatchLookaheadGen8Ctx ctx{
+        sims, players, mirror_xs, mirror_ys, horizons, heur_horizon,
+        max_p, max_f, max_p + max_f, k_max,
+        cand_tgt, cand_pct, cand_sel, cand_fids, cand_fcnt,
+        opp_tgt, opp_pct, opp_sel, opp_fids, opp_fcnt,
+        out_done, out_winner, out_heur,
+        out_tok, out_coords, out_ftgt, out_sel_mask, out_tok_mask, out_planet_mask, out_legal_tgt,
+        out_glob, out_raw_ships, out_raw_x, out_raw_y, out_raw_p_rad, out_raw_p_ships, out_raw_p_own_sign,
+        out_p_cnts, out_f_cnts
+    };
+    if (pool) {
+        pool->parallel_for(n_items, &batch_lookahead_gen8_worker, &ctx);
+    } else {
+        batch_lookahead_gen8_worker(0, n_items, &ctx);
     }
 }

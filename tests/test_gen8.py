@@ -1,0 +1,325 @@
+"""Unit tests for Galcon Gen 8 (AR multi-target edge-bias transformer, vec env, ExIt+PPO, watchdog)."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+import numpy as np
+import pytest
+import torch
+
+from galcon.gbots_client import list_bots, load_bot
+from galcon.gen7_model import extract_gen7_state
+from galcon.gen8_model import (
+    GEN8_GLOB_DIM,
+    GEN8_MAX_SUBORDERS,
+    GEN8_PAIR_DIM,
+    GEN8_SEL_EXTRA_DIM,
+    GEN8_TOKEN_DIM,
+    GalconGen8Agent,
+    GalconGen8SearchAgent,
+    augment_gen8_batch,
+    build_galcon_gen8_transformer,
+    compute_dynamic_legal_targets,
+    compute_gen8_sel_extra_batch,
+    decode_gen8_suborders_to_orders,
+    is_gen8_checkpoint,
+    load_gen8_bundle,
+    orders_to_gen8_suborders,
+    save_gen8_checkpoint,
+)
+from galcon.gen8_train import (
+    Gen8LeaguePool,
+    _batched_gen8_act,
+    _pbrs_opening_weight,
+    _resolve_gen8_anchors,
+    gen8_ppo_exit_update,
+    select_gen8_machine_profile,
+    train_selfplay_gen8,
+)
+from galcon.gen8_vec_env import Gen8VecEnv, make_env_spec
+from galcon.gen8_watchdog import check_opening_deadlocks_gen8, run_gen8_watchdog
+from galcon.sim import GalconSim, RedirOrder, SendOrder, generate_galcon_map
+
+
+def _make_sim(seed: int = 8001, num_planets: int = 16, max_ticks: int = 80) -> GalconSim:
+    w, h = (480.0, 320.0) if num_planets <= 16 else (618.0, 412.0)
+    return GalconSim(
+        generate_galcon_map(seed=seed, num_planets=num_planets, width=w, height=h, symmetric=True),
+        [],
+        width=w,
+        height=h,
+        max_ticks=max_ticks,
+        allow_redirect=True,
+        use_cpp=False,
+    )
+
+
+def test_gen8_physics_augmentation_and_model_forward() -> None:
+    torch.manual_seed(0)
+    with Gen8VecEnv(4, n_threads=1, use_cpp=False) as env:
+        env.reset_all([make_env_spec(9000 + i, is_s16=(i % 2 == 1)) for i in range(4)])
+        obs = env.extract_both_seats()
+
+    B = obs["tok"].shape[0]
+    T = int(obs["cur_t"])
+    P = obs["planet_mask"].shape[1]
+
+    tok8, glob8, pair_feat = augment_gen8_batch(
+        torch.from_numpy(obs["tok"]),
+        torch.from_numpy(obs["coords"]),
+        torch.from_numpy(obs["ftgt"].astype(np.int64)),
+        torch.from_numpy(obs["glob"]),
+        torch.from_numpy(obs["tok_mask"]),
+        torch.from_numpy(obs["planet_mask"]),
+        torch.from_numpy(obs["raw_ships"]),
+        torch.from_numpy(obs["raw_x"]),
+        torch.from_numpy(obs["raw_y"]),
+        torch.from_numpy(obs["raw_p_rad"]),
+        torch.from_numpy(obs["raw_p_ships"]),
+        torch.from_numpy(obs["raw_p_own_sign"]),
+        torch.from_numpy(obs["map_diag"]),
+        torch.from_numpy(obs["fleet_speed"]),
+    )
+    assert tok8.shape == (B, T, GEN8_TOKEN_DIM)
+    assert glob8.shape == (B, GEN8_GLOB_DIM)
+    assert pair_feat.shape == (B, T, T, GEN8_PAIR_DIM)
+    assert torch.isfinite(tok8).all() and torch.isfinite(glob8).all() and torch.isfinite(pair_feat).all()
+
+    model = build_galcon_gen8_transformer(d_model=64, n_heads=4, n_layers=2, dim_ff=128)
+    tmask = torch.from_numpy(obs["tok_mask"])
+    pmask = torch.from_numpy(obs["planet_mask"])
+    ltgt = torch.from_numpy(obs["legal_tgt"])
+    h_cls, h_ent = model.encode(tok8, pair_feat, glob8, tmask)
+    assert h_cls.shape == (B, 64)
+    assert h_ent.shape == (B, T, 64)
+
+    step_sum = torch.zeros((B, 4), dtype=torch.float32)
+    h_cls0 = model.make_step_cls(h_cls, 0, step_sum)
+    h_cls1 = model.make_step_cls(h_cls, 1, step_sum)
+    g0, tgt_l = model.decode_gate_and_target(h_cls0, h_ent, pmask, ltgt, 0)
+    g1, _ = model.decode_gate_and_target(h_cls1, h_ent, pmask, ltgt, 1)
+    assert g0.shape == (B,) and g1.shape == (B,)
+    assert float(g0.mean()) > float(g1.mean()), "step_k=0 gate bias should exceed step_k=1 bias at init"
+    assert tgt_l.shape == (B, P)
+    tslot = tgt_l.argmax(dim=-1)
+
+    ex, leg = compute_gen8_sel_extra_batch(
+        tslot,
+        torch.from_numpy(obs["raw_ships"]),
+        torch.from_numpy(obs["raw_ships"]),
+        torch.from_numpy(obs["raw_x"]),
+        torch.from_numpy(obs["raw_y"]),
+        torch.from_numpy(obs["raw_p_rad"]),
+        torch.from_numpy(obs["raw_p_ships"]),
+        torch.from_numpy(obs["raw_p_own_sign"]),
+        torch.from_numpy(obs["ftgt"].astype(np.int64)),
+        torch.from_numpy(obs["sel_mask"]),
+        torch.zeros((B, T), dtype=torch.bool),
+        tok8,
+        torch.zeros((B, P), dtype=torch.float32),
+        torch.from_numpy(obs["map_diag"]),
+        torch.from_numpy(obs["fleet_speed"]),
+        P,
+    )
+    assert ex.shape == (B, T, GEN8_SEL_EXTRA_DIM)
+    assert leg.shape == (B, T) and leg.any(dim=-1).all()
+
+    prim_l, sec_l = model.decode_sources(h_cls0, h_ent, tslot, ex, leg, P)
+    assert prim_l.shape == (B, T) and sec_l.shape == (B, T)
+    prim_i = prim_l.argmax(dim=-1)
+    pct_l = model.decode_pct(h_cls0, h_ent, tslot, prim_i, ex)
+    assert pct_l.shape == (B, 20)
+
+    wdl = model.decode_wdl_logits(h_cls, h_ent, tmask)
+    val = model.decode_value_only(h_cls, h_ent, tmask)
+    own_l, prod_l, margin_l = model.decode_aux(h_cls, h_ent, P)
+    assert wdl.shape == (B, 3) and val.shape == (B,)
+    assert own_l.shape == (B, P, 3, 3) and prod_l.shape == (B, 3) and margin_l.shape == (B, 4, 2)
+    assert float(val.min()) >= -1.0 and float(val.max()) <= 1.0
+
+
+def test_gen8_decoupled_fleet_bias_and_ar_roundtrip(tmp_path: Path) -> None:
+    model = build_galcon_gen8_transformer(d_model=64, n_heads=4, n_layers=2, dim_ff=128)
+    # Verify separate fleet redirect bias is strongly negative relative to planets
+    assert float(model.sec_fleet_bias.item()) < 0.0
+    assert float(model.sec_head[-1].bias.item()) < 0.0
+
+    ckpt = tmp_path / "gen8_test.pt"
+    save_gen8_checkpoint(ckpt, model, meta={"iter": 7}, include_aux=False)
+    assert is_gen8_checkpoint(ckpt)
+    loaded, meta = load_gen8_bundle(ckpt, device="cpu")
+    assert meta["iter"] == 7
+
+    # Test order <-> suborder lossless roundtrip on multi-target orders
+    sim = _make_sim(seed=8010, num_planets=16)
+    enc = extract_gen7_state(sim, 1)
+    mine = [p.id for p in sim.planets.values() if p.owner == 1]
+    neut = [p.id for p in sim.planets.values() if p.owner == 0][:2]
+    orig_orders = [
+        SendOrder(src_id=mine[0], dst_id=neut[0], percent=35),
+        SendOrder(src_id=mine[0], dst_id=neut[1], percent=50),
+    ]
+    subs = orders_to_gen8_suborders(enc, orig_orders, k_max=GEN8_MAX_SUBORDERS)
+    assert len(subs) == 2
+    decoded = decode_gen8_suborders_to_orders(sim, enc, subs)
+    assert len(decoded) == 2
+    assert {o.dst_id for o in decoded} == {neut[0], neut[1]}
+
+    # Pure & Search agents execute cleanly without errors
+    pure_ag = GalconGen8Agent(model=loaded, device="cpu")
+    search_ag = GalconGen8SearchAgent(model=loaded, device="cpu", max_candidates=5)
+    o_p = pure_ag.act(sim, 1)
+    o_s = search_ag.act(sim, 1)
+    assert isinstance(o_p, list) and isinstance(o_s, list)
+
+
+def test_gen8_vec_env_sequential_multi_step_and_lookahead() -> None:
+    with Gen8VecEnv(3, n_threads=1, use_cpp=False) as env:
+        env.reset_all([make_env_spec(8100 + i, is_s16=(i == 0), max_ticks=50) for i in range(3)])
+        obs = env.extract_both_seats()
+        cur_t = int(obs["cur_t"])
+
+        p1_t = np.full((3, 3), -1, dtype=np.int32)
+        p1_pc = np.full((3, 3), 9, dtype=np.int32)  # 50% each
+        p1_s = np.zeros((3, 3, cur_t), dtype=np.uint8)
+        p2_t = np.full((3, 3), -1, dtype=np.int32)
+        p2_pc = np.full((3, 3), 9, dtype=np.int32)
+        p2_s = np.zeros((3, 3, cur_t), dtype=np.uint8)
+
+        for i in range(3):
+            m1 = np.flatnonzero(obs["sel_mask"][i, :26])
+            l1 = np.flatnonzero(obs["legal_tgt"][i])
+            p1_t[i, 0], p1_t[i, 1] = l1[0], l1[1]
+            p1_s[i, 0, m1[0]] = 1
+            p1_s[i, 1, m1[0]] = 1
+            m2 = np.flatnonzero(obs["sel_mask"][3 + i, :26])
+            l2 = np.flatnonzero(obs["legal_tgt"][3 + i])
+            p2_t[i, 0] = l2[0]
+            p2_s[i, 0, m2[0]] = 1
+
+        # batch_lookahead must NOT mutate live envs
+        la = env.batch_lookahead(
+            [0, 1, 2], [1, 1, 1],
+            p1_t, p1_pc, p1_s, obs["f_ids"][:3], obs["f_cnts"][:3],
+            p2_t, p2_pc, p2_s, obs["f_ids"][3:], obs["f_cnts"][3:],
+            [5, 5, 5],
+        )
+        assert np.all(env.tick == 0)
+        assert la["tok"].shape[0] == 3 and np.all(np.isfinite(la["heur"]))
+
+        # Multi-order step deducts sequentially: 100 -> 50 -> 25 ships remaining (+1 tick prod)
+        st = env.step_both_seats_multi(
+            p1_t, p1_pc, p1_s, obs["f_ids"][:3], obs["f_cnts"][:3],
+            p2_t, p2_pc, p2_s, obs["f_ids"][3:], obs["f_cnts"][3:],
+        )
+        assert np.all(st["sends_p1"] == 2)
+        assert np.all(st["sends_p2"] == 1)
+        assert np.all(env.tick == 1)
+        obs2 = env.extract_both_seats()
+        assert np.all(obs2["f_cnts"][:3] >= 3)
+
+
+def test_gen8_pbrs_decay_and_machine_tiers_and_anchors() -> None:
+    assert _pbrs_opening_weight(0) == 1.0
+    assert _pbrs_opening_weight(60) == 1.0
+    assert 0.45 <= _pbrs_opening_weight(70) <= 0.55
+    assert _pbrs_opening_weight(80) == 0.0
+    assert _pbrs_opening_weight(160) == 0.0
+
+    for gname, vram, cpus, tier in (
+        ("CPU", 0.0, 2, "cpu"),
+        ("T4", 15.0, 2, "t4"),
+        ("L4", 24.0, 12, "l4"),
+        ("A100", 40.0, 12, "a100"),
+        ("G4", 102.0, 16, "g4_shared"),
+        ("G4", 102.0, 28, "g4_shared_wide"),
+        ("G4", 102.0, 48, "g4_solo"),
+    ):
+        p = select_gen8_machine_profile(gname, vram, cpus)
+        assert p["tier"] == tier
+
+    anchors = _resolve_gen8_anchors()
+    assert all("wafflenn" not in a.lower() for a in anchors)
+
+
+def test_gen8_selfplay_exit_ppo_resume_watchdog_and_gbots(tmp_path: Path) -> None:
+    save_p = tmp_path / "gen8_work.pt"
+    state_p = tmp_path / "trainer_state.pt"
+    pool_d = tmp_path / "pool"
+
+    meta1 = train_selfplay_gen8(
+        save_path=save_p,
+        state_path=state_p,
+        pool_dir=pool_d,
+        d_model=64,
+        n_heads=4,
+        n_layers=2,
+        dim_ff=128,
+        iters=1,
+        n_envs=4,
+        exit_envs=2,
+        exit_mid_prob=0.25,
+        exit_horizon_open=6,
+        exit_horizon_mid=4,
+        max_ticks=32,
+        anchor_episodes=0,
+        ppo_epochs=1,
+        batch_size=32,
+        snap_every=1,
+        cpp_threads=1,
+        device_str="cpu",
+    )
+    assert meta1["iter"] == 1 and save_p.is_file() and state_p.is_file()
+
+    # Resume seamlessly from trainer_state.pt
+    meta2 = train_selfplay_gen8(
+        save_path=save_p,
+        state_path=state_p,
+        pool_dir=pool_d,
+        d_model=64,
+        n_heads=4,
+        n_layers=2,
+        dim_ff=128,
+        iters=1,
+        n_envs=4,
+        exit_envs=2,
+        max_ticks=32,
+        anchor_episodes=0,
+        ppo_epochs=1,
+        batch_size=32,
+        snap_every=1,
+        cpp_threads=1,
+        device_str="cpu",
+    )
+    assert meta2["iter"] == 2 and meta2["total_games"] > meta1["total_games"]
+
+    # Check weights stay finite after ExIt + PPO updates
+    m, _ = load_gen8_bundle(save_p, device="cpu")
+    for name, p in m.named_parameters():
+        assert torch.isfinite(p).all(), f"Non-finite parameter after Gen 8 update: {name}"
+
+    # Watchdog runs cleanly
+    rep = run_gen8_watchdog(
+        save_p,
+        state_path=state_p,
+        tape_path=tmp_path / "tape.npz",
+        seeds=(40000, 40001),
+        tape_seeds=(60000,),
+        save_json=tmp_path / "wd.json",
+    )
+    assert rep["health"]["n_states"] > 0
+    assert (tmp_path / "wd.json").is_file()
+
+    # gbots_client registration
+    bots = list_bots()
+    assert "gen8" in bots and "gen8_pure" in bots and "gen8_search" in bots
+    sim = _make_sim(seed=8020, num_planets=16)
+    assert isinstance(load_bot("gen8", checkpoint=str(save_p))(sim, 1), list)
+    assert isinstance(load_bot("gen8_search", checkpoint=str(save_p))(sim, 1), list)

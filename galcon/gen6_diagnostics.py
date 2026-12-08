@@ -28,6 +28,7 @@ import torch
 from galcon.gen6_model import GalconGen6Agent, extract_gen6_state, load_gen6_bundle
 from galcon.gen6_train import DEFAULT_ARENA_ROOT, _load_sparring_bot, _mp_context_for_workers
 from galcon.gen7_model import GalconGen7Agent, extract_gen7_state, is_gen7_checkpoint, load_gen7_bundle
+from galcon.gen8_model import GalconGen8Agent, augment_gen8_batch, is_gen8_checkpoint
 from galcon.sim import GalconSim, RedirOrder, SendOrder, generate_galcon_map
 
 PROBE_TICKS: Tuple[int, ...] = (10, 20, 30, 40, 60, 80)
@@ -36,8 +37,14 @@ PROBE_TICKS: Tuple[int, ...] = (10, 20, 30, 40, 60, 80)
 def _probe_worker(task: Dict[str, Any]) -> Dict[str, Any]:
     torch.set_num_threads(1)
     arena_root = Path(task["arena_root"])
-    use_gen7 = is_gen7_checkpoint(task["ckpt_path"])
-    agent: Any = GalconGen7Agent(task["ckpt_path"], device="cpu") if use_gen7 else GalconGen6Agent(task["ckpt_path"], device="cpu")
+    use_gen8 = is_gen8_checkpoint(task["ckpt_path"])
+    use_gen7 = (not use_gen8) and is_gen7_checkpoint(task["ckpt_path"])
+    if use_gen8:
+        agent: Any = GalconGen8Agent(task["ckpt_path"], device="cpu")
+    elif use_gen7:
+        agent = GalconGen7Agent(task["ckpt_path"], device="cpu")
+    else:
+        agent = GalconGen6Agent(task["ckpt_path"], device="cpu")
     opp_spec = str(task["opp_spec"])
     opp = _load_sparring_bot(opp_spec, arena_root)
 
@@ -90,7 +97,33 @@ def _probe_worker(task: Dict[str, Any]) -> Dict[str, Any]:
                 efl = sum(f.ships for f in sim.fleets.values() if f.owner == opp_seat)
                 mx, my = agent._get_mirror(sim, seat)
                 net = agent.main_model
-                if use_gen7:
+                if use_gen8:
+                    enc8 = extract_gen7_state(sim, seat, mirror_x=mx, mirror_y=my)
+                    p_cnt = len(enc8.planet_ids)
+                    tn = enc8.tok.shape[0]
+                    with torch.inference_mode():
+                        tmask = torch.ones((1, tn), dtype=torch.bool)
+                        pmask = torch.ones((1, p_cnt), dtype=torch.bool)
+                        tok8, glob8, pair_feat = augment_gen8_batch(
+                            torch.from_numpy(enc8.tok).unsqueeze(0),
+                            torch.from_numpy(enc8.coords).unsqueeze(0),
+                            torch.from_numpy(enc8.ftgt.astype(np.int64)).unsqueeze(0),
+                            torch.from_numpy(enc8.glob).unsqueeze(0),
+                            tmask,
+                            pmask,
+                            torch.from_numpy(enc8.raw_ships).unsqueeze(0),
+                            torch.from_numpy(enc8.raw_x).unsqueeze(0),
+                            torch.from_numpy(enc8.raw_y).unsqueeze(0),
+                            torch.from_numpy(enc8.raw_p_rad).unsqueeze(0),
+                            torch.from_numpy(enc8.raw_p_ships).unsqueeze(0),
+                            torch.from_numpy(enc8.raw_p_own_sign).unsqueeze(0),
+                            torch.tensor([float(enc8.map_diag)], dtype=torch.float32),
+                            torch.tensor([float(enc8.fleet_speed)], dtype=torch.float32),
+                        )
+                        hc, he = net.encode(tok8, pair_feat, glob8, tmask)
+                        vt = net.decode_value_only(hc, he, tmask)
+                        val = float(vt[0].item())
+                elif use_gen7:
                     enc7 = extract_gen7_state(sim, seat, mirror_x=mx, mirror_y=my)
                     with torch.inference_mode():
                         hc, he = net.encode(
