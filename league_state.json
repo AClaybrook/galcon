@@ -1,0 +1,106 @@
+{
+  "next_snap_id": 11,
+  "last_pinned_milestone": 6,
+  "entries": [
+    {
+      "id": 1,
+      "path": "snaps/snap_00001.pt",
+      "iter": 855,
+      "total_games": 124256,
+      "wr_ema": 0.7263,
+      "games": 1974,
+      "pinned": true,
+      "tag": "seed_a41c1ec"
+    },
+    {
+      "id": 2,
+      "path": "snaps/snap_00002.pt",
+      "iter": 1015,
+      "total_games": 157536,
+      "wr_ema": 0.5806,
+      "games": 2144,
+      "pinned": true,
+      "tag": "seed_4a00af1"
+    },
+    {
+      "id": 3,
+      "path": "snaps/snap_00003.pt",
+      "iter": 1535,
+      "total_games": 265696,
+      "wr_ema": 0.5959,
+      "games": 2715,
+      "pinned": true,
+      "tag": "seed_2bf63ab"
+    },
+    {
+      "id": 4,
+      "path": "snaps/snap_00004.pt",
+      "iter": 1580,
+      "total_games": 274576,
+      "wr_ema": 0.4763,
+      "games": 3187,
+      "pinned": true,
+      "tag": "seed_init_champ"
+    },
+    {
+      "id": 5,
+      "path": "snaps/snap_00005.pt",
+      "iter": 1605,
+      "total_games": 277968,
+      "wr_ema": 0.4963,
+      "games": 2694,
+      "pinned": false,
+      "tag": "it1605"
+    },
+    {
+      "id": 6,
+      "path": "snaps/snap_00006.pt",
+      "iter": 1640,
+      "total_games": 282720,
+      "wr_ema": 0.4636,
+      "games": 1810,
+      "pinned": false,
+      "tag": "it1640"
+    },
+    {
+      "id": 7,
+      "path": "snaps/snap_00007.pt",
+      "iter": 1675,
+      "total_games": 287472,
+      "wr_ema": 0.4806,
+      "games": 1332,
+      "pinned": false,
+      "tag": "it1675"
+    },
+    {
+      "id": 8,
+      "path": "snaps/snap_00008.pt",
+      "iter": 1710,
+      "total_games": 292224,
+      "wr_ema": 0.538,
+      "games": 968,
+      "pinned": false,
+      "tag": "it1710"
+    },
+    {
+      "id": 9,
+      "path": "snaps/snap_00009.pt",
+      "iter": 1745,
+      "total_games": 296976,
+      "wr_ema": 0.4992,
+      "games": 521,
+      "pinned": false,
+      "tag": "it1745"
+    },
+    {
+      "id": 10,
+      "path": "snaps/snap_00010.pt",
+      "iter": 1780,
+      "total_games": 301824,
+      "wr_ema": 0.4636,
+      "games": 85,
+      "pinned": true,
+      "tag": "it1780_ms"
+    }
+  ]
+}
