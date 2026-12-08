@@ -1,7 +1,7 @@
 {
-  "updated_utc": "2026-12-08 06:39:57 UTC",
-  "tag": "gen8_b3",
-  "status": "NEW_BEST",
+  "updated_utc": "2026-12-08 07:21:01 UTC",
+  "tag": "gen8_b4",
+  "status": "CHECKPOINT",
   "history": [
     {
       "tag": "gen8_b1",
@@ -34,6 +34,17 @@
       "pure_26r_50k": 1388.6,
       "pure_16r_40k": 884.3,
       "pure_26r_avg": 1412.75,
+      "search_26r_avg": 0.0
+    },
+    {
+      "tag": "gen8_b4",
+      "total_games": 12480,
+      "status": "CHECKPOINT",
+      "pr": "",
+      "pure_26r_40k": 1288.3,
+      "pure_26r_50k": 1337.9,
+      "pure_16r_40k": 961.0,
+      "pure_26r_avg": 1313.1,
       "search_26r_avg": 0.0
     }
   ]
