@@ -28,7 +28,7 @@ import torch
 from galcon.gen6_model import GalconGen6Agent, extract_gen6_state, load_gen6_bundle
 from galcon.gen6_train import DEFAULT_ARENA_ROOT, _load_sparring_bot, _mp_context_for_workers
 from galcon.gen7_model import GalconGen7Agent, extract_gen7_state, is_gen7_checkpoint, load_gen7_bundle
-from galcon.gen8_model import GalconGen8Agent, augment_gen8_batch, is_gen8_checkpoint
+from galcon.gen8_model import GalconGen8Agent, augment_gen8_batch, is_gen8_checkpoint, load_gen8_bundle
 from galcon.sim import GalconSim, RedirOrder, SendOrder, generate_galcon_map
 
 PROBE_TICKS: Tuple[int, ...] = (10, 20, 30, 40, 60, 80)
@@ -610,8 +610,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     probe_seeds = int(args.probe_seeds) if int(args.probe_seeds) > 0 else int(diag_cfg.get("probe_seeds", 8))
     probe_opps = list(diag_cfg.get("probe_opponents", ["arena:wafflenn", "arena:waffleopt"]))
 
-    use_gen7 = is_gen7_checkpoint(args.ckpt)
-    if use_gen7:
+    use_gen8 = is_gen8_checkpoint(args.ckpt)
+    use_gen7 = (not use_gen8) and is_gen7_checkpoint(args.ckpt)
+    if use_gen8:
+        _, ckpt_meta = load_gen8_bundle(args.ckpt, device="cpu")
+    elif use_gen7:
         _, _, _, _, ckpt_meta = load_gen7_bundle(args.ckpt, device="cpu")
     else:
         _, _, _, _, ckpt_meta = load_gen6_bundle(args.ckpt, device="cpu")
@@ -637,7 +640,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ckpt_meta=ckpt_meta,
         current_promoted=cur_prom,
     )
-    md = format_diagnostics_markdown(args.tag, probe, steer, base_dials, show_dials=not use_gen7)
+    md = format_diagnostics_markdown(args.tag, probe, steer, base_dials, show_dials=not (use_gen7 or use_gen8))
     print(md, flush=True)
 
     payload = {
