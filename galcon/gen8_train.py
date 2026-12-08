@@ -1063,7 +1063,8 @@ def _build_exit_candidates_for_seats(
             if own_j < -0.5:
                 base_def += (float(p_prod_np[ei, pj]) / 50.0) * eta
             need = base_def + float(inc1_np[ei, pj]) - float(inc0_np[ei, pj]) + 1.5
-            if need < 1.0 or need > avail * 0.90:
+            max_ratio = 0.90 if (not is_open_e or int(ticks[ei]) < 12) else 0.80
+            if need < 1.0 or need > avail * max_ratio:
                 continue
             roi = (float(p_prod_np[ei, pj]) + 10.0) / ((need + 6.0) * (eta + 1.5))
             scored_tgts.append((roi, pj, need))
@@ -1072,7 +1073,7 @@ def _build_exit_candidates_for_seats(
             continue
         scored_tgts.sort(key=lambda x: -x[0])
         rem_a = avail
-        max_picks = min(km, 2 if is_open_e else 1)
+        max_picks = min(km, 3 if int(ticks[ei]) < 12 else (2 if is_open_e else 1))
         out_k = 0
         for _, pj, need in scored_tgts:
             if out_k >= max_picks or rem_a < 2.0:
@@ -2524,16 +2525,32 @@ def gen8_ppo_exit_update(
                             r_pr = torch.exp(d_pr)
                             ppo_pr = -torch.minimum(r_pr[a_rows] * adv_r[a_rows], r_pr[a_rows].clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_r[a_rows]).mean()
 
-                            sec_p = sec_m & pol_r.unsqueeze(1).unsqueeze(2)
-                            sec_rows = sec_p.any(dim=(-2, -1))
-                            if bool(sec_rows.any()):
-                                s_cnt = sec_p.float().sum(dim=(-2, -1)).clamp_min(1.0)
-                                d_s = ((ev["new_lp_sec"] - mb["old_lp_sec"]) * sec_p.float()).sum(dim=(-2, -1)) / s_cnt
-                                d_s = d_s.clamp(-10.0, 10.0)
-                                r_s = torch.exp(d_s)
-                                ppo_s = -torch.minimum(r_s[sec_rows] * adv_r[sec_rows], r_s[sec_rows].clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_r[sec_rows]).mean()
+                            # Decoupled secondary planet vs fleet PPO so large fleet counts never dilute
+                            # multi-planet attack coordination or bounce sec_fleet_bias back up.
+                            sp_p = ev["sec_p_mask"] & pol_r.unsqueeze(1).unsqueeze(2)
+                            sp_rows = sp_p.any(dim=(-2, -1))
+                            if bool(sp_rows.any()):
+                                sp_cnt = sp_p.float().sum(dim=(-2, -1)).clamp_min(1.0)
+                                d_sp = ((ev["new_lp_sec"][:, :, :max_p] - mb["old_lp_sec"][:, :, :max_p]) * sp_p.float()).sum(dim=(-2, -1)) / sp_cnt
+                                d_sp = d_sp.clamp(-10.0, 10.0)
+                                r_sp = torch.exp(d_sp)
+                                ppo_sp = -torch.minimum(r_sp[sp_rows] * adv_r[sp_rows], r_sp[sp_rows].clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_r[sp_rows]).mean()
                             else:
-                                ppo_s = zero
+                                ppo_sp = zero
+
+                            if ev["sec_f_mask"].shape[-1] > 0:
+                                sf_p = ev["sec_f_mask"] & pol_r.unsqueeze(1).unsqueeze(2)
+                                sf_rows = sf_p.any(dim=(-2, -1))
+                                if bool(sf_rows.any()):
+                                    sf_cnt = sf_p.float().sum(dim=(-2, -1)).clamp_min(1.0)
+                                    d_sf = ((ev["new_lp_sec"][:, :, max_p:] - mb["old_lp_sec"][:, :, max_p:]) * sf_p.float()).sum(dim=(-2, -1)) / sf_cnt
+                                    d_sf = d_sf.clamp(-10.0, 10.0)
+                                    r_sf = torch.exp(d_sf)
+                                    ppo_sf = -torch.minimum(r_sf[sf_rows] * adv_r[sf_rows], r_sf[sf_rows].clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_r[sf_rows]).mean()
+                                else:
+                                    ppo_sf = zero
+                            else:
+                                ppo_sf = zero
 
                             pm_p = pm & pol_r.unsqueeze(1)
                             pc_rows = pm_p.any(dim=-1)
@@ -2548,9 +2565,9 @@ def gen8_ppo_exit_update(
 
                             kl_sub = ((r_t[a_rows] - 1.0) - d_t[a_rows]).mean()
                         else:
-                            ppo_t = ppo_pr = ppo_s = ppo_pc = kl_sub = zero
+                            ppo_t = ppo_pr = ppo_sp = ppo_sf = ppo_pc = kl_sub = zero
 
-                        ppo_loss = ppo_g + 0.50 * ppo_t + 0.35 * ppo_pr + 0.30 * ppo_pc + 0.35 * ppo_s
+                        ppo_loss = ppo_g + 0.50 * ppo_t + 0.35 * ppo_pr + 0.30 * ppo_pc + 0.30 * ppo_sp + 0.15 * ppo_sf
                         mb_kl = float(0.6 * kl_g.item() + 0.4 * kl_sub.item())
 
                         # Decoupled entropy bonuses (keeps HOLD alive while crushing fleet redirect spam!)
@@ -2592,10 +2609,17 @@ def gen8_ppo_exit_update(
                             ad_e = am_e.float().sum(dim=-1).clamp_min(1.0)
                             nll_te = -(ev["new_lp_tgt"][ex_r] * am_e.float()).sum(dim=-1) / ad_e
                             nll_pre = -(ev["new_lp_prim"][ex_r] * am_e.float()).sum(dim=-1) / ad_e
-                            sd_e = sm_e.float().sum(dim=(-2, -1)).clamp_min(1.0)
-                            nll_se = -(ev["new_lp_sec"][ex_r] * sm_e.float()).sum(dim=(-2, -1)) / sd_e
+                            smp_e = ev["sec_p_mask"][ex_r]
+                            sdp_e = smp_e.float().sum(dim=(-2, -1)).clamp_min(1.0)
+                            nll_sep = -(ev["new_lp_sec"][ex_r, :, :max_p] * smp_e.float()).sum(dim=(-2, -1)) / sdp_e
+                            if ev["sec_f_mask"].shape[-1] > 0:
+                                smf_e = ev["sec_f_mask"][ex_r]
+                                sdf_e = smf_e.float().sum(dim=(-2, -1)).clamp_min(1.0)
+                                nll_sef = -(ev["new_lp_sec"][ex_r, :, max_p:] * smf_e.float()).sum(dim=(-2, -1)) / sdf_e
+                            else:
+                                nll_sef = torch.zeros_like(nll_sep)
                             nll_pce = -(ev["new_lp_pct"][ex_r] * pm_e.float()).sum(dim=-1) / pm_e.float().sum(dim=-1).clamp_min(1.0)
-                            ex_sub = ((nll_te + 0.6 * nll_pre + 0.5 * nll_pce + 0.6 * nll_se) * has_ae.float() * w_e).sum() / w_sum
+                            ex_sub = ((nll_te + 0.6 * nll_pre + 0.5 * nll_pce + 0.45 * nll_sep + 0.15 * nll_sef) * has_ae.float() * w_e).sum() / w_sum
                         else:
                             ex_sub = zero
                         # Scale ExIt policy CE by minibatch fraction so small ExIt ratios never swamp PPO gradients
@@ -2604,10 +2628,10 @@ def gen8_ppo_exit_update(
                         metrics["exit_rows"] += float(ex_r.sum().item())
 
                 l_reg = float(logit_reg_coef) * (ev["logit_reg"] + F.relu(wdl_logits.abs() - 12.0).pow(2).mean())
-                # Soft redirect-spam hinge guardrail: identically 0 whenever fleet redirect fire rate <= 12%;
-                # smoothly pulls pathological >12% redirect spam back down without disturbing selective redirects.
+                # Soft redirect-spam hinge guardrail: identically 0 whenever fleet redirect fire rate <= 10%;
+                # firmly pulls pathological >10% redirect spam back down without disturbing selective redirects.
                 redir_reg = (
-                    0.50 * F.relu(ev["sec_f_p_mean"] - 0.12).pow(2)
+                    4.0 * F.relu(ev["sec_f_p_mean"] - 0.10).pow(2)
                     if (not supervised_only) and bool(ev["sec_f_p_has"].item())
                     else zero
                 )
