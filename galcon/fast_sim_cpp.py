@@ -319,6 +319,24 @@ def _load_or_build_lib() -> Optional[ctypes.CDLL]:
         ]
         lib.sim_batch_step_gen7.restype = None
 
+        lib.sim_batch_step_gen8.argtypes = [
+            _C_VP, _C_I32, _C_VP, _C_I32, _C_I32, _C_I32,
+            _C_VP, _C_VP, _C_VP, _C_VP, _C_VP,
+            _C_VP, _C_VP, _C_VP, _C_VP, _C_VP,
+            _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP,
+        ]
+        lib.sim_batch_step_gen8.restype = None
+
+        lib.sim_batch_lookahead_gen8.argtypes = [
+            _C_VP, _C_I32, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_I32, _C_I32, _C_I32, _C_I32,
+            _C_VP, _C_VP, _C_VP, _C_VP, _C_VP,
+            _C_VP, _C_VP, _C_VP, _C_VP, _C_VP,
+            _C_VP, _C_VP, _C_VP,
+            _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP,
+            _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP,
+        ]
+        lib.sim_batch_lookahead_gen8.restype = None
+
         return lib
     except Exception:
         return None

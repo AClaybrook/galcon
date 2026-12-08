@@ -249,6 +249,9 @@ BOT_ALIASES: Dict[str, tuple[str, Optional[str], str]] = {
     "gen7_pure": ("gen7", "checkpoints/galcon_gen7_pure.pt", "Gen 7 [CLS]+MarginTarget PFSP Self-Play Relational Transformer (~3-4ms/t)"),
     "gen7": ("gen7", None, "Alias for Gen 7 PFSP Self-Play Relational Transformer (gen7_pure)"),
     "gen7_search": ("gen7_search", "checkpoints/galcon_gen7_pure.pt", "Gen 7 value-guided 1-ply C++ lookahead search"),
+    "gen8_pure": ("gen8", "checkpoints/galcon_gen8_pure.pt", "Gen 8 Autoregressive Multi-Target Edge-Bias Relational Transformer (~4-6ms/t)"),
+    "gen8": ("gen8", None, "Alias for Gen 8 Autoregressive Edge-Bias Relational Transformer (gen8_pure)"),
+    "gen8_search": ("gen8_search", "checkpoints/galcon_gen8_pure.pt", "Gen 8 opening-aware C++ batch lookahead + adaptive 2-ply tiebreak search"),
     "gen3_pure": ("transformer", "checkpoints/galcon_gen3_champion.pt", "Gen 3 Pure baseline (1513 Overall BT)"),
     "gen4_pure": ("transformer", "checkpoints/galcon_gen4_ppo_s2.pt", "Gen 4 Pure baseline (1493 Overall BT)"),
     # Classic heuristic / generic engine names
@@ -324,6 +327,20 @@ def _build_bot(
         if not ckpt_g7 or not Path(ckpt_g7).is_file():
             raise FileNotFoundError(f"Galcon Gen 7 checkpoint not found: {checkpoint or 'checkpoints/galcon_gen7_pure.pt'}")
         return GalconGen7SearchAgent(ckpt_g7).act
+    if bot_kind == "gen8":
+        from galcon.gen8_model import GalconGen8Agent
+
+        ckpt_g8 = _find_ckpt(str(checkpoint)) if checkpoint else _find_ckpt("checkpoints/galcon_gen8_pure.pt")
+        if not ckpt_g8 or not Path(ckpt_g8).is_file():
+            raise FileNotFoundError(f"Galcon Gen 8 checkpoint not found: {checkpoint or 'checkpoints/galcon_gen8_pure.pt'}")
+        return GalconGen8Agent(ckpt_g8).act
+    if bot_kind == "gen8_search":
+        from galcon.gen8_model import GalconGen8SearchAgent
+
+        ckpt_g8 = _find_ckpt(str(checkpoint)) if checkpoint else _find_ckpt("checkpoints/galcon_gen8_pure.pt")
+        if not ckpt_g8 or not Path(ckpt_g8).is_file():
+            raise FileNotFoundError(f"Galcon Gen 8 checkpoint not found: {checkpoint or 'checkpoints/galcon_gen8_pure.pt'}")
+        return GalconGen8SearchAgent(ckpt_g8).act
     if bot_kind in ("transformer", "search", "ensemble"):
         from galcon.transformer_bot import (
             EnsembleGalconSearchAgent,
