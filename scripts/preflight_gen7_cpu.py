@@ -79,6 +79,10 @@ def run_preflight(*, cores: int = 2) -> int:
         code_cells = [c for c in nb["cells"] if c.get("cell_type") == "code"]
         for i, c in enumerate(code_cells):
             ast.parse("".join(c.get("source", [])), filename=f"cell_{i}")
+        setup_src = "".join(code_cells[1].get("source", []))
+        assert "sys.path.insert(0," in setup_src and "importlib.invalidate_caches()" in setup_src, (
+            "Setup cell must add WORK_ROOT to sys.path and invalidate import caches for non-IPython/combo runners"
+        )
         dials = json.loads((REPO_ROOT / "configs" / "colab_gen7_dials.json").read_text(encoding="utf-8"))
         sp = dials["selfplay"]
         arch = dials["arch"]
