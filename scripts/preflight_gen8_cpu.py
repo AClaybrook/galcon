@@ -107,7 +107,32 @@ def main() -> int:
     assert "batch_lookahead" in setup_src, "Missing C++ batch_lookahead parity test in Cell 2!"
     for ci, cell in enumerate(code_cells):
         ast.parse("".join(cell["source"]), filename=f"train_gen8_colab.ipynb#cell{ci}")
-    print(f"  [1/6] Dials, 7/7 tiers, zero-wafflenn anchors ({len(anchors)}), notebook AST + combo guard OK", flush=True)
+
+    # Extract and ACTUALLY EXECUTE Cell 2's PARITY_CODE verbatim so no embedded script SyntaxError can slip past!
+    setup_tree = ast.parse(setup_src, filename="train_gen8_colab.ipynb#cell1")
+    parity_code = None
+    for node in setup_tree.body:
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name) and tgt.id == "PARITY_CODE" and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    parity_code = node.value.value
+    assert parity_code is not None, "Missing PARITY_CODE string constant in Cell 2!"
+    ast.parse(parity_code, filename="train_gen8_colab.ipynb#cell1:PARITY_CODE")
+    parity_env = os.environ.copy()
+    parity_env["PYTHONPATH"] = str(REPO_ROOT)
+    parity_proc = subprocess.run(
+        [sys.executable, "-c", parity_code],
+        cwd=str(REPO_ROOT),
+        env=parity_env,
+        capture_output=True,
+        text=True,
+    )
+    if parity_proc.returncode != 0:
+        print(parity_proc.stdout)
+        print(parity_proc.stderr, file=sys.stderr)
+        raise RuntimeError(f"Cell 2 PARITY_CODE failed locally (rc={parity_proc.returncode})")
+    print(f"    Cell 2 parity verbatim: {parity_proc.stdout.strip()}", flush=True)
+    print(f"  [1/6] Dials, 7/7 tiers, zero-wafflenn anchors ({len(anchors)}), notebook AST + verbatim Cell 2 parity OK", flush=True)
 
     # 2. Model architecture, save/load, Pure & Search agents + latency check
     from galcon.gen8_model import (
