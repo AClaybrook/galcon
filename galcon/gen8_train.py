@@ -2070,6 +2070,8 @@ def _eval_gen8_ar_minibatch(
     ent_pct_sum = torch.zeros(B, dtype=torch.float32, device=dev)
     ent_sec_p_sum = torch.zeros(B, dtype=torch.float32, device=dev)
     ent_sec_f_sum = torch.zeros(B, dtype=torch.float32, device=dev)
+    sec_f_p_sum = torch.zeros((), dtype=torch.float32, device=dev)
+    sec_f_p_cnt = torch.zeros((), dtype=torch.float32, device=dev)
     logit_reg = torch.zeros((), dtype=torch.float32, device=dev)
 
     for k in range(km):
@@ -2185,6 +2187,8 @@ def _eval_gen8_ar_minibatch(
             sec_f_mask[a_pos, k] = sm_f
             f_den = sm_f.float().sum(dim=-1).clamp_min(1.0)
             ent_sec_f_sum[a_pos] = ent_sec_f_sum[a_pos] + (s_ent[:, max_p:] * sm_f.float()).sum(dim=-1) / f_den
+            sec_f_p_sum = sec_f_p_sum + (s_p[:, max_p:] * sm_f.float()).sum()
+            sec_f_p_cnt = sec_f_p_cnt + sm_f.float().sum()
         sc_fin = torch.where(sec_mask, sec_l_a, torch.zeros_like(sec_l_a))
         logit_reg = logit_reg + F.relu(sc_fin.abs() - 12.0).pow(2).mean()
 
@@ -2229,6 +2233,8 @@ def _eval_gen8_ar_minibatch(
         "ent_pct": ent_pct_sum,
         "ent_sec_p": ent_sec_p_sum,
         "ent_sec_f": ent_sec_f_sum,
+        "sec_f_p_mean": sec_f_p_sum / sec_f_p_cnt.clamp_min(1.0),
+        "sec_f_p_has": sec_f_p_cnt > 0.5,
         "logit_reg": logit_reg,
     }
 
@@ -2598,6 +2604,13 @@ def gen8_ppo_exit_update(
                         metrics["exit_rows"] += float(ex_r.sum().item())
 
                 l_reg = float(logit_reg_coef) * (ev["logit_reg"] + F.relu(wdl_logits.abs() - 12.0).pow(2).mean())
+                # Soft redirect-spam hinge guardrail: identically 0 whenever fleet redirect fire rate <= 12%;
+                # smoothly pulls pathological >12% redirect spam back down without disturbing selective redirects.
+                redir_reg = (
+                    0.50 * F.relu(ev["sec_f_p_mean"] - 0.12).pow(2)
+                    if (not supervised_only) and bool(ev["sec_f_p_has"].item())
+                    else zero
+                )
                 total_loss = (
                     ppo_loss
                     + exit_loss
@@ -2606,6 +2619,7 @@ def gen8_ppo_exit_update(
                     + float(val_wdl_coef) * val_wdl
                     + aux_loss
                     + l_reg
+                    + redir_reg
                 )
 
                 if not torch.isfinite(total_loss):
