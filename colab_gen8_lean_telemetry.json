@@ -1,0 +1,21 @@
+{
+  "updated_utc": "2026-12-08 18:04:09 UTC",
+  "tag": "g8l_b1",
+  "status": "NEW_BEST",
+  "history": [
+    {
+      "tag": "g8l_b1",
+      "stage": "selfplay",
+      "total_games": 9248,
+      "status": "NEW_BEST",
+      "pr": "",
+      "pure_26r_40k": 1546.8,
+      "pure_26r_50k": 1687.6,
+      "pure_16r_40k": 1120.1,
+      "search_26r_40k": 1649.9,
+      "search_26r_50k": 1747.2,
+      "pure_26r_avg": 1617.1999999999998,
+      "search_26r_avg": 1698.5500000000002
+    }
+  ]
+}
