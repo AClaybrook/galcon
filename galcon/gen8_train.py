@@ -2340,22 +2340,16 @@ def gen8_ppo_exit_update(
     if N == 0:
         return {}
 
-    # Macro-stream advantage scaling (symmetric live=0 zero-centered; asymmetric pfsp=1/anc=2 RMS-scaled
-    # so win/loss signs vs external anchors & PFSP opponents are NEVER inverted by per-opponent centering!)
+    # Global zero-mean, unit-variance advantage normalization across ALL policy rows together:
+    # 1) Guarantees exact E[adv] = 0 so sparse Bernoulli heads (sec_fleet = 0, HOLD) never suffer
+    #    spurious drift toward 50% redirect spam when win-rate vs anchors/PFSP dips below 50%.
+    # 2) Preserves relative win/loss sign across live/PFSP/anchors (unlike per-opponent centering).
     adv_norm = buf.adv.astype(np.float32, copy=True)
     if not supervised_only:
         pol_m = buf.has_policy > 0
-        for g in np.unique(buf.group_id):
-            gm = pol_m & (buf.group_id == g)
-            if int(gm.sum()) >= 16:
-                vals = adv_norm[gm]
-                if int(g) == 0:
-                    adv_norm[gm] = (vals - vals.mean()) / (vals.std() + 1e-6)
-                else:
-                    rms = float(np.sqrt(np.mean(vals * vals))) + 1e-6
-                    adv_norm[gm] = vals / rms
         if int(pol_m.sum()) >= 8:
-            adv_norm[pol_m] = np.clip(adv_norm[pol_m], -4.0, 4.0)
+            vals = adv_norm[pol_m]
+            adv_norm[pol_m] = np.clip((vals - vals.mean()) / (vals.std() + 1e-6), -4.0, 4.0)
     buf_adv_orig = buf.adv
     buf.adv = adv_norm
 
