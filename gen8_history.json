@@ -1,0 +1,59 @@
+[
+  {
+    "tag": "gen8_b1",
+    "total_games": 3120,
+    "status": "NEW_BEST",
+    "pr": "",
+    "pure_26r_40k": 1289.1,
+    "pure_26r_50k": 1207.8,
+    "pure_16r_40k": 868.6,
+    "pure_26r_avg": 1248.4499999999998,
+    "search_26r_avg": 0.0
+  },
+  {
+    "tag": "gen8_b2",
+    "total_games": 6240,
+    "status": "NEW_BEST",
+    "pr": "",
+    "pure_26r_40k": 1452.8,
+    "pure_26r_50k": 1355.9,
+    "pure_16r_40k": 883.6,
+    "pure_26r_avg": 1404.35,
+    "search_26r_avg": 0.0
+  },
+  {
+    "tag": "gen8_b3",
+    "total_games": 9360,
+    "status": "NEW_BEST",
+    "pr": "",
+    "pure_26r_40k": 1436.9,
+    "pure_26r_50k": 1388.6,
+    "pure_16r_40k": 884.3,
+    "pure_26r_avg": 1412.75,
+    "search_26r_avg": 0.0
+  },
+  {
+    "tag": "gen8_b4",
+    "total_games": 12480,
+    "status": "CHECKPOINT",
+    "pr": "",
+    "pure_26r_40k": 1288.3,
+    "pure_26r_50k": 1337.9,
+    "pure_16r_40k": 961.0,
+    "pure_26r_avg": 1313.1,
+    "search_26r_avg": 0.0
+  },
+  {
+    "tag": "gen8_b5",
+    "total_games": 16848,
+    "status": "NEW_BEST",
+    "pr": "",
+    "pure_26r_40k": 1490.2,
+    "pure_26r_50k": 1519.2,
+    "pure_16r_40k": 1115.6,
+    "search_26r_40k": 1390.9,
+    "search_26r_50k": 1589.7,
+    "pure_26r_avg": 1504.7,
+    "search_26r_avg": 1490.3000000000002
+  }
+]
