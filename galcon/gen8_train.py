@@ -3513,7 +3513,7 @@ def train_selfplay_gen8(
                 roll_redirs = 0
                 roll_exit_checks = 0
                 roll_exit_overrides = 0
-                roll_exit_c_counts = np.zeros(6, dtype=np.int64)
+                roll_exit_c_counts = np.zeros(7, dtype=np.int64)
                 roll_gate0_sum = 0.0
                 roll_gate0_open_sum = 0.0
                 roll_gate0_open_n = 0
@@ -3619,7 +3619,7 @@ def train_selfplay_gen8(
                         roll_exit_checks += len(ex_pos)
                         roll_exit_overrides += int(ex_res["overridden"].sum())
                         for ci_v in ex_res["c_star"]:
-                            if 0 <= int(ci_v) < 6:
+                            if 0 <= int(ci_v) < 7:
                                 roll_exit_c_counts[int(ci_v)] += 1
                         for j, li in enumerate(ex_pos):
                             row_has_ev[li] = 1 if ex_res["has_exit_val"][j] else 0
