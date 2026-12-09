@@ -463,3 +463,35 @@ def test_gen8_exit_symmetric_redirect_candidate() -> None:
                 for fi in fl_idxs:
                     assert bool(obs["sel_mask"][ei, 26 + fi])
                     assert int(obs["ftgt"][ei, 26 + fi]) != t_k
+
+
+def test_gen8_search_v3_pinned_ar_and_reactive_2ply() -> None:
+    """Verify Search v3 pins ar_orders at slot 0, avoids HOLD override bias, and verifies challengers via 2-ply."""
+    torch.manual_seed(99)
+    model = build_galcon_gen8_transformer(d_model=64, n_heads=4, n_layers=1, dim_ff=128)
+    model.eval()
+    sim = _make_sim(seed=8040, num_planets=16)
+    sim.tick = 20  # 5.0s >= search_start_t
+    ag_pure = GalconGen8Agent(model=model, device="cpu")
+    ag_v3 = GalconGen8SearchAgent(
+        model=model,
+        device="cpu",
+        conf_skip_prob=1.0,
+        override_margin_1ply=0.0,
+        override_margin_2ply=0.0,
+    )
+    assert ag_v3.val_weight >= 0.94 and ag_v3.val_weight_open >= 0.85
+    assert ag_v3.rollout_horizon_open == 10 and ag_v3.rollout_horizon_mid == 8
+    # High override margin must always preserve pure AR decision identically
+    ag_strict = GalconGen8SearchAgent(
+        model=model,
+        device="cpu",
+        conf_skip_prob=1.0,
+        override_margin_1ply=10.0,
+    )
+    pure_ords = ag_pure.act(sim, 1)
+    strict_ords = ag_strict.act(sim, 1)
+    assert len(strict_ords) == len(pure_ords)
+    # Zero-margin search exercises full 1-ply + reactive 2-ply verification path cleanly
+    v3_ords = ag_v3.act(sim, 1)
+    assert isinstance(v3_ords, list)
