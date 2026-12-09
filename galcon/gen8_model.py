@@ -1394,8 +1394,8 @@ class GalconGen8SearchAgent(GalconGen8Agent):
         prior_weight: float = 0.035,
         conf_skip_prob: float = 0.94,
         enable_opp_reply: bool = True,
-        enable_2ply_tiebreak: bool = False,
-        tiebreak_margin: float = 0.025,
+        enable_2ply_tiebreak: bool = True,
+        tiebreak_margin: float = 0.035,
         device: str | torch.device = "cpu",
     ) -> None:
         super().__init__(
@@ -1597,6 +1597,192 @@ class GalconGen8SearchAgent(GalconGen8Agent):
         return val_by_ci
 
     @torch.inference_mode()
+    def _eval_ply2_batch(
+        self,
+        wsims_info: Sequence[Tuple[int, GalconSim, List[Order], List[Order], EncodedGen7State]],
+        player: int,
+        mx: bool,
+        my: bool,
+        horizon: int = 6,
+    ) -> Dict[int, float]:
+        """Batch ply-2 rollout + leaf value scoring across close top-2 candidates in ONE encode call."""
+        opp_player = 2 if player == 1 else 1
+        val_by_ci: Dict[int, float] = {}
+        if not wsims_info:
+            return val_by_ci
+
+        first_sim = wsims_info[0][1]
+        match_t = float(first_sim.tick) * float(first_sim.tick_dt)
+        vw = self.val_weight_open if match_t < GEN8_OPENING_SWAP_T else self.val_weight
+
+        leaf_heur: List[float] = []
+        leaf_cis: List[int] = []
+        leaf_batch_dict: Optional[Dict[str, torch.Tensor]] = None
+
+        can_cpp = (
+            HAS_FAST_SIM_CPP
+            and _LIB is not None
+            and all(FastGalconCppSim.can_represent(ws) for _, ws, _, _, _ in wsims_info)
+        )
+        if can_cpp:
+            root_cpps = [FastGalconCppSim.from_sim(ws) for _, ws, _, _, _ in wsims_info]
+            try:
+                C = len(wsims_info)
+                mp = max(1, len(wsims_info[0][4].planet_ids))
+                mf = GEN8_MAX_FLEETS
+                mt = mp + mf
+                km = GEN8_MAX_SUBORDERS
+
+                c_ptrs = (ctypes.c_void_p * C)(*[rc._require_handle() for rc in root_cpps])
+                pl_arr = np.full(C, int(player), dtype=np.int32)
+                mx_arr = np.full(C, 1 if mx else 0, dtype=np.int32)
+                my_arr = np.full(C, 1 if my else 0, dtype=np.int32)
+                h_arr = np.full(C, int(horizon), dtype=np.int32)
+
+                cand_tgt = np.full((C, km), -1, dtype=np.int32)
+                cand_pct = np.full((C, km), 9, dtype=np.int32)
+                cand_sel = np.zeros((C, km, mt), dtype=np.uint8)
+                cand_fids = np.zeros((C, mf), dtype=np.int32)
+                cand_fcnt = np.zeros(C, dtype=np.int32)
+
+                opp_tgt = np.full((C, km), -1, dtype=np.int32)
+                opp_pct = np.full((C, km), 9, dtype=np.int32)
+                opp_sel = np.zeros((C, km, mt), dtype=np.uint8)
+                opp_fids = np.zeros((C, mf), dtype=np.int32)
+                opp_fcnt = np.zeros(C, dtype=np.int32)
+
+                for row_i, (_ci, ws, o_self, o_opp, enc_s) in enumerate(wsims_info):
+                    fc_s = min(mf, len(enc_s.fleet_ids))
+                    if fc_s > 0:
+                        cand_fids[row_i, :fc_s] = np.asarray(enc_s.fleet_ids[:fc_s], dtype=np.int32)
+                    cand_fcnt[row_i] = fc_s
+                    if o_self:
+                        subs = orders_to_gen8_suborders(enc_s, o_self, k_max=km)
+                        for k, (ts, pb, sb) in enumerate(subs[:km]):
+                            cand_tgt[row_i, k] = int(ts)
+                            cand_pct[row_i, k] = int(pb)
+                            cand_sel[row_i, k, :mp] = sb[:mp].astype(np.uint8)
+                            if fc_s > 0:
+                                cand_sel[row_i, k, mp : mp + fc_s] = sb[mp : mp + fc_s].astype(np.uint8)
+                    if o_opp:
+                        opp_enc_tmp = _extract_gen8_cpp_one(ws, opp_player, False, False)
+                        o_fc = min(mf, len(opp_enc_tmp.fleet_ids))
+                        if o_fc > 0:
+                            opp_fids[row_i, :o_fc] = np.asarray(opp_enc_tmp.fleet_ids[:o_fc], dtype=np.int32)
+                        opp_fcnt[row_i] = o_fc
+                        o_subs = orders_to_gen8_suborders(opp_enc_tmp, o_opp, k_max=km)
+                        for k, (ts, pb, sb) in enumerate(o_subs[:km]):
+                            opp_tgt[row_i, k] = int(ts)
+                            opp_pct[row_i, k] = int(pb)
+                            opp_sel[row_i, k, :mp] = sb[:mp].astype(np.uint8)
+                            if o_fc > 0:
+                                opp_sel[row_i, k, mp : mp + o_fc] = sb[mp : mp + o_fc].astype(np.uint8)
+
+                out_done = np.zeros(C, dtype=np.int32)
+                out_win = np.zeros(C, dtype=np.int32)
+                out_heur = np.zeros(C, dtype=np.float32)
+                out_tok = np.zeros((C, mt, GEN7_TOKEN_DIM), dtype=np.float32)
+                out_coords = np.zeros((C, mt, 2), dtype=np.float32)
+                out_ftgt = np.full((C, mt), -1, dtype=np.int32)
+                out_sel = np.zeros((C, mt), dtype=np.uint8)
+                out_tmask = np.zeros((C, mt), dtype=np.uint8)
+                out_pmask = np.zeros((C, mp), dtype=np.uint8)
+                out_ltgt = np.zeros((C, mp), dtype=np.uint8)
+                out_glob = np.zeros((C, GEN7_GLOB_DIM), dtype=np.float32)
+                out_rsh = np.zeros((C, mt), dtype=np.float32)
+                out_rx = np.zeros((C, mt), dtype=np.float32)
+                out_ry = np.zeros((C, mt), dtype=np.float32)
+                out_prad = np.zeros((C, mp), dtype=np.float32)
+                out_psh = np.zeros((C, mp), dtype=np.float32)
+                out_pown = np.zeros((C, mp), dtype=np.float32)
+                out_pc = np.zeros(C, dtype=np.int32)
+                out_fc = np.zeros(C, dtype=np.int32)
+
+                _LIB.sim_batch_lookahead_gen8(
+                    0, C, ctypes.addressof(c_ptrs),
+                    pl_arr.ctypes.data, mx_arr.ctypes.data, my_arr.ctypes.data, h_arr.ctypes.data,
+                    int(self.heur_horizon), mp, mf, km,
+                    cand_tgt.ctypes.data, cand_pct.ctypes.data, cand_sel.ctypes.data,
+                    cand_fids.ctypes.data, cand_fcnt.ctypes.data,
+                    opp_tgt.ctypes.data, opp_pct.ctypes.data, opp_sel.ctypes.data,
+                    opp_fids.ctypes.data, opp_fcnt.ctypes.data,
+                    out_done.ctypes.data, out_win.ctypes.data, out_heur.ctypes.data,
+                    out_tok.ctypes.data, out_coords.ctypes.data, out_ftgt.ctypes.data,
+                    out_sel.ctypes.data, out_tmask.ctypes.data, out_pmask.ctypes.data, out_ltgt.ctypes.data,
+                    out_glob.ctypes.data, out_rsh.ctypes.data, out_rx.ctypes.data, out_ry.ctypes.data,
+                    out_prad.ctypes.data, out_psh.ctypes.data, out_pown.ctypes.data,
+                    out_pc.ctypes.data, out_fc.ctypes.data,
+                )
+                live_rows: List[int] = []
+                for row_i, (ci, _ws, _os, _oo, _es) in enumerate(wsims_info):
+                    if out_done[row_i]:
+                        w = int(out_win[row_i])
+                        val_by_ci[ci] = 2.0 if w == player else (0.0 if w == 0 else -2.0)
+                    else:
+                        live_rows.append(row_i)
+                        leaf_cis.append(ci)
+                        leaf_heur.append(float(out_heur[row_i]))
+
+                if live_rows:
+                    idx_a = np.asarray(live_rows, dtype=np.int64)
+                    cur_f = int(out_fc[idx_a].max()) if idx_a.size > 0 else 0
+                    cur_t = mp + cur_f
+                    ref_enc = wsims_info[live_rows[0]][4]
+                    leaf_batch_dict = {
+                        "tok": torch.from_numpy(out_tok[idx_a, :cur_t]).to(self.device),
+                        "coords": torch.from_numpy(out_coords[idx_a, :cur_t]).to(self.device),
+                        "ftgt": torch.from_numpy(out_ftgt[idx_a, :cur_t].astype(np.int64)).to(self.device),
+                        "tok_mask": torch.from_numpy(out_tmask[idx_a, :cur_t].astype(np.bool_)).to(self.device),
+                        "planet_mask": torch.from_numpy(out_pmask[idx_a].astype(np.bool_)).to(self.device),
+                        "glob": torch.from_numpy(out_glob[idx_a]).to(self.device),
+                        "raw_ships": torch.from_numpy(out_rsh[idx_a, :cur_t]).to(self.device),
+                        "raw_x": torch.from_numpy(out_rx[idx_a, :cur_t]).to(self.device),
+                        "raw_y": torch.from_numpy(out_ry[idx_a, :cur_t]).to(self.device),
+                        "raw_p_rad": torch.from_numpy(out_prad[idx_a]).to(self.device),
+                        "raw_p_ships": torch.from_numpy(out_psh[idx_a]).to(self.device),
+                        "raw_p_own_sign": torch.from_numpy(out_pown[idx_a]).to(self.device),
+                        "map_diag": torch.full((len(live_rows),), float(ref_enc.map_diag), device=self.device),
+                        "fleet_speed": torch.full((len(live_rows),), float(ref_enc.fleet_speed), device=self.device),
+                    }
+            finally:
+                for rc in root_cpps:
+                    rc.close()
+        else:
+            leaf_encs: List[EncodedGen7State] = []
+            for ci, ws, o_self, o_opp, _es in wsims_info:
+                w2 = ws.clone()
+                w2.step({player: o_self, opp_player: o_opp})
+                for _ in range(max(0, int(horizon) - 1)):
+                    if w2.done or w2.tick >= w2.max_ticks:
+                        break
+                    w2.step({})
+                if w2.done:
+                    w = w2.winner()
+                    val_by_ci[ci] = 2.0 if w == player else (0.0 if w == 0 else -2.0)
+                else:
+                    leaf_encs.append(extract_gen7_state(w2, player, mirror_x=mx, mirror_y=my))
+                    leaf_heur.append(_py_heuristic_fallback(w2, player))
+                    leaf_cis.append(ci)
+            if leaf_encs:
+                leaf_batch_dict = _enc7_to_batch_tensors(leaf_encs, self.device)
+
+        if leaf_batch_dict is not None and leaf_cis:
+            ltok8, lglob8, lpair = augment_gen8_batch(
+                leaf_batch_dict["tok"], leaf_batch_dict["coords"], leaf_batch_dict["ftgt"],
+                leaf_batch_dict["glob"], leaf_batch_dict["tok_mask"], leaf_batch_dict["planet_mask"],
+                leaf_batch_dict["raw_ships"], leaf_batch_dict["raw_x"], leaf_batch_dict["raw_y"],
+                leaf_batch_dict["raw_p_rad"], leaf_batch_dict["raw_p_ships"], leaf_batch_dict["raw_p_own_sign"],
+                leaf_batch_dict["map_diag"], leaf_batch_dict["fleet_speed"],
+            )
+            lh_cls, lh_ent = self.main_model.encode(ltok8, lpair, lglob8, leaf_batch_dict["tok_mask"])
+            v_np = self.main_model.decode_value_only(
+                lh_cls, lh_ent, leaf_batch_dict["tok_mask"], wdl_temp=self.wdl_temp
+            ).cpu().numpy()
+            for j, ci in enumerate(leaf_cis):
+                val_by_ci[ci] = vw * float(v_np[j]) + (1.0 - vw) * float(leaf_heur[j])
+        return val_by_ci
+
+    @torch.inference_mode()
     def act(self, sim: GalconSim, player: int) -> List[Order]:
         match_t = float(sim.tick) * float(sim.tick_dt)
         if match_t < self.search_start_t:
@@ -1733,7 +1919,7 @@ class GalconGen8SearchAgent(GalconGen8Agent):
         ]
         scored.sort(key=lambda x: -x[0])
 
-        # Adaptive 2-ply reactive refinement on close ties (3t reactive reply + 6t follow-through)
+        # Batched adaptive 2-ply reactive refinement on close ties (3t reactive reply + 6t follow-through)
         if (
             self.enable_2ply_tiebreak
             and match_t >= 2.0
@@ -1741,7 +1927,12 @@ class GalconGen8SearchAgent(GalconGen8Agent):
             and abs(scored[0][0] - scored[1][0]) < self.tiebreak_margin
         ):
             top2_cis = [scored[0][1], scored[1][1]]
-            ref_scores: List[Tuple[float, int]] = []
+            s_lookup = {ci: sc for sc, ci in scored}
+            v2_by_ci: Dict[int, float] = {}
+            live_wsims: Dict[int, Tuple[GalconSim, EncodedGen7State]] = {}
+            ply2_encs: List[EncodedGen7State] = []
+            ply2_meta: List[Tuple[int, int, GalconSim, EncodedGen7State]] = []  # (ci, pl, wsim, enc)
+
             for ci in top2_cis:
                 wsim = sim.clone()
                 wsim.step({player: ordered[ci][0], opp_player: opp_orders})
@@ -1751,14 +1942,55 @@ class GalconGen8SearchAgent(GalconGen8Agent):
                     wsim.step({})
                 if wsim.done:
                     w = wsim.winner()
-                    v2 = 2.0 if w == player else (0.0 if w == 0 else -2.0)
-                else:
-                    o_self_2 = super().act(wsim, player)
-                    o_opp_2 = super().act(wsim, opp_player) if self.enable_opp_reply else []
-                    enc2 = _extract_gen8_cpp_one(wsim, player, mx, my)
-                    v_map = self._eval_candidates_batch(wsim, player, enc2, mx, my, [(o_self_2, 0.0)], o_opp_2, 6)
-                    v2 = v_map[0]
-                ref_scores.append((0.5 * scored[[c for _, c in scored].index(ci)][0] + 0.5 * v2, ci))
+                    v2_by_ci[ci] = 2.0 if w == player else (0.0 if w == 0 else -2.0)
+                    continue
+                enc_s = _extract_gen8_cpp_one(wsim, player, mx, my)
+                live_wsims[ci] = (wsim, enc_s)
+                if len(enc_s.planet_ids) > 0 and np.any(enc_s.legal_targets) and (
+                    any(p.owner == player for p in wsim.planets.values())
+                    or any(fl.owner == player for fl in wsim.fleets.values())
+                ):
+                    ply2_encs.append(enc_s)
+                    ply2_meta.append((ci, player, wsim, enc_s))
+                if self.enable_opp_reply and (
+                    any(p.owner == opp_player for p in wsim.planets.values())
+                    or any(fl.owner == opp_player for fl in wsim.fleets.values())
+                ):
+                    omx2, omy2 = self._get_mirror(wsim, opp_player)
+                    enc_o = _extract_gen8_cpp_one(wsim, opp_player, omx2, omy2)
+                    if len(enc_o.planet_ids) > 0 and np.any(enc_o.legal_targets):
+                        ply2_encs.append(enc_o)
+                        ply2_meta.append((ci, opp_player, wsim, enc_o))
+
+            orders_2: Dict[Tuple[int, int], List[Order]] = {}
+            if ply2_encs:
+                net2 = self.active_model(ply2_meta[0][2])
+                t2 = float(ply2_meta[0][2].tick) * float(ply2_meta[0][2].tick_dt)
+                k2 = self.opening_k_max if t2 < self.opening_swap_t else self.midgame_k_max
+                p2_batch = _enc7_to_batch_tensors(ply2_encs, self.device)
+                t8_2, g8_2, pr_2 = augment_gen8_batch(
+                    p2_batch["tok"], p2_batch["coords"], p2_batch["ftgt"], p2_batch["glob"],
+                    p2_batch["tok_mask"], p2_batch["planet_mask"], p2_batch["raw_ships"],
+                    p2_batch["raw_x"], p2_batch["raw_y"], p2_batch["raw_p_rad"], p2_batch["raw_p_ships"],
+                    p2_batch["raw_p_own_sign"], p2_batch["map_diag"], p2_batch["fleet_speed"],
+                )
+                hc2, he2 = net2.encode(t8_2, pr_2, g8_2, p2_batch["tok_mask"])
+                for row_i, (ci, pl, wsim, e_row) in enumerate(ply2_meta):
+                    sub_b = {k: (v[row_i : row_i + 1] if isinstance(v, torch.Tensor) else v) for k, v in p2_batch.items()}
+                    s2, _, _, _ = self._decode_ar_suborders(
+                        e_row, hc2[row_i : row_i + 1], he2[row_i : row_i + 1],
+                        t8_2[row_i : row_i + 1], sub_b, k_max=k2, model=net2,
+                    )
+                    orders_2[(ci, pl)] = decode_gen8_suborders_to_orders(wsim, e_row, s2) if s2 else []
+
+            if live_wsims:
+                wsims_info = [
+                    (ci, wsim, orders_2.get((ci, player), []), orders_2.get((ci, opp_player), []), enc_s)
+                    for ci, (wsim, enc_s) in live_wsims.items()
+                ]
+                v2_by_ci.update(self._eval_ply2_batch(wsims_info, player, mx, my, horizon=6))
+
+            ref_scores = [(0.5 * s_lookup[ci] + 0.5 * v2_by_ci.get(ci, s_lookup[ci]), ci) for ci in top2_cis]
             ref_scores.sort(key=lambda x: -x[0])
             return ordered[ref_scores[0][1]][0]
 
