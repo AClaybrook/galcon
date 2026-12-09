@@ -1,7 +1,7 @@
 {
-  "updated_utc": "2026-12-09 16:44:48 UTC",
-  "tag": "g8l_b20",
-  "status": "CHECKPOINT",
+  "updated_utc": "2026-12-09 17:50:13 UTC",
+  "tag": "g8l_b21",
+  "status": "NEW_BEST",
   "history": [
     {
       "tag": "g8l_b1",
@@ -282,6 +282,20 @@
       "search_26r_50k": 2268.4,
       "pure_26r_avg": 2189.35,
       "search_26r_avg": 2184.65
+    },
+    {
+      "tag": "g8l_b21",
+      "stage": "selfplay",
+      "total_games": 428952,
+      "status": "NEW_BEST",
+      "pr": "",
+      "pure_26r_40k": 2206.2,
+      "pure_26r_50k": 2296.0,
+      "pure_16r_40k": 1669.8,
+      "search_26r_40k": 2129.4,
+      "search_26r_50k": 2242.3,
+      "pure_26r_avg": 2251.1,
+      "search_26r_avg": 2185.8500000000004
     }
   ]
 }
