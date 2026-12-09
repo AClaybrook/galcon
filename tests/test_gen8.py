@@ -31,6 +31,7 @@ from galcon.gen8_model import (
     decode_gen8_suborders_to_orders,
     is_gen8_checkpoint,
     load_gen8_bundle,
+    load_gen8_full_bundle,
     orders_to_gen8_suborders,
     save_gen8_checkpoint,
 )
@@ -41,6 +42,7 @@ from galcon.gen8_train import (
     _resolve_gen8_anchors,
     gen8_ppo_exit_update,
     select_gen8_machine_profile,
+    train_opening_gen8,
     train_selfplay_gen8,
 )
 from galcon.gen8_vec_env import Gen8VecEnv, make_env_spec
@@ -323,3 +325,76 @@ def test_gen8_selfplay_exit_ppo_resume_watchdog_and_gbots(tmp_path: Path) -> Non
     sim = _make_sim(seed=8020, num_planets=16)
     assert isinstance(load_bot("gen8", checkpoint=str(save_p))(sim, 1), list)
     assert isinstance(load_bot("gen8_search", checkpoint=str(save_p))(sim, 1), list)
+
+
+def test_gen85_dual_net_opening_specialist_and_fast_search(tmp_path: Path) -> None:
+    torch.manual_seed(11)
+    main_m = build_galcon_gen8_transformer(d_model=64, n_heads=4, n_layers=2, dim_ff=128)
+    main_ckpt = tmp_path / "gen8_main.pt"
+    save_gen8_checkpoint(main_ckpt, main_m, meta={"total_games": 100})
+
+    dual_ckpt = tmp_path / "gen8_dual.pt"
+    op_state = tmp_path / "opening_state.pt"
+    op_pool = tmp_path / "opening_pool"
+
+    # Stage 2 Opening Specialist: Block 1 + atomic resume Block 2
+    m1 = train_opening_gen8(
+        main_ckpt=main_ckpt,
+        save_path=dual_ckpt,
+        state_path=op_state,
+        pool_dir=op_pool,
+        opening_swap_t=4.0,
+        iters=1,
+        n_envs=4,
+        max_ticks=32,
+        anchor_episodes=0,
+        ppo_epochs=1,
+        batch_size=32,
+        snap_every=1,
+        cpp_threads=1,
+        device_str="cpu",
+    )
+    assert m1["iter"] == 1 and dual_ckpt.is_file() and op_state.is_file()
+
+    m2 = train_opening_gen8(
+        main_ckpt=main_ckpt,
+        save_path=dual_ckpt,
+        state_path=op_state,
+        pool_dir=op_pool,
+        opening_swap_t=4.0,
+        iters=1,
+        n_envs=4,
+        max_ticks=32,
+        anchor_episodes=0,
+        ppo_epochs=1,
+        batch_size=32,
+        snap_every=1,
+        cpp_threads=1,
+        device_str="cpu",
+    )
+    assert m2["iter"] == 2 and m2["total_games"] > m1["total_games"]
+
+    # Verify v2 dual-net checkpoint loads both main & opening nets and routes cleanly by match_t
+    assert is_gen8_checkpoint(dual_ckpt)
+    loaded_main, loaded_open, swap_t, meta = load_gen8_full_bundle(dual_ckpt, device="cpu")
+    assert loaded_open is not None and abs(swap_t - 4.0) < 1e-6
+    assert meta["stage"] == "gen8_opening_specialist"
+
+    ag_pure = GalconGen8Agent(dual_ckpt, device="cpu")
+    ag_search = GalconGen8SearchAgent(dual_ckpt, device="cpu")
+    sim_open = _make_sim(seed=8030, num_planets=16)
+    assert ag_pure.active_model(sim_open) is ag_pure.opening_model
+    sim_open.tick = 20  # 5.0s >= 4.0s
+    assert ag_pure.active_model(sim_open) is ag_pure.main_model
+    assert isinstance(ag_pure.act(sim_open, 1), list)
+    assert isinstance(ag_search.act(sim_open, 1), list)
+
+    # Watchdog handles dual-net v2 checkpoint cleanly
+    wd = run_gen8_watchdog(
+        dual_ckpt,
+        state_path=op_state,
+        tape_path=tmp_path / "dual_tape.npz",
+        seeds=(40000, 40001),
+        tape_seeds=(60000,),
+    )
+    assert wd["health"]["n_states"] > 0

@@ -35,6 +35,7 @@ from galcon.gen8_model import (
     augment_gen8_batch,
     compute_gen8_sel_extra_batch,
     load_gen8_bundle,
+    load_gen8_full_bundle,
 )
 from galcon.heuristic_bot import GalconTacticalBot
 from galcon.sim import GalconSim, SendOrder, generate_galcon_map
@@ -47,12 +48,19 @@ TAPE_SAMPLE_TICKS: Tuple[int, ...] = (0, 10, 25, 40, 60, 80, 100, 120, 140, 160,
 def check_opening_deadlocks_gen8(
     model: GalconGen8Transformer,
     *,
+    opening_model: Optional[GalconGen8Transformer] = None,
+    opening_swap_t: float = 10.0,
     seeds: Sequence[int] = DEFAULT_FREEZE_SEEDS,
     max_check_ticks: int = 16,
     device: str | torch.device = "cpu",
 ) -> Dict[str, Any]:
     """Scan held-out maps with greedy ``GalconGen8Agent`` for tick-0 deadlocks & multi-target splits."""
-    agent = GalconGen8Agent(model=model, device=device)
+    agent = GalconGen8Agent(
+        model=model,
+        opening_model=opening_model,
+        opening_swap_t=opening_swap_t,
+        device=device,
+    )
     deadlock_seeds: List[int] = []
     first_ticks: List[int] = []
     tick0_moves = 0
@@ -260,6 +268,7 @@ def evaluate_gen8_policy_and_value_health(
     model: GalconGen8Transformer,
     tape: Dict[str, np.ndarray],
     *,
+    opening_model: Optional[GalconGen8Transformer] = None,
     device: str | torch.device = "cpu",
 ) -> Dict[str, float]:
     """Score held-out value calibration, decoupled ``act_gate`` health, and redirect discipline."""
@@ -357,6 +366,25 @@ def evaluate_gen8_policy_and_value_health(
     if not np.any(is_open):
         is_open = np.ones(n, dtype=np.bool_)
 
+    # If a dedicated Stage 2 opening_model is bundled, evaluate opening gate/target stats with it!
+    p_hold_open_arr = p_hold[is_open]
+    ent_gate_open_arr = ent_gate[is_open]
+    ent_tgt_open_arr = ent_tgt[is_open]
+    if opening_model is not None and np.any(tape["is_open"]):
+        om = opening_model.to(dev).eval()
+        om_idx = torch.from_numpy(np.flatnonzero(tape["is_open"]).astype(np.int64)).to(dev)
+        oh_cls, oh_ent = om.encode(tok8[om_idx], pair_feat[om_idx], glob8[om_idx], tmask[om_idx])
+        oh_cls0 = om.make_step_cls(oh_cls, 0, step0_sum[om_idx])
+        og0_l, otgt_l = om.decode_gate_and_target(oh_cls0, oh_ent, pmask[om_idx], ltmask[om_idx], 0)
+        og0_l = og0_l.float()
+        otgt_l = otgt_l.float()
+        op_act = torch.sigmoid(og0_l).clamp(1e-6, 1.0 - 1e-6)
+        p_hold_open_arr = (1.0 - op_act).cpu().numpy()
+        ent_gate_open_arr = (-(op_act * torch.log(op_act) + (1.0 - op_act) * torch.log(1.0 - op_act))).cpu().numpy()
+        ot_lp = F.log_softmax(otgt_l, dim=-1)
+        ot_p = ot_lp.exp()
+        ent_tgt_open_arr = (-(ot_p * torch.where(ltmask[om_idx], ot_lp, torch.zeros_like(ot_lp))).sum(dim=-1)).cpu().numpy()
+
     if t_lim > max_p:
         fl_leg_mid = leg_np[is_mid, max_p:]
         sec_fl_mid = sec_p[is_mid, max_p:]
@@ -369,14 +397,14 @@ def evaluate_gen8_policy_and_value_health(
         "val_mse": round(val_mse, 4),
         "val_sign_acc": round(val_sign_acc, 4),
         "val_bias": round(val_bias, 4),
-        "p_hold_open": round(float(np.mean(p_hold[is_open])), 4),
+        "p_hold_open": round(float(np.mean(p_hold_open_arr)), 4),
         "p_hold_mid": round(float(np.mean(p_hold[is_mid])), 4),
         "gate0_logit_mid_med": round(float(np.median(g0_np[is_mid])), 3),
         "gate0_logit_mid_p10": round(float(np.percentile(g0_np[is_mid], 10)), 3),
         "gate0_logit_mid_min": round(float(np.min(g0_np[is_mid])), 3),
-        "ent_gate_open": round(float(np.mean(ent_gate[is_open])), 4),
+        "ent_gate_open": round(float(np.mean(ent_gate_open_arr)), 4),
         "ent_gate_mid": round(float(np.mean(ent_gate[is_mid])), 4),
-        "ent_tgt_open": round(float(np.mean(ent_tgt[is_open])), 4),
+        "ent_tgt_open": round(float(np.mean(ent_tgt_open_arr)), 4),
         "ent_tgt_mid": round(float(np.mean(ent_tgt[is_mid])), 4),
         "sec_fleet_fire_mid": round(sec_fleet_fire_mid, 4),
     }
@@ -413,15 +441,25 @@ def run_gen8_watchdog(
     device: str = "cpu",
     save_json: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
-    model, meta = load_gen8_bundle(ckpt_path, device=device)
+    model, opening_model, swap_t, meta = load_gen8_full_bundle(ckpt_path, device=device)
     model.eval()
+    if opening_model is not None:
+        opening_model.eval()
 
-    freeze = check_opening_deadlocks_gen8(model, seeds=seeds, device=device)
+    freeze = check_opening_deadlocks_gen8(
+        model,
+        opening_model=opening_model,
+        opening_swap_t=swap_t,
+        seeds=seeds,
+        device=device,
+    )
     tp = Path(tape_path) if tape_path is not None else Path(ckpt_path).with_name("gen8_val_probe_tape.npz")
     tape = build_or_load_gen8_val_probe_tape(
         tp, ckpt_path=ckpt_path, arena_root=arena_root, seeds=tape_seeds
     )
-    health = evaluate_gen8_policy_and_value_health(model, tape, device=device)
+    health = evaluate_gen8_policy_and_value_health(
+        model, tape, opening_model=opening_model, device=device
+    )
     pool_audit = audit_gen8_league_pool(state_path)
 
     alarms: List[str] = []

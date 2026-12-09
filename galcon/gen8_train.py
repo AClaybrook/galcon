@@ -74,12 +74,15 @@ from galcon.gen8_model import (
     GEN8_OPENING_K_MAX,
     GEN8_OPENING_SWAP_T,
     GalconGen8Transformer,
+    _extract_gen8_cpp_one,
     augment_gen8_batch,
     build_galcon_gen8_transformer,
     compute_dynamic_legal_targets,
     compute_gen8_sel_extra_batch,
     decode_gen8_suborders_to_orders,
+    is_gen8_checkpoint,
     load_gen8_bundle,
+    load_gen8_full_bundle,
     load_gen8_state_dict,
     save_gen8_checkpoint,
 )
@@ -1060,7 +1063,8 @@ def _build_exit_candidates_for_seats(
             if own_j < -0.5:
                 base_def += (float(p_prod_np[ei, pj]) / 50.0) * eta
             need = base_def + float(inc1_np[ei, pj]) - float(inc0_np[ei, pj]) + 1.5
-            if need < 1.0 or need > avail * 0.90:
+            max_ratio = 0.90 if (not is_open_e or int(ticks[ei]) < 12) else 0.80
+            if need < 1.0 or need > avail * max_ratio:
                 continue
             roi = (float(p_prod_np[ei, pj]) + 10.0) / ((need + 6.0) * (eta + 1.5))
             scored_tgts.append((roi, pj, need))
@@ -1069,7 +1073,7 @@ def _build_exit_candidates_for_seats(
             continue
         scored_tgts.sort(key=lambda x: -x[0])
         rem_a = avail
-        max_picks = min(km, 2 if is_open_e else 1)
+        max_picks = min(km, 3 if int(ticks[ei]) < 12 else (2 if is_open_e else 1))
         out_k = 0
         for _, pj, need in scored_tgts:
             if out_k >= max_picks or rem_a < 2.0:
@@ -1603,9 +1607,14 @@ def _pack_episode_steps_to_buffer(
         wdl[i] = int(s["wdl"])
         has_wdl[i] = int(s.get("has_wdl", 1))
         sg = str(s.get("stream_group", "anc"))
-        if sg not in gmap:
-            gmap[sg] = len(gmap)
-        group_id[i] = gmap[sg]
+        if sg == "live":
+            group_id[i] = 0
+        elif sg.startswith("pfsp"):
+            group_id[i] = 1
+        elif sg.startswith("anc"):
+            group_id[i] = 2
+        else:
+            group_id[i] = 3
         aux_own[i, :pc] = s["aux_own"]
         aux_prod[i] = s["aux_prod"]
         aux_valid[i] = s["aux_valid"]
@@ -1679,9 +1688,20 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
     model = GalconGen8Transformer(**model_cfg)
     load_gen8_state_dict(model, state_dict)
     model.eval()
+    opening_only = bool(payload.get("opening_only", False))
+    opening_swap_t = float(payload.get("opening_swap_t", GEN8_OPENING_SWAP_T))
+    val_boot_blend = float(payload.get("val_boot_blend", 0.35))
+    main_model: Optional[GalconGen8Transformer] = None
+    if opening_only and payload.get("main_state_dict") is not None:
+        mcfg_m = {k: v for k, v in payload["main_model_config"].items() if k != "model_class"}
+        main_model = GalconGen8Transformer(**mcfg_m)
+        load_gen8_state_dict(main_model, payload["main_state_dict"])
+        main_model.eval()
     inv_t = 1.0 / max(0.1, temperature)
     dev = torch.device("cpu")
     km = GEN8_MAX_SUBORDERS
+    swap_tick = max(1, int(round(opening_swap_t * 4.0)))
+    max_aux_h = max(max(GEN8_AUX_HORIZONS), max(GEN8_MARGIN_HORIZONS))
 
     transitions: List[Dict[str, Any]] = []
     stats: Dict[str, Any] = {
@@ -1723,17 +1743,21 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
         ep_prod_share: List[float] = []
         ep_margin: List[np.ndarray] = []
         phi_prev = _pbrs_opening_weight(0) * gen7_potential(sim, seat) if pbrs_coef != 0.0 else 0.0
+        v_swap_anchor: Optional[float] = None
 
         with torch.inference_mode():
             while not sim.done and sim.tick < sim.max_ticks:
                 tick_now = int(sim.tick)
-                enc = extract_gen7_state(sim, seat, mirror_x=mx, mirror_y=my, max_fleets=GEN8_MAX_FLEETS)
+                enc = _extract_gen8_cpp_one(sim, seat, mx, my)
                 opp_orders = opp_bot.act(sim, opp_seat)
 
                 p_cnt = len(enc.planet_ids)
                 f_cnt = len(enc.fleet_ids)
                 tn = p_cnt + f_cnt
-                seat_km = GEN8_OPENING_K_MAX if (float(tick_now) * float(sim.tick_dt) < GEN8_OPENING_SWAP_T) else GEN8_MIDGAME_K_MAX
+                in_open = (not opening_only) or (tick_now < swap_tick)
+                act_net = model if in_open else (main_model if main_model is not None else model)
+                act_inv_t = inv_t if in_open else (1.0 / 0.85)
+                seat_km = GEN8_OPENING_K_MAX if (float(tick_now) * float(sim.tick_dt) < opening_swap_t) else GEN8_MIDGAME_K_MAX
 
                 tok_t = torch.from_numpy(enc.tok).unsqueeze(0)
                 coords_t = torch.from_numpy(enc.coords).unsqueeze(0)
@@ -1755,8 +1779,14 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
                     tok_t, coords_t, ftgt_t, glob_t, tmask_t, pmask_t,
                     raw_sh_t, raw_x_t, raw_y_t, raw_pr_t, raw_ps_t, raw_po_t, diag_t, spd_t,
                 )
-                h_cls, h_ent = model.encode(tok8, pair_feat, glob8, tmask_t)
-                val = float(model.decode_value_only(h_cls, h_ent, tmask_t)[0].item())
+                h_cls, h_ent = act_net.encode(tok8, pair_feat, glob8, tmask_t)
+                if in_open:
+                    val = float(act_net.decode_value_only(h_cls, h_ent, tmask_t)[0].item())
+                elif tick_now == swap_tick and v_swap_anchor is None:
+                    v_swap_anchor = float(act_net.decode_value_only(h_cls, h_ent, tmask_t)[0].item())
+                    val = v_swap_anchor
+                else:
+                    val = 0.0
 
                 rem_ships = raw_sh_t.clone()
                 init_my = (raw_sh_t[:, :p_cnt] * (raw_po_t > 0.5).float()).sum(dim=1).clamp(min=1.0)
@@ -1764,7 +1794,7 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
                 used_f = torch.zeros((1, tn), dtype=torch.bool)
                 committed = torch.zeros((1, p_cnt), dtype=torch.float32)
                 open_sm = torch.exp(-glob_t[:, 0] * 6.0)
-                h_own_1 = model.sel_own_proj(h_ent)
+                h_own_1 = act_net.sel_own_proj(h_ent)
 
                 kt = np.full(km, -1, dtype=np.int16)
                 kp = np.full(km, 9, dtype=np.int8)
@@ -1785,18 +1815,18 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
                     if k == 0:
                         has_pol = 1
                     ss = _make_ar_step_summary(rem_ships, raw_po_t, init_my, committed, eff_lt, open_sm, p_cnt)
-                    h_cls_k = model.make_step_cls(h_cls, k, ss)
-                    gl_all, tl_all = model.decode_gate_and_target(
+                    h_cls_k = act_net.make_step_cls(h_cls, k, ss)
+                    gl_all, tl_all = act_net.decode_gate_and_target(
                         h_cls_k, h_ent, pmask_t, eff_lt, k, committed_to_tgt=committed, used_tgt=used_t
                     )
                     gl = gl_all[0]
-                    gd = torch.distributions.Bernoulli(logits=gl * inv_t)
+                    gd = torch.distributions.Bernoulli(logits=gl * act_inv_t)
                     gs = gd.sample()
                     lpg[k] = float(gd.log_prob(gs).item())
                     if float(gs.item()) < 0.5:
                         break
                     tl = tl_all[0]
-                    td = torch.distributions.Categorical(logits=tl * inv_t)
+                    td = torch.distributions.Categorical(logits=tl * act_inv_t)
                     ts = int(td.sample().item())
                     lpt[k] = float(td.log_prob(torch.tensor(ts)).item())
                     ts_t = torch.tensor([ts], dtype=torch.long)
@@ -1808,21 +1838,21 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
                     )
                     if not bool(leg_k.any()):
                         break
-                    pr_l, sc_l = model.decode_sources(h_cls_k, h_ent, ts_t, ex_k, leg_k, p_cnt, h_own=h_own_1)
-                    prd = torch.distributions.Categorical(logits=pr_l[0] * inv_t)
+                    pr_l, sc_l = act_net.decode_sources(h_cls_k, h_ent, ts_t, ex_k, leg_k, p_cnt, h_own=h_own_1)
+                    prd = torch.distributions.Categorical(logits=pr_l[0] * act_inv_t)
                     pr_i = int(prd.sample().item())
                     lppr[k] = float(prd.log_prob(torch.tensor(pr_i)).item())
 
                     sec_m = leg_k[0].clone()
                     sec_m[pr_i] = False
-                    scd = torch.distributions.Bernoulli(logits=sc_l[0] * inv_t)
+                    scd = torch.distributions.Bernoulli(logits=sc_l[0] * act_inv_t)
                     scs = scd.sample()
                     sb = sec_m & (scs > 0.5)
                     sb[pr_i] = True
                     lps[k] = torch.where(sec_m, scd.log_prob(scs), torch.zeros_like(sc_l[0])).numpy().astype(np.float16)
 
-                    pct_l = model.decode_pct(h_cls_k, h_ent, ts_t, torch.tensor([pr_i]), ex_k)[0]
-                    pcd = torch.distributions.Categorical(logits=pct_l * inv_t)
+                    pct_l = act_net.decode_pct(h_cls_k, h_ent, ts_t, torch.tensor([pr_i]), ex_k)[0]
+                    pcd = torch.distributions.Categorical(logits=pct_l * act_inv_t)
                     pb = int(pcd.sample().item())
                     if bool(sb[:p_cnt].any()):
                         lpp[k] = float(pcd.log_prob(torch.tensor(pb)).item())
@@ -1840,16 +1870,17 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
                     )
 
                 my_orders = decode_gen8_suborders_to_orders(sim, enc, subs) if subs else []
-                stats["ticks"] += 1
-                if not my_orders:
-                    stats["holds"] += 1
-                if len(subs) >= 2:
-                    stats["k2_ticks"] += 1
-                stats["sends"] += sum(1 for o in my_orders if isinstance(o, SendOrder))
-                stats["redirs"] += sum(1 for o in my_orders if isinstance(o, RedirOrder))
+                if in_open:
+                    stats["ticks"] += 1
+                    if not my_orders:
+                        stats["holds"] += 1
+                    if len(subs) >= 2:
+                        stats["k2_ticks"] += 1
+                    stats["sends"] += sum(1 for o in my_orders if isinstance(o, SendOrder))
+                    stats["redirs"] += sum(1 for o in my_orders if isinstance(o, RedirOrder))
 
                 sim.step({seat: my_orders, opp_seat: opp_orders})
-                if pbrs_coef != 0.0:
+                if pbrs_coef != 0.0 and in_open:
                     w_next = 0.0 if sim.done else _pbrs_opening_weight(int(sim.tick))
                     phi_next = w_next * gen7_potential(sim, seat) if w_next > 0.0 else 0.0
                     step_r = pbrs_coef * (gamma * phi_next - phi_prev)
@@ -1857,44 +1888,46 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
                 else:
                     step_r = 0.0
 
-                own_c = np.where(enc.tok[:p_cnt, 2] > 0.5, 0, np.where(enc.tok[:p_cnt, 3] > 0.5, 1, 2)).astype(np.int8)
-                ep_own_cls.append(own_c)
-                ep_prod_share.append(float(enc.glob[10]))
-                ep_margin.append(_margin_from_glob(enc.glob))
+                if (not opening_only) or (tick_now < swap_tick + max_aux_h):
+                    own_c = np.where(enc.tok[:p_cnt, 2] > 0.5, 0, np.where(enc.tok[:p_cnt, 3] > 0.5, 1, 2)).astype(np.int8)
+                    ep_own_cls.append(own_c)
+                    ep_prod_share.append(float(enc.glob[10]))
+                    ep_margin.append(_margin_from_glob(enc.glob))
 
-                ep_steps.append(
-                    {
-                        "p_cnt": p_cnt,
-                        "f_cnt": f_cnt,
-                        "tok": enc.tok.astype(np.float16),
-                        "coords": enc.coords.astype(np.float16),
-                        "ftgt": enc.ftgt.astype(np.int16),
-                        "legal_tgt": enc.legal_targets.astype(np.uint8),
-                        "sel_mask": enc.sel_mask.astype(np.uint8),
-                        "glob": enc.glob.astype(np.float32),
-                        "raw_ships": enc.raw_ships.astype(np.float16),
-                        "raw_x": enc.raw_x.astype(np.float16),
-                        "raw_y": enc.raw_y.astype(np.float16),
-                        "raw_p_rad": enc.raw_p_rad.astype(np.float16),
-                        "raw_p_ships": enc.raw_p_ships.astype(np.float16),
-                        "raw_p_own_sign": np.round(enc.raw_p_own_sign).astype(np.int8),
-                        "map_diag": float(enc.map_diag),
-                        "fleet_speed": float(enc.fleet_speed),
-                        "k_tgt": kt,
-                        "k_pct": kp,
-                        "k_prim": kpr,
-                        "k_sel": ksel,
-                        "old_lp_gate": lpg,
-                        "old_lp_tgt": lpt,
-                        "old_lp_prim": lppr,
-                        "old_lp_pct": lpp,
-                        "old_lp_sec": lps,
-                        "val": val,
-                        "reward": step_r,
-                        "has_policy": has_pol,
-                        "stream_group": f"anc:{opp_spec}",
-                    }
-                )
+                if in_open:
+                    ep_steps.append(
+                        {
+                            "p_cnt": p_cnt,
+                            "f_cnt": f_cnt,
+                            "tok": enc.tok.astype(np.float16),
+                            "coords": enc.coords.astype(np.float16),
+                            "ftgt": enc.ftgt.astype(np.int16),
+                            "legal_tgt": enc.legal_targets.astype(np.uint8),
+                            "sel_mask": enc.sel_mask.astype(np.uint8),
+                            "glob": enc.glob.astype(np.float32),
+                            "raw_ships": enc.raw_ships.astype(np.float16),
+                            "raw_x": enc.raw_x.astype(np.float16),
+                            "raw_y": enc.raw_y.astype(np.float16),
+                            "raw_p_rad": enc.raw_p_rad.astype(np.float16),
+                            "raw_p_ships": enc.raw_p_ships.astype(np.float16),
+                            "raw_p_own_sign": np.round(enc.raw_p_own_sign).astype(np.int8),
+                            "map_diag": float(enc.map_diag),
+                            "fleet_speed": float(enc.fleet_speed),
+                            "k_tgt": kt,
+                            "k_pct": kp,
+                            "k_prim": kpr,
+                            "k_sel": ksel,
+                            "old_lp_gate": lpg,
+                            "old_lp_tgt": lpt,
+                            "old_lp_prim": lppr,
+                            "old_lp_pct": lpp,
+                            "old_lp_sec": lps,
+                            "val": val,
+                            "reward": step_r,
+                            "has_policy": has_pol,
+                            "stream_group": f"anc:{opp_spec}",
+                        }
+                    )
 
         win = sim.winner()
         stats["games"] += 1
@@ -1915,18 +1948,30 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
 
         if ep_steps:
             ep_len = len(ep_steps)
+            aux_len = len(ep_own_cls)
             n_h = len(GEN8_AUX_HORIZONS)
             n_mh = len(GEN8_MARGIN_HORIZONS)
-            ep_steps[-1]["reward"] += term_r
-            gae, next_v = 0.0, 0.0
-            gae_u, next_vu = 0.0, 0.0
+            if opening_only and int(sim.tick) > ep_len:
+                rem_t = max(0, int(sim.tick) - ep_len)
+                r_tail = float(term_r) * (float(gamma) ** rem_t)
+                v_sw = float(v_swap_anchor) if v_swap_anchor is not None else r_tail
+                next_v = (1.0 - val_boot_blend) * r_tail + val_boot_blend * v_sw
+                next_vu = r_tail
+                gae = 0.0
+                gae_u = 0.0
+                add_term_last = False
+            else:
+                ep_steps[-1]["reward"] += term_r
+                gae, next_v = 0.0, 0.0
+                gae_u, next_vu = 0.0, 0.0
+                add_term_last = True
             for idx_s in range(ep_len - 1, -1, -1):
                 st = ep_steps[idx_s]
                 delta = st["reward"] + gamma * next_v - st["val"]
                 gae = delta + gamma * lam * gae
                 st["adv"] = float(gae)
-                if pbrs_coef != 0.0:
-                    r_u = term_r if idx_s == ep_len - 1 else 0.0
+                if pbrs_coef != 0.0 or (not add_term_last):
+                    r_u = term_r if (add_term_last and idx_s == ep_len - 1) else 0.0
                     delta_u = r_u + gamma * next_vu - st["val"]
                     gae_u = delta_u + gamma * lam * gae_u
                     st["ret"] = float(gae_u + st["val"])
@@ -1943,7 +1988,7 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
                 a_val = np.zeros(n_h, dtype=np.bool_)
                 for hi, dh in enumerate(GEN8_AUX_HORIZONS):
                     fi = idx_s + dh
-                    if fi < ep_len and len(ep_own_cls[fi]) == pc_s:
+                    if fi < aux_len and len(ep_own_cls[fi]) == pc_s:
                         a_own[:, hi] = ep_own_cls[fi]
                         a_prod[hi] = ep_prod_share[fi]
                         a_val[hi] = True
@@ -1951,7 +1996,7 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
                 a_mv = np.ones(n_mh, dtype=np.bool_)
                 for mi, dh in enumerate(GEN8_MARGIN_HORIZONS):
                     fi = idx_s + dh
-                    if fi < ep_len:
+                    if fi < aux_len:
                         a_mar[mi] = ep_margin[fi]
                     else:
                         a_mar[mi] = np.array([z_term, z_term], dtype=np.float32)
@@ -1984,11 +2029,13 @@ def _eval_gen8_ar_minibatch(
     *,
     k_max_open: int = GEN8_OPENING_K_MAX,
     k_max_mid: int = GEN8_MIDGAME_K_MAX,
+    temperature: float = 1.0,
 ) -> Dict[str, torch.Tensor]:
     """Differentiably replay multi-step AR actions ``(k_tgt, k_pct, k_prim, k_sel)`` on minibatch."""
     B, T, _ = h_ent.shape
     km = int(k_tgt.shape[1])
     dev = h_ent.device
+    inv_t = 1.0 / max(0.1, float(temperature))
 
     is_open = bt["glob"][:, 1] > 0.5
     seat_k_max = torch.where(
@@ -2024,6 +2071,8 @@ def _eval_gen8_ar_minibatch(
     ent_pct_sum = torch.zeros(B, dtype=torch.float32, device=dev)
     ent_sec_p_sum = torch.zeros(B, dtype=torch.float32, device=dev)
     ent_sec_f_sum = torch.zeros(B, dtype=torch.float32, device=dev)
+    sec_f_p_sum = torch.zeros((), dtype=torch.float32, device=dev)
+    sec_f_p_cnt = torch.zeros((), dtype=torch.float32, device=dev)
     logit_reg = torch.zeros((), dtype=torch.float32, device=dev)
 
     for k in range(km):
@@ -2050,8 +2099,9 @@ def _eval_gen8_ar_minibatch(
         tgt_legal_k = eff_lt[torch.arange(B, device=dev), tgt_clamped]
         acted_k = can_k & (tgt_k_col >= 0) & tgt_legal_k
 
-        g_lp = -F.binary_cross_entropy_with_logits(g_logit, acted_k.float(), reduction="none")
-        g_p = torch.sigmoid(g_logit).clamp(1e-6, 1.0 - 1e-6)
+        g_logit_s = g_logit * inv_t
+        g_lp = -F.binary_cross_entropy_with_logits(g_logit_s, acted_k.float(), reduction="none")
+        g_p = torch.sigmoid(g_logit_s).clamp(1e-6, 1.0 - 1e-6)
         g_ent = -(g_p * torch.log(g_p) + (1.0 - g_p) * torch.log(1.0 - g_p))
 
         new_lp_gate[:, k] = torch.where(can_k, g_lp, torch.zeros_like(g_lp))
@@ -2066,7 +2116,7 @@ def _eval_gen8_ar_minibatch(
         a_pos = acted_k.nonzero(as_tuple=False).squeeze(-1)
         tslot_a = tgt_k_col[a_pos]
         tgt_l_a = tgt_l_all[a_pos]
-        t_logp = F.log_softmax(tgt_l_a, dim=-1)
+        t_logp = F.log_softmax(tgt_l_a * inv_t, dim=-1)
         row_a = torch.arange(a_pos.numel(), device=dev)
         new_lp_tgt[a_pos, k] = t_logp[row_a, tslot_a]
         t_p = t_logp.exp()
@@ -2112,7 +2162,7 @@ def _eval_gen8_ar_minibatch(
         prim_l_a = prim_l_a.float()
         sec_l_a = sec_l_a.float()
 
-        pr_logp = F.log_softmax(prim_l_a, dim=-1)
+        pr_logp = F.log_softmax(prim_l_a * inv_t, dim=-1)
         new_lp_prim[a_pos, k] = torch.where(valid_a, pr_logp[row_a, prim_a], torch.zeros_like(prim_a, dtype=torch.float32))
         pr_p = pr_logp.exp()
         pr_ent = -(pr_p * torch.where(leg_a, pr_logp, torch.zeros_like(pr_logp))).sum(dim=-1)
@@ -2123,9 +2173,10 @@ def _eval_gen8_ar_minibatch(
         sec_mask = leg_a.clone()
         sec_mask[row_a, prim_a] = False
         sec_mask = sec_mask & valid_a.unsqueeze(1)
-        sec_lp_all = -F.binary_cross_entropy_with_logits(sec_l_a, sb_a.float(), reduction="none")
+        sec_l_s = sec_l_a * inv_t
+        sec_lp_all = -F.binary_cross_entropy_with_logits(sec_l_s, sb_a.float(), reduction="none")
         new_lp_sec[a_pos, k] = torch.where(sec_mask, sec_lp_all, torch.zeros_like(sec_lp_all))
-        s_p = torch.sigmoid(sec_l_a).clamp(1e-6, 1.0 - 1e-6)
+        s_p = torch.sigmoid(sec_l_s).clamp(1e-6, 1.0 - 1e-6)
         s_ent = -(s_p * torch.log(s_p) + (1.0 - s_p) * torch.log(1.0 - s_p))
 
         sm_p = sec_mask[:, :max_p]
@@ -2137,12 +2188,14 @@ def _eval_gen8_ar_minibatch(
             sec_f_mask[a_pos, k] = sm_f
             f_den = sm_f.float().sum(dim=-1).clamp_min(1.0)
             ent_sec_f_sum[a_pos] = ent_sec_f_sum[a_pos] + (s_ent[:, max_p:] * sm_f.float()).sum(dim=-1) / f_den
+            sec_f_p_sum = sec_f_p_sum + (s_p[:, max_p:] * sm_f.float()).sum()
+            sec_f_p_cnt = sec_f_p_cnt + sm_f.float().sum()
         sc_fin = torch.where(sec_mask, sec_l_a, torch.zeros_like(sec_l_a))
         logit_reg = logit_reg + F.relu(sc_fin.abs() - 12.0).pow(2).mean()
 
         # Primary+target conditioned pct head
         pct_l_a = model.decode_pct(h_cls_k[a_pos], h_ent[a_pos], tslot_a, prim_a, ex_a).float()
-        pc_logp = F.log_softmax(pct_l_a, dim=-1)
+        pc_logp = F.log_softmax(pct_l_a * inv_t, dim=-1)
         pb_a = k_pct[a_pos, k].clamp(0, GEN8_NUM_PCT_BUCKETS - 1)
         sb_eff = sb_a.clone()
         sb_eff[row_a, prim_a] = valid_a
@@ -2181,6 +2234,8 @@ def _eval_gen8_ar_minibatch(
         "ent_pct": ent_pct_sum,
         "ent_sec_p": ent_sec_p_sum,
         "ent_sec_f": ent_sec_f_sum,
+        "sec_f_p_mean": sec_f_p_sum / sec_f_p_cnt.clamp_min(1.0),
+        "sec_f_p_has": sec_f_p_cnt > 0.5,
         "logit_reg": logit_reg,
     }
 
@@ -2282,6 +2337,7 @@ def gen8_ppo_exit_update(
     sec_planet_ent_coef: float = 0.015,
     sec_fleet_ent_coef: float = 0.002,
     logit_reg_coef: float = 1.0e-4,
+    temperature: float = 1.0,
     max_grad_norm: float = 1.0,
     supervised_only: bool = False,
     rng: Optional[random.Random] = None,
@@ -2291,15 +2347,13 @@ def gen8_ppo_exit_update(
     if N == 0:
         return {}
 
-    # Per-stream advantage normalization (for PPO rows)
+    # Global zero-mean, unit-variance advantage normalization across ALL policy rows together:
+    # 1) Guarantees exact E[adv] = 0 so sparse Bernoulli heads (sec_fleet = 0, HOLD) never suffer
+    #    spurious drift toward 50% redirect spam when win-rate vs anchors/PFSP dips below 50%.
+    # 2) Preserves relative win/loss sign across live/PFSP/anchors (unlike per-opponent centering).
     adv_norm = buf.adv.astype(np.float32, copy=True)
     if not supervised_only:
         pol_m = buf.has_policy > 0
-        for g in np.unique(buf.group_id):
-            gm = pol_m & (buf.group_id == g)
-            if int(gm.sum()) >= 8:
-                vals = adv_norm[gm]
-                adv_norm[gm] = (vals - vals.mean()) / (vals.std() + 1e-6)
         if int(pol_m.sum()) >= 8:
             vals = adv_norm[pol_m]
             adv_norm[pol_m] = np.clip((vals - vals.mean()) / (vals.std() + 1e-6), -4.0, 4.0)
@@ -2359,6 +2413,7 @@ def gen8_ppo_exit_update(
                         model, h_cls, h_ent, tok8, mb,
                         mb["k_tgt"], mb["k_pct"], mb["k_prim"], mb["k_sel"],
                         max_p=max_p,
+                        temperature=1.0 if supervised_only else float(temperature),
                     )
 
                 zero = torch.zeros((), dtype=torch.float32, device=device)
@@ -2470,16 +2525,32 @@ def gen8_ppo_exit_update(
                             r_pr = torch.exp(d_pr)
                             ppo_pr = -torch.minimum(r_pr[a_rows] * adv_r[a_rows], r_pr[a_rows].clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_r[a_rows]).mean()
 
-                            sec_p = sec_m & pol_r.unsqueeze(1).unsqueeze(2)
-                            sec_rows = sec_p.any(dim=(-2, -1))
-                            if bool(sec_rows.any()):
-                                s_cnt = sec_p.float().sum(dim=(-2, -1)).clamp_min(1.0)
-                                d_s = ((ev["new_lp_sec"] - mb["old_lp_sec"]) * sec_p.float()).sum(dim=(-2, -1)) / s_cnt
-                                d_s = d_s.clamp(-10.0, 10.0)
-                                r_s = torch.exp(d_s)
-                                ppo_s = -torch.minimum(r_s[sec_rows] * adv_r[sec_rows], r_s[sec_rows].clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_r[sec_rows]).mean()
+                            # Decoupled secondary planet vs fleet PPO so large fleet counts never dilute
+                            # multi-planet attack coordination or bounce sec_fleet_bias back up.
+                            sp_p = ev["sec_p_mask"] & pol_r.unsqueeze(1).unsqueeze(2)
+                            sp_rows = sp_p.any(dim=(-2, -1))
+                            if bool(sp_rows.any()):
+                                sp_cnt = sp_p.float().sum(dim=(-2, -1)).clamp_min(1.0)
+                                d_sp = ((ev["new_lp_sec"][:, :, :max_p] - mb["old_lp_sec"][:, :, :max_p]) * sp_p.float()).sum(dim=(-2, -1)) / sp_cnt
+                                d_sp = d_sp.clamp(-10.0, 10.0)
+                                r_sp = torch.exp(d_sp)
+                                ppo_sp = -torch.minimum(r_sp[sp_rows] * adv_r[sp_rows], r_sp[sp_rows].clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_r[sp_rows]).mean()
                             else:
-                                ppo_s = zero
+                                ppo_sp = zero
+
+                            if ev["sec_f_mask"].shape[-1] > 0:
+                                sf_p = ev["sec_f_mask"] & pol_r.unsqueeze(1).unsqueeze(2)
+                                sf_rows = sf_p.any(dim=(-2, -1))
+                                if bool(sf_rows.any()):
+                                    sf_cnt = sf_p.float().sum(dim=(-2, -1)).clamp_min(1.0)
+                                    d_sf = ((ev["new_lp_sec"][:, :, max_p:] - mb["old_lp_sec"][:, :, max_p:]) * sf_p.float()).sum(dim=(-2, -1)) / sf_cnt
+                                    d_sf = d_sf.clamp(-10.0, 10.0)
+                                    r_sf = torch.exp(d_sf)
+                                    ppo_sf = -torch.minimum(r_sf[sf_rows] * adv_r[sf_rows], r_sf[sf_rows].clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_r[sf_rows]).mean()
+                                else:
+                                    ppo_sf = zero
+                            else:
+                                ppo_sf = zero
 
                             pm_p = pm & pol_r.unsqueeze(1)
                             pc_rows = pm_p.any(dim=-1)
@@ -2494,9 +2565,9 @@ def gen8_ppo_exit_update(
 
                             kl_sub = ((r_t[a_rows] - 1.0) - d_t[a_rows]).mean()
                         else:
-                            ppo_t = ppo_pr = ppo_s = ppo_pc = kl_sub = zero
+                            ppo_t = ppo_pr = ppo_sp = ppo_sf = ppo_pc = kl_sub = zero
 
-                        ppo_loss = ppo_g + 0.50 * ppo_t + 0.35 * ppo_pr + 0.30 * ppo_pc + 0.35 * ppo_s
+                        ppo_loss = ppo_g + 0.50 * ppo_t + 0.35 * ppo_pr + 0.30 * ppo_pc + 0.30 * ppo_sp + 0.15 * ppo_sf
                         mb_kl = float(0.6 * kl_g.item() + 0.4 * kl_sub.item())
 
                         # Decoupled entropy bonuses (keeps HOLD alive while crushing fleet redirect spam!)
@@ -2538,16 +2609,32 @@ def gen8_ppo_exit_update(
                             ad_e = am_e.float().sum(dim=-1).clamp_min(1.0)
                             nll_te = -(ev["new_lp_tgt"][ex_r] * am_e.float()).sum(dim=-1) / ad_e
                             nll_pre = -(ev["new_lp_prim"][ex_r] * am_e.float()).sum(dim=-1) / ad_e
-                            sd_e = sm_e.float().sum(dim=(-2, -1)).clamp_min(1.0)
-                            nll_se = -(ev["new_lp_sec"][ex_r] * sm_e.float()).sum(dim=(-2, -1)) / sd_e
+                            smp_e = ev["sec_p_mask"][ex_r]
+                            sdp_e = smp_e.float().sum(dim=(-2, -1)).clamp_min(1.0)
+                            nll_sep = -(ev["new_lp_sec"][ex_r, :, :max_p] * smp_e.float()).sum(dim=(-2, -1)) / sdp_e
+                            if ev["sec_f_mask"].shape[-1] > 0:
+                                smf_e = ev["sec_f_mask"][ex_r]
+                                sdf_e = smf_e.float().sum(dim=(-2, -1)).clamp_min(1.0)
+                                nll_sef = -(ev["new_lp_sec"][ex_r, :, max_p:] * smf_e.float()).sum(dim=(-2, -1)) / sdf_e
+                            else:
+                                nll_sef = torch.zeros_like(nll_sep)
                             nll_pce = -(ev["new_lp_pct"][ex_r] * pm_e.float()).sum(dim=-1) / pm_e.float().sum(dim=-1).clamp_min(1.0)
-                            ex_sub = ((nll_te + 0.6 * nll_pre + 0.5 * nll_pce + 0.6 * nll_se) * has_ae.float() * w_e).sum() / w_sum
+                            ex_sub = ((nll_te + 0.6 * nll_pre + 0.5 * nll_pce + 0.45 * nll_sep + 0.15 * nll_sef) * has_ae.float() * w_e).sum() / w_sum
                         else:
                             ex_sub = zero
-                        exit_loss = float(exit_pol_coef) * (ex_g + ex_sub)
+                        # Scale ExIt policy CE by minibatch fraction so small ExIt ratios never swamp PPO gradients
+                        ex_frac = ex_r.float().mean()
+                        exit_loss = float(exit_pol_coef) * ex_frac * (ex_g + ex_sub)
                         metrics["exit_rows"] += float(ex_r.sum().item())
 
                 l_reg = float(logit_reg_coef) * (ev["logit_reg"] + F.relu(wdl_logits.abs() - 12.0).pow(2).mean())
+                # Soft redirect-spam hinge guardrail: identically 0 whenever fleet redirect fire rate <= 10%;
+                # firmly pulls pathological >10% redirect spam back down without disturbing selective redirects.
+                redir_reg = (
+                    4.0 * F.relu(ev["sec_f_p_mean"] - 0.10).pow(2)
+                    if (not supervised_only) and bool(ev["sec_f_p_has"].item())
+                    else zero
+                )
                 total_loss = (
                     ppo_loss
                     + exit_loss
@@ -2556,6 +2643,7 @@ def gen8_ppo_exit_update(
                     + float(val_wdl_coef) * val_wdl
                     + aux_loss
                     + l_reg
+                    + redir_reg
                 )
 
                 if not torch.isfinite(total_loss):
@@ -2621,13 +2709,30 @@ def bootstrap_from_gen7(
     t0 = time.time()
     device = _resolve_device(device_str)
     teacher_path = Path(teacher_ckpt)
+    if "wafflenn" in str(teacher_path).lower():
+        raise RuntimeError(f"External NN teacher {teacher_path!r} is strictly forbidden in Gen 8 bootstrap.")
     if not teacher_path.is_file():
-        raise FileNotFoundError(f"Gen 7 self-play teacher checkpoint not found: {teacher_path}")
+        raise FileNotFoundError(f"Self-play teacher checkpoint not found: {teacher_path}")
 
-    g7_model, _, _, _, g7_meta = load_gen7_bundle(teacher_path, device=device)
-    g7_model.eval()
-    for p in g7_model.parameters():
-        p.requires_grad_(False)
+    teacher_is_gen8 = is_gen8_checkpoint(teacher_path)
+    if teacher_is_gen8:
+        g8_t_main, g8_t_open, g8_t_swap, g7_meta = load_gen8_full_bundle(teacher_path, device=device)
+        g8_t_main.eval()
+        for p in g8_t_main.parameters():
+            p.requires_grad_(False)
+        if g8_t_open is not None:
+            g8_t_open.eval()
+            for p in g8_t_open.parameters():
+                p.requires_grad_(False)
+        g7_model = None
+    else:
+        g7_model, _, _, _, g7_meta = load_gen7_bundle(teacher_path, device=device)
+        g7_model.eval()
+        for p in g7_model.parameters():
+            p.requires_grad_(False)
+        g8_t_main = None
+        g8_t_open = None
+        g8_t_swap = GEN8_OPENING_SWAP_T
 
     model = build_galcon_gen8_transformer(
         d_model=d_model, n_heads=n_heads, n_layers=n_layers, dim_ff=dim_ff
@@ -2678,25 +2783,43 @@ def bootstrap_from_gen7(
                 cur_t = int(obs["cur_t"])
                 rows_all = np.arange(2 * K, dtype=np.int64)
 
-                # Gen 7 teacher acts for both seats in one GPU batch
-                g7_act = _batched_gen7_act(
-                    g7_model, obs, rows_all, device, max_p,
-                    temperature=0.85, greedy=False, need_value=True,
-                )
+                if teacher_is_gen8:
+                    assert g8_t_main is not None
+                    # Use teacher's opening specialist on t < swap_t if bundled
+                    if g8_t_open is not None and bool(np.all(env.tick[active] < int(round(g8_t_swap * 4.0)))):
+                        t_net = g8_t_open
+                    else:
+                        t_net = g8_t_main
+                    g8_act = _batched_gen8_act(
+                        t_net, obs, rows_all, device, max_p,
+                        temperature=0.85, greedy=False, need_value=True,
+                    )
+                    k_tgt = g8_act["k_tgt"].copy()
+                    k_pct = g8_act["k_pct"].copy()
+                    k_prim = g8_act["k_prim"].copy()
+                    k_sel = g8_act["k_sel"].copy()
+                    exit_val = g8_act["val"].astype(np.float32, copy=True)
+                else:
+                    assert g7_model is not None
+                    # Gen 7 teacher acts for both seats in one GPU batch
+                    g7_act = _batched_gen7_act(
+                        g7_model, obs, rows_all, device, max_p,
+                        temperature=0.85, greedy=False, need_value=True,
+                    )
 
-                # Lift Gen 7 single-target actions into Gen 8 (2K, km) arrays
-                k_tgt = np.full((2 * K, km), -1, dtype=np.int32)
-                k_pct = np.full((2 * K, km), 9, dtype=np.int32)
-                k_prim = np.full((2 * K, km), -1, dtype=np.int32)
-                k_sel = np.zeros((2 * K, km, cur_t), dtype=np.uint8)
+                    # Lift Gen 7 single-target actions into Gen 8 (2K, km) arrays
+                    k_tgt = np.full((2 * K, km), -1, dtype=np.int32)
+                    k_pct = np.full((2 * K, km), 9, dtype=np.int32)
+                    k_prim = np.full((2 * K, km), -1, dtype=np.int32)
+                    k_sel = np.zeros((2 * K, km, cur_t), dtype=np.uint8)
 
-                acted = g7_act["tgt_slot"] >= 0
-                k_tgt[acted, 0] = g7_act["tgt_slot"][acted]
-                k_pct[acted, 0] = g7_act["pct_bucket"][acted]
-                k_prim[acted, 0] = g7_act["prim_idx"][acted]
-                k_sel[acted, 0] = g7_act["sel_bits"][acted]
+                    acted = g7_act["tgt_slot"] >= 0
+                    k_tgt[acted, 0] = g7_act["tgt_slot"][acted]
+                    k_pct[acted, 0] = g7_act["pct_bucket"][acted]
+                    k_prim[acted, 0] = g7_act["prim_idx"][acted]
+                    k_sel[acted, 0] = g7_act["sel_bits"][acted]
 
-                exit_val = g7_act["val"].astype(np.float32, copy=True)
+                    exit_val = g7_act["val"].astype(np.float32, copy=True)
                 has_ev = np.zeros(2 * K, dtype=np.uint8)
 
                 # Upgrade opening ticks (t in {0, 1, 2, 4, 6, 8, 12, 16, 24, 32}) with exact C++ lookahead
@@ -2798,16 +2921,29 @@ def bootstrap_from_gen7(
                     if lv.size > 0:
                         nb = device.type == "cuda"
                         with torch.inference_mode(), _amp_ctx(device):
-                            lh_c, lh_e = g7_model.encode(
-                                torch.from_numpy(la["tok"][lv]).to(device, non_blocking=nb),
-                                torch.from_numpy(la["coords"][lv]).to(device, non_blocking=nb),
-                                torch.from_numpy(la["ftgt"][lv].astype(np.int64)).to(device, non_blocking=nb),
-                                torch.from_numpy(la["glob"][lv]).to(device, non_blocking=nb),
-                                torch.from_numpy(la["tok_mask"][lv]).to(device, non_blocking=nb),
-                            )
-                            v_g7 = g7_model.decode_value_only(
-                                lh_c, lh_e, torch.from_numpy(la["tok_mask"][lv]).to(device, non_blocking=nb)
-                            ).float().cpu().numpy()
+                            if teacher_is_gen8:
+                                assert g8_t_main is not None
+                                l_bt = _obs_slice_to_tensors(la, lv, device)
+                                ltok8, lglob8, lpair = augment_gen8_batch(
+                                    l_bt["tok"], l_bt["coords"], l_bt["ftgt"], l_bt["glob"],
+                                    l_bt["tok_mask"], l_bt["planet_mask"], l_bt["raw_ships"],
+                                    l_bt["raw_x"], l_bt["raw_y"], l_bt["raw_p_rad"], l_bt["raw_p_ships"],
+                                    l_bt["raw_p_own_sign"], l_bt["map_diag"], l_bt["fleet_speed"],
+                                )
+                                lh_c, lh_e = g8_t_main.encode(ltok8, lpair, lglob8, l_bt["tok_mask"])
+                                v_g7 = g8_t_main.decode_value_only(lh_c, lh_e, l_bt["tok_mask"]).float().cpu().numpy()
+                            else:
+                                assert g7_model is not None
+                                lh_c, lh_e = g7_model.encode(
+                                    torch.from_numpy(la["tok"][lv]).to(device, non_blocking=nb),
+                                    torch.from_numpy(la["coords"][lv]).to(device, non_blocking=nb),
+                                    torch.from_numpy(la["ftgt"][lv].astype(np.int64)).to(device, non_blocking=nb),
+                                    torch.from_numpy(la["glob"][lv]).to(device, non_blocking=nb),
+                                    torch.from_numpy(la["tok_mask"][lv]).to(device, non_blocking=nb),
+                                )
+                                v_g7 = g7_model.decode_value_only(
+                                    lh_c, lh_e, torch.from_numpy(la["tok_mask"][lv]).to(device, non_blocking=nb)
+                                ).float().cpu().numpy()
                         sc[lv] = 0.72 * v_g7 + 0.28 * la["heur"][lv]
 
                     qm = sc.reshape(E, C)
@@ -3594,6 +3730,7 @@ def train_selfplay_gen8(
                     sec_planet_ent_coef=float(sec_planet_ent_coef),
                     sec_fleet_ent_coef=float(sec_fleet_ent_coef),
                     logit_reg_coef=float(logit_reg_coef),
+                    temperature=float(temperature),
                     rng=rng,
                 )
 
@@ -3708,6 +3845,676 @@ def train_selfplay_gen8(
 
 
 # ---------------------------------------------------------------------------
+# Stage 2: Dedicated t < 10s Opening Specialist Trainer (Freezes Main Net!)
+# ---------------------------------------------------------------------------
+
+
+def train_opening_gen8(
+    *,
+    main_ckpt: str | Path,
+    save_path: str | Path,
+    init_ckpt: Optional[str | Path] = None,
+    state_path: Optional[str | Path] = None,
+    pool_dir: Optional[str | Path] = None,
+    tb_logdir: Optional[str | Path] = None,
+    opening_swap_t: float = GEN8_OPENING_SWAP_T,
+    val_boot_blend: float = 0.30,
+    iters: int = 40,
+    n_envs: int = 160,
+    max_ticks: int = 240,
+    s16_frac: float = 0.25,
+    live_frac: float = 0.55,
+    anchor_episodes: int = 16,
+    anchor_every: int = 2,
+    anchor_workers: int = 6,
+    include_own_anchors: bool = True,
+    ppo_epochs: int = 3,
+    batch_size: int = 1024,
+    lr: float = 6.0e-5,
+    lr_end: float = 1.0e-5,
+    total_iters_sched: int = 400,
+    clip_eps: float = 0.20,
+    target_kl: float = 0.035,
+    gamma: float = 0.995,
+    lam: float = 0.95,
+    pbrs_coef: float = 0.05,
+    speed_bonus: float = 0.08,
+    val_mse_coef: float = 0.45,
+    val_wdl_coef: float = 0.35,
+    aux_own_coef: float = 0.15,
+    aux_prod_coef: float = 0.10,
+    aux_margin_coef: float = 0.15,
+    aux_warmup_iters: int = 3,
+    gate_ent_coef: float = 0.004,
+    tgt_ent_coef: float = 0.0004,
+    prim_ent_coef: float = 0.0005,
+    pct_ent_coef: float = 0.0005,
+    sec_planet_ent_coef: float = 0.005,
+    sec_fleet_ent_coef: float = 0.0002,
+    logit_reg_coef: float = 1.0e-4,
+    temperature: float = 1.0,
+    snap_every: int = 20,
+    max_pool: int = 24,
+    cpp_threads: int = 8,
+    arena_root: Path = DEFAULT_ARENA_ROOT,
+    seed: int = 82001,
+    device_str: str = "auto",
+) -> Dict[str, Any]:
+    """Train a dedicated ``t < opening_swap_t`` Opening Specialist against frozen ``main_model``.
+
+    Every full game is played out to completion with frozen ``main_model`` after ``t = opening_swap_t``,
+    while 100% of PPO/WDL/KataGo-foresight gradient updates focus strictly on ticks ``0..swap_tick-1``
+    of ``opening_model``, saving a bundled ``galcon_gen8_v2`` dual-net checkpoint.
+    """
+    t_start = time.time()
+    device = _resolve_device(device_str)
+    main_p = Path(main_ckpt)
+    if not main_p.is_file():
+        raise FileNotFoundError(f"Main Gen 8 checkpoint not found: {main_p}")
+
+    save_p = Path(save_path)
+    save_p.parent.mkdir(parents=True, exist_ok=True)
+    st_p = Path(state_path) if state_path is not None else save_p.with_name(f"{save_p.stem}_opening_state.pt")
+    p_dir = Path(pool_dir) if pool_dir is not None else save_p.parent / "gen8_opening_pool"
+
+    main_model, bundled_open, bundled_swap, main_meta = load_gen8_full_bundle(main_p, device=device)
+    main_model.eval()
+    for p in main_model.parameters():
+        p.requires_grad_(False)
+
+    pool = Gen8LeaguePool(p_dir, max_snaps=max_pool)
+    start_iter = 0
+    total_games = 0
+    total_transitions = 0
+    loaded_aux = False
+
+    if st_p.is_file():
+        st_blob = torch.load(str(st_p), map_location="cpu", weights_only=False)
+        ocfg = {k: v for k, v in dict(st_blob["model_config"]).items() if k != "model_class"}
+        opening_model = GalconGen8Transformer(**ocfg).to(device)
+        loaded_aux = load_gen8_state_dict(opening_model, st_blob["model_state_dict"])
+        optimizer = torch.optim.AdamW(opening_model.parameters(), lr=float(lr), weight_decay=1e-4)
+        if "optimizer_state_dict" in st_blob:
+            try:
+                optimizer.load_state_dict(st_blob["optimizer_state_dict"])
+            except Exception:
+                pass
+        if "league_pool" in st_blob:
+            pool.load_state_dict(st_blob["league_pool"])
+        start_iter = int(st_blob.get("iter", 0))
+        total_games = int(st_blob.get("total_games", 0))
+        total_transitions = int(st_blob.get("total_transitions", 0))
+        print(
+            f"[gen8 opening] Resumed {st_p.name} @ iter={start_iter} games={total_games:,} {pool.summary_str()}",
+            flush=True,
+        )
+    elif init_ckpt is not None and Path(init_ckpt).is_file():
+        im, io, _, _ = load_gen8_full_bundle(init_ckpt, device=device)
+        opening_model = (io if io is not None else im).to(device)
+        for p in opening_model.parameters():
+            p.requires_grad_(True)
+        optimizer = torch.optim.AdamW(opening_model.parameters(), lr=float(lr), weight_decay=1e-4)
+        print(f"[gen8 opening] Warm-started opening net from {Path(init_ckpt).name} on {device}", flush=True)
+    elif bundled_open is not None:
+        opening_model = bundled_open.to(device)
+        for p in opening_model.parameters():
+            p.requires_grad_(True)
+        optimizer = torch.optim.AdamW(opening_model.parameters(), lr=float(lr), weight_decay=1e-4)
+        print(f"[gen8 opening] Warm-started opening net from bundled opening in {main_p.name}", flush=True)
+    else:
+        opening_model = copy.deepcopy(main_model).to(device)
+        for p in opening_model.parameters():
+            p.requires_grad_(True)
+        optimizer = torch.optim.AdamW(opening_model.parameters(), lr=float(lr), weight_decay=1e-4)
+        print(f"[gen8 opening] Cloned main_model ({main_p.name}) as Stage 2 opening specialist on {device}", flush=True)
+
+    if not pool.entries:
+        pool.add_snapshot(opening_model, step=start_iter, tag="seed_main", pinned=True)
+
+    anchors = _resolve_gen8_anchors(arena_root=arena_root, include_own_models=include_own_anchors)
+    tb_writer = None
+    if tb_logdir is not None:
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+
+            Path(tb_logdir).mkdir(parents=True, exist_ok=True)
+            tb_writer = SummaryWriter(log_dir=str(tb_logdir))
+        except Exception:
+            tb_writer = None
+
+    rng = random.Random(int(seed) + start_iter * 997)
+    max_p = GEN8_MAX_PLANETS
+    km = GEN8_MAX_SUBORDERS
+    n_h = len(GEN8_AUX_HORIZONS)
+    n_mh = len(GEN8_MARGIN_HORIZONS)
+    n_env_eff = max(2, int(n_envs))
+    swap_tick = max(1, int(round(float(opening_swap_t) * 4.0)))
+    max_aux_h = max(max(GEN8_AUX_HORIZONS), max(GEN8_MARGIN_HORIZONS))
+    end_iter = start_iter + max(1, int(iters))
+    main_cpu_sd = {k: v.detach().cpu() for k, v in main_model.state_dict().items()}
+
+    anchor_exec: Optional[ProcessPoolExecutor] = None
+    if anchors and anchor_episodes > 0 and anchor_workers > 0:
+        anchor_exec = ProcessPoolExecutor(
+            max_workers=max(1, int(anchor_workers)),
+            mp_context=_mp_context_for_workers(),
+        )
+
+    last_iter_summary: Dict[str, Any] = {}
+    try:
+        with Gen8VecEnv(n_env_eff, max_p=max_p, max_f=GEN8_MAX_FLEETS, n_threads=cpp_threads) as env:
+            for it in range(start_iter, end_iter):
+                it_t0 = time.time()
+                prog = min(1.0, float(it) / max(1.0, float(total_iters_sched)))
+                cur_lr = float(lr_end) + 0.5 * (float(lr) - float(lr_end)) * (1.0 + math.cos(math.pi * prog))
+                for pg in optimizer.param_groups:
+                    pg["lr"] = cur_lr
+
+                n_live = max(1, int(round(n_env_eff * float(live_frac))))
+                if not pool.entries:
+                    n_live = n_env_eff
+                n_pfsp = n_env_eff - n_live
+                env_opp_snap: List[Optional[Dict[str, Any]]] = [None] * n_env_eff
+                env_learner_seat = np.ones(n_env_eff, dtype=np.int32)
+                if n_pfsp > 0:
+                    snaps = pool.sample_opponents(min(4, len(pool.entries)), rng)
+                    for e in range(n_live, n_env_eff):
+                        env_opp_snap[e] = snaps[(e - n_live) % len(snaps)]
+                        env_learner_seat[e] = 1 if (e % 2 == 0) else 2
+
+                anchor_futs = []
+                if anchor_exec is not None and (it % max(1, int(anchor_every)) == 0):
+                    anc_eps: List[Dict[str, Any]] = []
+                    for a_i in range(int(anchor_episodes)):
+                        is_s16 = rng.random() < float(s16_frac)
+                        sp = make_env_spec(rng.randint(1, 2_000_000_000), is_s16=is_s16, allow_redirect=True, max_ticks=int(max_ticks))
+                        anc_eps.append(
+                            {
+                                "opp_spec": anchors[rng.randrange(len(anchors))],
+                                "seat": 1 if (a_i % 2 == 0) else 2,
+                                "seed": sp.seed,
+                                "num_planets": sp.num_planets,
+                                "width": sp.width,
+                                "height": sp.height,
+                                "max_ticks": sp.max_ticks,
+                                "allow_redirect": sp.allow_redirect,
+                            }
+                        )
+                    open_cpu_sd = {k: v.detach().cpu() for k, v in opening_model.state_dict().items()}
+                    for ch in _pack_anchor_chunks(anc_eps, int(anchor_workers)):
+                        anchor_futs.append(
+                            anchor_exec.submit(
+                                _anchor_worker_gen8,
+                                {
+                                    "model_config": dict(opening_model.config),
+                                    "state_dict": open_cpu_sd,
+                                    "main_model_config": dict(main_model.config),
+                                    "main_state_dict": main_cpu_sd,
+                                    "opening_only": True,
+                                    "opening_swap_t": float(opening_swap_t),
+                                    "val_boot_blend": float(val_boot_blend),
+                                    "episodes": ch,
+                                    "temperature": float(temperature),
+                                    "gamma": float(gamma),
+                                    "lam": float(lam),
+                                    "pbrs_coef": float(pbrs_coef),
+                                    "speed_bonus": float(speed_bonus),
+                                    "arena_root": str(arena_root),
+                                },
+                            )
+                        )
+
+                specs = [
+                    make_env_spec(
+                        rng.randint(1, 2_000_000_000),
+                        is_s16=(rng.random() < float(s16_frac)),
+                        allow_redirect=True,
+                        max_ticks=int(max_ticks),
+                    )
+                    for _ in range(n_env_eff)
+                ]
+                env.reset_all(specs)
+                phi_prev_p1 = np.array([
+                    _pbrs_opening_weight(0) * float(env.phi_p1[e]) if pbrs_coef != 0.0 else 0.0
+                    for e in range(n_env_eff)
+                ], dtype=np.float64)
+
+                is_learner = np.zeros((n_env_eff, 2), dtype=np.bool_)
+                is_learner[:n_live, :] = True
+                for e in range(n_live, n_env_eff):
+                    is_learner[e, int(env_learner_seat[e]) - 1] = True
+
+                ep_steps: List[List[Dict[str, Any]]] = [[] for _ in range(2 * n_env_eff)]
+                ep_own: List[List[np.ndarray]] = [[] for _ in range(2 * n_env_eff)]
+                ep_ps: List[List[float]] = [[] for _ in range(2 * n_env_eff)]
+                ep_mar: List[List[np.ndarray]] = [[] for _ in range(2 * n_env_eff)]
+                v_swap = np.zeros((n_env_eff, 2), dtype=np.float32)
+                has_v_swap = np.zeros((n_env_eff, 2), dtype=np.bool_)
+
+                roll_holds = 0
+                roll_k2 = 0
+                roll_ticks = 0
+                roll_sends = 0
+                roll_redirs = 0
+                roll_gate0_sum = 0.0
+
+                opening_model.eval()
+                active = np.arange(n_env_eff, dtype=np.int64)
+
+                while active.size > 0:
+                    obs = env.extract_both_seats(trim_fleets=True, active_indices=active)
+                    K = int(active.size)
+                    cur_t = int(obs["cur_t"])
+                    # All envs reset together -> lockstep identical tick across all surviving envs!
+                    cur_tick = int(env.tick[active[0]])
+
+                    all_tgt = np.full((2 * K, km), -1, dtype=np.int32)
+                    all_pct = np.full((2 * K, km), 9, dtype=np.int32)
+                    all_prim = np.full((2 * K, km), -1, dtype=np.int32)
+                    all_sel = np.zeros((2 * K, km, cur_t), dtype=np.uint8)
+
+                    if cur_tick < swap_tick:
+                        learner_rows_l: List[int] = []
+                        opp_groups: Dict[int, Tuple[Dict[str, Any], List[int]]] = {}
+                        for pos, e_raw in enumerate(active):
+                            e = int(e_raw)
+                            for s_i in (0, 1):
+                                r = pos + s_i * K
+                                if is_learner[e, s_i]:
+                                    learner_rows_l.append(r)
+                                else:
+                                    snap = env_opp_snap[e]
+                                    assert snap is not None
+                                    sid = int(snap["id"])
+                                    if sid not in opp_groups:
+                                        opp_groups[sid] = (snap, [])
+                                    opp_groups[sid][1].append(r)
+
+                        learner_rows = np.asarray(learner_rows_l, dtype=np.int64)
+                        pol_out = _batched_gen8_act(
+                            opening_model, obs, learner_rows, device, max_p,
+                            temperature=float(temperature), greedy=False, need_value=True,
+                        )
+                        if learner_rows.size > 0:
+                            all_tgt[learner_rows] = pol_out["k_tgt"]
+                            all_pct[learner_rows] = pol_out["k_pct"]
+                            all_prim[learner_rows] = pol_out["k_prim"]
+                            all_sel[learner_rows] = pol_out["k_sel"]
+
+                        for _sid, (snap, o_rows_l) in opp_groups.items():
+                            o_rows = np.asarray(o_rows_l, dtype=np.int64)
+                            opp_m = pool.get_model(snap, device)
+                            opp_out = _batched_gen8_act(
+                                opp_m, obs, o_rows, device, max_p,
+                                temperature=0.85, greedy=False, need_value=False,
+                            )
+                            all_tgt[o_rows] = opp_out["k_tgt"]
+                            all_pct[o_rows] = opp_out["k_pct"]
+                            all_prim[o_rows] = opp_out["k_prim"]
+                            all_sel[o_rows] = opp_out["k_sel"]
+                    else:
+                        # Frozen main_model plays out t >= opening_swap_t for ALL seats in one fast GPU batch!
+                        rows_all = np.arange(2 * K, dtype=np.int64)
+                        need_v_sw = (cur_tick == swap_tick)
+                        main_out = _batched_gen8_act(
+                            main_model, obs, rows_all, device, max_p,
+                            temperature=0.85, greedy=False, need_value=need_v_sw,
+                        )
+                        all_tgt[:] = main_out["k_tgt"]
+                        all_pct[:] = main_out["k_pct"]
+                        all_prim[:] = main_out["k_prim"]
+                        all_sel[:] = main_out["k_sel"]
+                        if need_v_sw:
+                            for pos, e_raw in enumerate(active):
+                                e = int(e_raw)
+                                v_swap[e, 0] = float(main_out["val"][pos])
+                                v_swap[e, 1] = float(main_out["val"][pos + K])
+                                has_v_swap[e, :] = True
+                        learner_rows = np.zeros(0, dtype=np.int64)
+                        pol_out = {}
+
+                    step_res = env.step_both_seats_multi(
+                        all_tgt[:K], all_pct[:K], all_sel[:K], obs["f_ids"][:K], obs["f_cnts"][:K],
+                        all_tgt[K:], all_pct[K:], all_sel[K:], obs["f_ids"][K:], obs["f_cnts"][K:],
+                        active_indices=active,
+                    )
+
+                    # Record lightweight foresight arrays across t=0..swap_tick+max_aux_h
+                    if cur_tick < swap_tick + max_aux_h:
+                        for pos, e_raw in enumerate(active):
+                            e = int(e_raw)
+                            for s_i in (0, 1):
+                                if not is_learner[e, s_i]:
+                                    continue
+                                r = pos + s_i * K
+                                acc_idx = e + s_i * n_env_eff
+                                pc = int(obs["p_cnts"][r])
+                                t_row = obs["tok"][r]
+                                own_c = np.where(t_row[:pc, 2] > 0.5, 0, np.where(t_row[:pc, 3] > 0.5, 1, 2)).astype(np.int8)
+                                ep_own[acc_idx].append(own_c)
+                                ep_ps[acc_idx].append(float(obs["glob"][r, 10]))
+                                ep_mar[acc_idx].append(_margin_from_glob(obs["glob"][r]))
+
+                    if cur_tick < swap_tick:
+                        step_r_p1 = np.zeros(K, dtype=np.float64)
+                        if pbrs_coef != 0.0:
+                            for pos, e_raw in enumerate(active):
+                                e = int(e_raw)
+                                w_next = 0.0 if step_res["done"][pos] else _pbrs_opening_weight(int(step_res["tick"][pos]))
+                                phi_next = w_next * float(step_res["phi_p1"][pos]) if w_next > 0.0 else 0.0
+                                step_r_p1[pos] = float(pbrs_coef) * (float(gamma) * phi_next - phi_prev_p1[e])
+                                phi_prev_p1[e] = phi_next
+
+                        for li, r in enumerate(learner_rows):
+                            pos = int(r % K)
+                            s_i = 0 if r < K else 1
+                            e = int(active[pos])
+                            acc_idx = e + s_i * n_env_eff
+                            pc = int(obs["p_cnts"][r])
+                            fc = int(obs["f_cnts"][r])
+
+                            roll_gate0_sum += float(pol_out["gate0_prob"][li])
+                            roll_ticks += 1
+                            if int(all_tgt[r, 0]) < 0:
+                                roll_holds += 1
+                            if km >= 2 and int(all_tgt[r, 1]) >= 0:
+                                roll_k2 += 1
+                            if s_i == 0:
+                                roll_sends += int(step_res["sends_p1"][pos])
+                                roll_redirs += int(step_res["redirs_p1"][pos])
+                            else:
+                                roll_sends += int(step_res["sends_p2"][pos])
+                                roll_redirs += int(step_res["redirs_p2"][pos])
+
+                            t_row = obs["tok"][r]
+                            p_sl = slice(0, pc)
+                            f_sl = slice(max_p, max_p + fc)
+                            tok_c = np.concatenate([t_row[p_sl], t_row[f_sl]], axis=0).astype(np.float16) if fc > 0 else t_row[p_sl].astype(np.float16)
+                            coo_c = np.concatenate([obs["coords"][r, p_sl], obs["coords"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["coords"][r, p_sl].astype(np.float16)
+                            ft_c = np.concatenate([obs["ftgt"][r, p_sl], obs["ftgt"][r, f_sl]], axis=0).astype(np.int16) if fc > 0 else obs["ftgt"][r, p_sl].astype(np.int16)
+                            sm_c = np.concatenate([obs["sel_mask"][r, p_sl], obs["sel_mask"][r, f_sl]], axis=0).astype(np.uint8) if fc > 0 else obs["sel_mask"][r, p_sl].astype(np.uint8)
+                            rsh_c = np.concatenate([obs["raw_ships"][r, p_sl], obs["raw_ships"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["raw_ships"][r, p_sl].astype(np.float16)
+                            rx_c = np.concatenate([obs["raw_x"][r, p_sl], obs["raw_x"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["raw_x"][r, p_sl].astype(np.float16)
+                            ry_c = np.concatenate([obs["raw_y"][r, p_sl], obs["raw_y"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["raw_y"][r, p_sl].astype(np.float16)
+                            ks_c = np.concatenate([all_sel[r, :, p_sl], all_sel[r, :, f_sl]], axis=1).astype(np.uint8) if fc > 0 else all_sel[r, :, p_sl].astype(np.uint8)
+                            lps_c = np.concatenate([pol_out["lp_sec"][li, :, p_sl], pol_out["lp_sec"][li, :, f_sl]], axis=1).astype(np.float16) if fc > 0 else pol_out["lp_sec"][li, :, p_sl].astype(np.float16)
+                            kpr_c = all_prim[r].astype(np.int16, copy=True)
+                            if max_p > pc:
+                                fm = kpr_c >= max_p
+                                kpr_c[fm] -= (max_p - pc)
+
+                            sr_val = float(step_r_p1[pos]) if s_i == 0 else float(-step_r_p1[pos])
+                            sg = "live" if e < n_live else f"pfsp:{int(env_opp_snap[e]['id'])}"
+                            ep_steps[acc_idx].append(
+                                {
+                                    "p_cnt": pc,
+                                    "f_cnt": fc,
+                                    "tok": tok_c,
+                                    "coords": coo_c,
+                                    "ftgt": ft_c,
+                                    "legal_tgt": obs["legal_tgt"][r, :pc].astype(np.uint8),
+                                    "sel_mask": sm_c,
+                                    "glob": obs["glob"][r].astype(np.float32),
+                                    "raw_ships": rsh_c,
+                                    "raw_x": rx_c,
+                                    "raw_y": ry_c,
+                                    "raw_p_rad": obs["raw_p_rad"][r, :pc].astype(np.float16),
+                                    "raw_p_ships": obs["raw_p_ships"][r, :pc].astype(np.float16),
+                                    "raw_p_own_sign": np.round(obs["raw_p_own_sign"][r, :pc]).astype(np.int8),
+                                    "map_diag": float(obs["map_diag"][r]),
+                                    "fleet_speed": float(obs["fleet_speed"][r]),
+                                    "k_tgt": all_tgt[r].astype(np.int16),
+                                    "k_pct": all_pct[r].astype(np.int8),
+                                    "k_prim": kpr_c,
+                                    "k_sel": ks_c,
+                                    "old_lp_gate": pol_out["lp_gate"][li].astype(np.float32),
+                                    "old_lp_tgt": pol_out["lp_tgt"][li].astype(np.float32),
+                                    "old_lp_prim": pol_out["lp_prim"][li].astype(np.float32),
+                                    "old_lp_pct": pol_out["lp_pct"][li].astype(np.float32),
+                                    "old_lp_sec": lps_c,
+                                    "val": float(pol_out["val"][li]),
+                                    "reward": sr_val,
+                                    "has_policy": int(pol_out["has_policy"][li]),
+                                    "has_exit": 0,
+                                    "exit_weight": 0.0,
+                                    "has_exit_val": 0,
+                                    "exit_val": 0.0,
+                                    "stream_group": sg,
+                                }
+                            )
+
+                    active = active[step_res["done"] == 0]
+
+                # Finalize opening-only GAE with exact full-game outcome + t=10s V_main boundary bootstrap
+                pfsp_wdl: Dict[int, List[int]] = {}
+                all_vec_steps: List[Dict[str, Any]] = []
+                for e in range(n_env_eff):
+                    w = int(env.winner[e])
+                    t_end = int(env.tick[e])
+                    sp_fac = float(speed_bonus) * max(0.0, 1.0 - float(t_end) / max(1.0, float(specs[e].max_ticks)))
+                    for s_i, pl in ((0, 1), (1, 2)):
+                        if not is_learner[e, s_i]:
+                            continue
+                        acc_idx = e + s_i * n_env_eff
+                        recs = ep_steps[acc_idx]
+                        ep_len = len(recs)
+                        aux_len = len(ep_own[acc_idx])
+                        if ep_len == 0:
+                            continue
+                        if w == pl:
+                            term_r, wdl_t, z_term = 1.0 + sp_fac, 2, 1.0
+                            pf_idx = 0
+                        elif w == 0:
+                            term_r, wdl_t, z_term = 0.0, 1, 0.0
+                            pf_idx = 1
+                        else:
+                            term_r, wdl_t, z_term = -1.0 - sp_fac, 0, -1.0
+                            pf_idx = 2
+                        if e >= n_live and env_opp_snap[e] is not None:
+                            sid = int(env_opp_snap[e]["id"])
+                            pfsp_wdl.setdefault(sid, [0, 0, 0])[pf_idx] += 1
+
+                        if t_end > ep_len:
+                            rem_t = max(0, t_end - ep_len)
+                            r_tail = float(term_r) * (float(gamma) ** rem_t)
+                            v_sw = float(v_swap[e, s_i]) if has_v_swap[e, s_i] else r_tail
+                            next_v = (1.0 - float(val_boot_blend)) * r_tail + float(val_boot_blend) * v_sw
+                            next_vu = r_tail
+                            gae = 0.0
+                            gae_u = 0.0
+                            add_term_last = False
+                        else:
+                            recs[-1]["reward"] += term_r
+                            gae, next_v = 0.0, 0.0
+                            gae_u, next_vu = 0.0, 0.0
+                            add_term_last = True
+
+                        for idx_s in range(ep_len - 1, -1, -1):
+                            st = recs[idx_s]
+                            delta = st["reward"] + float(gamma) * next_v - st["val"]
+                            gae = delta + float(gamma) * float(lam) * gae
+                            st["adv"] = float(gae)
+                            if pbrs_coef != 0.0 or (not add_term_last):
+                                r_u = term_r if (add_term_last and idx_s == ep_len - 1) else 0.0
+                                delta_u = r_u + float(gamma) * next_vu - st["val"]
+                                gae_u = delta_u + float(gamma) * float(lam) * gae_u
+                                st["ret"] = float(gae_u + st["val"])
+                                next_vu = st["val"]
+                            else:
+                                st["ret"] = float(gae + st["val"])
+                            st["wdl"] = wdl_t
+                            st["has_wdl"] = 1
+                            next_v = st["val"]
+
+                            pc_s = int(st["p_cnt"])
+                            a_own = np.full((pc_s, n_h), -1, dtype=np.int8)
+                            a_prod = np.zeros(n_h, dtype=np.float32)
+                            a_val = np.zeros(n_h, dtype=np.bool_)
+                            for hi, dh in enumerate(GEN8_AUX_HORIZONS):
+                                fi = idx_s + dh
+                                if fi < aux_len and len(ep_own[acc_idx][fi]) == pc_s:
+                                    a_own[:, hi] = ep_own[acc_idx][fi]
+                                    a_prod[hi] = ep_ps[acc_idx][fi]
+                                    a_val[hi] = True
+                            a_mar = np.zeros((n_mh, 2), dtype=np.float32)
+                            a_mv = np.ones(n_mh, dtype=np.bool_)
+                            for mi, dh in enumerate(GEN8_MARGIN_HORIZONS):
+                                fi = idx_s + dh
+                                a_mar[mi] = ep_mar[acc_idx][fi] if fi < aux_len else np.array([z_term, z_term], dtype=np.float32)
+                            st["aux_own"] = a_own
+                            st["aux_prod"] = a_prod
+                            st["aux_valid"] = a_val
+                            st["aux_margin"] = a_mar
+                            st["aux_margin_valid"] = a_mv
+                        all_vec_steps.extend(recs)
+
+                for sid, (w_c, d_c, l_c) in pfsp_wdl.items():
+                    pool.update_wr(sid, w_c, d_c, l_c)
+
+                anc_steps: List[Dict[str, Any]] = []
+                anc_games = 0
+                anc_w = anc_d = anc_l = 0
+                for fut in as_completed(anchor_futs):
+                    tr_c, st_c = fut.result()
+                    anc_steps.extend(tr_c)
+                    anc_games += int(st_c["games"])
+                    anc_w += int(st_c["wins"])
+                    anc_d += int(st_c["draws"])
+                    anc_l += int(st_c["losses"])
+
+                bufs: List[Gen8TensorBuffer] = []
+                vec_buf = _pack_episode_steps_to_buffer(all_vec_steps, max_p=max_p, k_max=km)
+                if vec_buf is not None:
+                    bufs.append(vec_buf)
+                anc_buf = _pack_episode_steps_to_buffer(anc_steps, max_p=max_p, k_max=km)
+                if anc_buf is not None:
+                    bufs.append(anc_buf)
+                if not bufs:
+                    continue
+                full_buf = Gen8TensorBuffer.concat(bufs)
+
+                detach_aux = (not loaded_aux) and ((it - start_iter) < int(aux_warmup_iters))
+                upd = gen8_ppo_exit_update(
+                    opening_model, optimizer, full_buf, device,
+                    epochs=int(ppo_epochs),
+                    batch_size=int(batch_size),
+                    clip_eps=float(clip_eps),
+                    target_kl=float(target_kl),
+                    exit_pol_coef=0.0,
+                    val_mse_coef=float(val_mse_coef),
+                    val_wdl_coef=float(val_wdl_coef),
+                    exit_val_blend=0.0,
+                    aux_own_coef=float(aux_own_coef),
+                    aux_prod_coef=float(aux_prod_coef),
+                    aux_margin_coef=float(aux_margin_coef),
+                    aux_detach_trunk=detach_aux,
+                    gate_ent_coef=float(gate_ent_coef),
+                    tgt_ent_coef=float(tgt_ent_coef),
+                    prim_ent_coef=float(prim_ent_coef),
+                    pct_ent_coef=float(pct_ent_coef),
+                    sec_planet_ent_coef=float(sec_planet_ent_coef),
+                    sec_fleet_ent_coef=float(sec_fleet_ent_coef),
+                    logit_reg_coef=float(logit_reg_coef),
+                    temperature=float(temperature),
+                    rng=rng,
+                )
+
+                total_games += n_env_eff + anc_games
+                total_transitions += len(full_buf)
+                if snap_every > 0 and ((it + 1) % int(snap_every) == 0):
+                    pool.add_snapshot(opening_model, step=it + 1, tag=f"op_i{it+1}")
+
+                hold_pct = 100.0 * roll_holds / max(1, roll_ticks)
+                k2_pct = 100.0 * roll_k2 / max(1, roll_ticks)
+                s_pt = roll_sends / max(1, roll_ticks)
+                r_pt = roll_redirs / max(1, roll_ticks)
+                ph_open = 100.0 * (1.0 - roll_gate0_sum / max(1, roll_ticks))
+                dt_it = time.time() - it_t0
+                anc_str = f" anc={anc_w}-{anc_d}-{anc_l}" if anc_games > 0 else ""
+                print(
+                    f"[gen8 open it={it+1:04d}] g={total_games:,} tr={len(full_buf):,} lr={cur_lr:.2e} "
+                    f"loss={upd.get('loss',0):.3f} ppo={upd.get('ppo_loss',0):.3f} wdl={upd.get('val_wdl',0):.3f} "
+                    f"mse={upd.get('val_mse',0):.3f} kl={upd.get('approx_kl',0):.4f} "
+                    f"hold={hold_pct:.1f}% (P0={ph_open:.0f}%) k2={k2_pct:.1f}% s/r={s_pt:.2f}/{r_pt:.2f} "
+                    f"{pool.summary_str()}{anc_str} ({dt_it:.1f}s)",
+                    flush=True,
+                )
+                if tb_writer is not None:
+                    tb_writer.add_scalar("opening/loss", upd.get("loss", 0.0), total_games)
+                    tb_writer.add_scalar("opening/ppo_loss", upd.get("ppo_loss", 0.0), total_games)
+                    tb_writer.add_scalar("opening/val_wdl", upd.get("val_wdl", 0.0), total_games)
+                    tb_writer.add_scalar("opening/approx_kl", upd.get("approx_kl", 0.0), total_games)
+                    tb_writer.add_scalar("opening/hold_pct", hold_pct, total_games)
+                    tb_writer.add_scalar("opening/k2_pct", k2_pct, total_games)
+                    if anc_games > 0:
+                        tb_writer.add_scalar("opening/anc_wr", (anc_w + 0.5 * anc_d) / anc_games, total_games)
+
+                last_iter_summary = {
+                    "iter": it + 1,
+                    "total_games": total_games,
+                    "total_transitions": total_transitions,
+                    "hold_pct": round(hold_pct, 2),
+                    "k2_pct": round(k2_pct, 2),
+                    "sends_per_tick": round(s_pt, 3),
+                    "redirs_per_tick": round(r_pt, 3),
+                    "loss": round(float(upd.get("loss", 0.0)), 4),
+                    "approx_kl": round(float(upd.get("approx_kl", 0.0)), 5),
+                    "pool": pool.summary_str(),
+                }
+    finally:
+        if anchor_exec is not None:
+            anchor_exec.shutdown(wait=True)
+        if tb_writer is not None:
+            tb_writer.flush()
+            tb_writer.close()
+
+    meta = {
+        "stage": "gen8_opening_specialist",
+        "main_ckpt": str(main_p),
+        "main_games": int(main_meta.get("total_games", 0)),
+        "opening_swap_t": float(opening_swap_t),
+        "iter": end_iter,
+        "total_games": total_games,
+        "total_transitions": total_transitions,
+        "last_iter": last_iter_summary,
+    }
+    save_gen8_checkpoint(
+        save_p,
+        main_model,
+        opening_model=opening_model,
+        opening_swap_t=float(opening_swap_t),
+        meta=meta,
+        fp16=False,
+        include_aux=False,
+    )
+
+    st_tmp = st_p.with_name(f".{st_p.name}.{os.getpid()}.tmp")
+    st_p.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(
+        {
+            "format": "galcon_gen8_opening_trainer_v1",
+            "model_config": dict(opening_model.config),
+            "model_state_dict": {k: v.detach().cpu() for k, v in opening_model.state_dict().items()},
+            "optimizer_state_dict": optimizer.state_dict(),
+            "league_pool": pool.state_dict(),
+            "opening_swap_t": float(opening_swap_t),
+            "iter": end_iter,
+            "total_games": total_games,
+            "total_transitions": total_transitions,
+            "meta": meta,
+        },
+        str(st_tmp),
+    )
+    st_tmp.replace(st_p)
+    print(
+        f"[gen8 opening] Saved dual-net v2 ckpt={save_p.name} & state={st_p.name} @ iter={end_iter} "
+        f"games={total_games:,} ({time.time() - t_start:.1f}s)",
+        flush=True,
+    )
+    return meta
+
+
+# ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 
@@ -3794,6 +4601,56 @@ def _build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--arena-root", type=str, default=str(DEFAULT_ARENA_ROOT))
     ps.add_argument("--seed", type=int, default=81001)
     ps.add_argument("--device", type=str, default="auto")
+
+    po = sub.add_parser("train_opening", help="Stage 2 dedicated t < 10s opening specialist PPO against frozen main net")
+    po.add_argument("--main-ckpt", type=str, required=True)
+    po.add_argument("--save", type=str, required=True)
+    po.add_argument("--init-ckpt", type=str, default=None)
+    po.add_argument("--state-path", type=str, default=None)
+    po.add_argument("--pool-dir", type=str, default=None)
+    po.add_argument("--tb-logdir", type=str, default=None)
+    po.add_argument("--opening-swap-t", type=float, default=GEN8_OPENING_SWAP_T)
+    po.add_argument("--val-boot-blend", type=float, default=0.30)
+    po.add_argument("--iters", type=int, default=40)
+    po.add_argument("--envs", type=int, default=160)
+    po.add_argument("--max-ticks", type=int, default=240)
+    po.add_argument("--s16-frac", type=float, default=0.25)
+    po.add_argument("--live-frac", type=float, default=0.55)
+    po.add_argument("--anchor-episodes", type=int, default=16)
+    po.add_argument("--anchor-every", type=int, default=2)
+    po.add_argument("--anchor-workers", type=int, default=6)
+    po.add_argument("--no-own-anchors", action="store_true")
+    po.add_argument("--ppo-epochs", type=int, default=3)
+    po.add_argument("--batch-size", type=int, default=1024)
+    po.add_argument("--lr", type=float, default=6.0e-5)
+    po.add_argument("--lr-end", type=float, default=1.0e-5)
+    po.add_argument("--total-iters-sched", type=int, default=400)
+    po.add_argument("--clip-eps", type=float, default=0.20)
+    po.add_argument("--target-kl", type=float, default=0.035)
+    po.add_argument("--gamma", type=float, default=0.995)
+    po.add_argument("--lam", type=float, default=0.95)
+    po.add_argument("--pbrs-coef", type=float, default=0.05)
+    po.add_argument("--speed-bonus", type=float, default=0.08)
+    po.add_argument("--val-mse-coef", type=float, default=0.45)
+    po.add_argument("--val-wdl-coef", type=float, default=0.35)
+    po.add_argument("--aux-own-coef", type=float, default=0.15)
+    po.add_argument("--aux-prod-coef", type=float, default=0.10)
+    po.add_argument("--aux-margin-coef", type=float, default=0.15)
+    po.add_argument("--aux-warmup-iters", type=int, default=3)
+    po.add_argument("--gate-ent-coef", type=float, default=0.004)
+    po.add_argument("--tgt-ent-coef", type=float, default=0.0004)
+    po.add_argument("--prim-ent-coef", type=float, default=0.0005)
+    po.add_argument("--pct-ent-coef", type=float, default=0.0005)
+    po.add_argument("--sec-planet-ent-coef", type=float, default=0.005)
+    po.add_argument("--sec-fleet-ent-coef", type=float, default=0.0002)
+    po.add_argument("--logit-reg-coef", type=float, default=1.0e-4)
+    po.add_argument("--temperature", type=float, default=1.0)
+    po.add_argument("--snap-every", type=int, default=20)
+    po.add_argument("--max-pool", type=int, default=24)
+    po.add_argument("--cpp-threads", type=int, default=8)
+    po.add_argument("--arena-root", type=str, default=str(DEFAULT_ARENA_ROOT))
+    po.add_argument("--seed", type=int, default=82001)
+    po.add_argument("--device", type=str, default="auto")
     return p
 
 
@@ -3842,6 +4699,58 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             exit_margin=args.exit_margin,
             exit_pol_coef=args.exit_pol_coef,
             exit_val_blend=args.exit_val_blend,
+            max_ticks=args.max_ticks,
+            s16_frac=args.s16_frac,
+            live_frac=args.live_frac,
+            anchor_episodes=args.anchor_episodes,
+            anchor_every=args.anchor_every,
+            anchor_workers=args.anchor_workers,
+            include_own_anchors=not args.no_own_anchors,
+            ppo_epochs=args.ppo_epochs,
+            batch_size=args.batch_size,
+            lr=args.lr,
+            lr_end=args.lr_end,
+            total_iters_sched=args.total_iters_sched,
+            clip_eps=args.clip_eps,
+            target_kl=args.target_kl,
+            gamma=args.gamma,
+            lam=args.lam,
+            pbrs_coef=args.pbrs_coef,
+            speed_bonus=args.speed_bonus,
+            val_mse_coef=args.val_mse_coef,
+            val_wdl_coef=args.val_wdl_coef,
+            aux_own_coef=args.aux_own_coef,
+            aux_prod_coef=args.aux_prod_coef,
+            aux_margin_coef=args.aux_margin_coef,
+            aux_warmup_iters=args.aux_warmup_iters,
+            gate_ent_coef=args.gate_ent_coef,
+            tgt_ent_coef=args.tgt_ent_coef,
+            prim_ent_coef=args.prim_ent_coef,
+            pct_ent_coef=args.pct_ent_coef,
+            sec_planet_ent_coef=args.sec_planet_ent_coef,
+            sec_fleet_ent_coef=args.sec_fleet_ent_coef,
+            logit_reg_coef=args.logit_reg_coef,
+            temperature=args.temperature,
+            snap_every=args.snap_every,
+            max_pool=args.max_pool,
+            cpp_threads=args.cpp_threads,
+            arena_root=Path(args.arena_root),
+            seed=args.seed,
+            device_str=args.device,
+        )
+        return 0
+    if args.cmd == "train_opening":
+        train_opening_gen8(
+            main_ckpt=args.main_ckpt,
+            save_path=args.save,
+            init_ckpt=args.init_ckpt,
+            state_path=args.state_path,
+            pool_dir=args.pool_dir,
+            tb_logdir=args.tb_logdir,
+            opening_swap_t=args.opening_swap_t,
+            val_boot_blend=args.val_boot_blend,
+            iters=args.iters,
+            n_envs=args.envs,
             max_ticks=args.max_ticks,
             s16_frac=args.s16_frac,
             live_frac=args.live_frac,

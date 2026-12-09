@@ -785,26 +785,35 @@ def save_gen8_checkpoint(
     path: str | Path,
     model: GalconGen8Transformer,
     *,
+    opening_model: Optional[GalconGen8Transformer] = None,
+    opening_swap_t: float = GEN8_OPENING_SWAP_T,
     meta: Optional[Dict[str, Any]] = None,
     fp16: bool = False,
     include_aux: bool = False,
 ) -> Path:
-    sd: Dict[str, torch.Tensor] = {}
-    for k, v in model.state_dict().items():
-        if not include_aux and _is_gen8_aux_key(k):
-            continue
-        t = v.detach().cpu()
-        if fp16 and t.is_floating_point():
-            t = t.half()
-        sd[k] = t
+    def _pack_sd(m: GalconGen8Transformer) -> Dict[str, torch.Tensor]:
+        out: Dict[str, torch.Tensor] = {}
+        for k, v in m.state_dict().items():
+            if not include_aux and _is_gen8_aux_key(k):
+                continue
+            t = v.detach().cpu()
+            if fp16 and t.is_floating_point():
+                t = t.half()
+            out[k] = t
+        return out
+
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     payload: Dict[str, Any] = {
-        "format": "galcon_gen8_v1",
+        "format": "galcon_gen8_v2" if opening_model is not None else "galcon_gen8_v1",
         "model_config": dict(model.config),
-        "model_state_dict": sd,
+        "model_state_dict": _pack_sd(model),
+        "opening_swap_t": float(opening_swap_t),
         "meta": dict(meta or {}),
     }
+    if opening_model is not None:
+        payload["opening_model_config"] = dict(opening_model.config)
+        payload["opening_state_dict"] = _pack_sd(opening_model)
     tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
     torch.save(payload, str(tmp))
     tmp.replace(p)
@@ -819,18 +828,38 @@ def is_gen8_checkpoint(path: str | Path) -> bool:
         return False
 
 
+def load_gen8_full_bundle(
+    path: str | Path,
+    *,
+    device: str | torch.device = "cpu",
+) -> Tuple[GalconGen8Transformer, Optional[GalconGen8Transformer], float, Dict[str, Any]]:
+    """Load ``(main_model, opening_model, opening_swap_t, meta)`` from a Gen 8 v1/v2 checkpoint."""
+    ck = torch.load(str(path), map_location=device, weights_only=False)
+    cfg = dict(ck["model_config"])
+    cfg.pop("model_class", None)
+    main_model = GalconGen8Transformer(**cfg).to(device)
+    load_gen8_state_dict(main_model, ck["model_state_dict"])
+    main_model.eval()
+
+    opening_model: Optional[GalconGen8Transformer] = None
+    if ck.get("opening_state_dict") is not None:
+        ocfg = dict(ck.get("opening_model_config", ck["model_config"]))
+        ocfg.pop("model_class", None)
+        opening_model = GalconGen8Transformer(**ocfg).to(device)
+        load_gen8_state_dict(opening_model, ck["opening_state_dict"])
+        opening_model.eval()
+
+    swap_t = float(ck.get("opening_swap_t", GEN8_OPENING_SWAP_T))
+    return main_model, opening_model, swap_t, dict(ck.get("meta", {}))
+
+
 def load_gen8_bundle(
     path: str | Path,
     *,
     device: str | torch.device = "cpu",
 ) -> Tuple[GalconGen8Transformer, Dict[str, Any]]:
-    ck = torch.load(str(path), map_location=device, weights_only=False)
-    cfg = dict(ck["model_config"])
-    cfg.pop("model_class", None)
-    model = GalconGen8Transformer(**cfg).to(device)
-    load_gen8_state_dict(model, ck["model_state_dict"])
-    model.eval()
-    return model, dict(ck.get("meta", {}))
+    main_model, _, _, meta = load_gen8_full_bundle(path, device=device)
+    return main_model, meta
 
 
 def _enc7_to_batch_tensors(
@@ -1091,6 +1120,8 @@ class GalconGen8Agent:
         checkpoint_path: Optional[str | Path] = None,
         *,
         model: Optional[GalconGen8Transformer] = None,
+        opening_model: Optional[GalconGen8Transformer] = None,
+        opening_swap_t: float = GEN8_OPENING_SWAP_T,
         gate_bias: float = 0.0,
         gate_threshold: float = GEN8_DEFAULT_GATE_THRESHOLD,
         sel_threshold: float = GEN8_DEFAULT_SEL_THRESHOLD,
@@ -1106,14 +1137,26 @@ class GalconGen8Agent:
         self.redir_threshold = float(redir_threshold)
         self.opening_k_max = max(1, min(GEN8_MAX_SUBORDERS, int(opening_k_max)))
         self.midgame_k_max = max(1, min(GEN8_MAX_SUBORDERS, int(midgame_k_max)))
+        self.opening_swap_t = float(opening_swap_t)
         self._mirror_cache: Dict[Tuple[object, ...], Tuple[bool, bool]] = {}
 
         if model is not None:
             self.main_model = model.to(self.device).eval()
+            self.opening_model: Optional[GalconGen8Transformer] = (
+                opening_model.to(self.device).eval() if opening_model is not None else None
+            )
         elif checkpoint_path is not None:
-            self.main_model, _ = load_gen8_bundle(checkpoint_path, device=self.device)
+            m_main, m_open, ck_swap_t, _ = load_gen8_full_bundle(checkpoint_path, device=self.device)
+            self.main_model = m_main
+            self.opening_model = opening_model.to(self.device).eval() if opening_model is not None else m_open
+            self.opening_swap_t = float(ck_swap_t)
         else:
             raise ValueError("Provide either checkpoint_path or model")
+
+    def active_model(self, sim: GalconSim) -> GalconGen8Transformer:
+        if self.opening_model is not None and float(sim.tick) * float(sim.tick_dt) < self.opening_swap_t:
+            return self.opening_model
+        return self.main_model
 
     def reset(self) -> None:
         self._mirror_cache.clear()
@@ -1155,8 +1198,10 @@ class GalconGen8Agent:
         *,
         k_max: int,
         force_first_target: Optional[int] = None,
+        model: Optional[GalconGen8Transformer] = None,
     ) -> Tuple[List[Tuple[int, int, np.ndarray]], float, torch.Tensor, torch.Tensor]:
         """Run greedy AR multi-target decoding from pre-encoded ``(h_cls, h_ent)``."""
+        net = model if model is not None else self.main_model
         P = int(batch["max_p"])
         T = tok8.shape[1]
         rem_ships = batch["raw_ships"].clone()
@@ -1164,7 +1209,7 @@ class GalconGen8Agent:
         used_tgt = torch.zeros((1, P), dtype=torch.bool, device=self.device)
         used_fleet = torch.zeros((1, T), dtype=torch.bool, device=self.device)
         committed = torch.zeros((1, P), dtype=torch.float32, device=self.device)
-        h_own = self.main_model.sel_own_proj(h_ent)
+        h_own = net.sel_own_proj(h_ent)
         open_smooth = torch.exp(-batch["glob"][:, 0] * 6.0)
 
         suborders: List[Tuple[int, int, np.ndarray]] = []
@@ -1188,8 +1233,8 @@ class GalconGen8Agent:
                 ],
                 dim=-1,
             )
-            h_cls_k = self.main_model.make_step_cls(h_cls, k, step_sum)
-            gate_l, tgt_l = self.main_model.decode_gate_and_target(
+            h_cls_k = net.make_step_cls(h_cls, k, step_sum)
+            gate_l, tgt_l = net.decode_gate_and_target(
                 h_cls_k, h_ent, batch["planet_mask"], lt_k, k, committed_to_tgt=committed, used_tgt=used_tgt
             )
             if k == 0:
@@ -1223,12 +1268,12 @@ class GalconGen8Agent:
             if not bool(legal_sel.any()):
                 break
 
-            prim_l, sec_l = self.main_model.decode_sources(
+            prim_l, sec_l = net.decode_sources(
                 h_cls_k, h_ent, t_ten, sel_ex, legal_sel, P, h_own=h_own
             )
             prim_i = int(torch.argmax(prim_l[0]).item())
             p_prim = torch.tensor([prim_i], dtype=torch.long, device=self.device)
-            pct_l = self.main_model.decode_pct(h_cls_k, h_ent, t_ten, p_prim, sel_ex)
+            pct_l = net.decode_pct(h_cls_k, h_ent, t_ten, p_prim, sel_ex)
             pct_b = int(torch.argmax(pct_l[0]).item())
 
             sec_p = torch.sigmoid(sec_l[0]).cpu().numpy()
@@ -1267,6 +1312,7 @@ class GalconGen8Agent:
         if len(enc.planet_ids) == 0 or not np.any(enc.legal_targets):
             return []
 
+        net = self.active_model(sim)
         batch = _enc7_to_batch_tensors([enc], self.device)
         tok8, glob8, pair_feat = augment_gen8_batch(
             batch["tok"], batch["coords"], batch["ftgt"], batch["glob"],
@@ -1274,10 +1320,10 @@ class GalconGen8Agent:
             batch["raw_x"], batch["raw_y"], batch["raw_p_rad"], batch["raw_p_ships"],
             batch["raw_p_own_sign"], batch["map_diag"], batch["fleet_speed"],
         )
-        h_cls, h_ent = self.main_model.encode(tok8, pair_feat, glob8, batch["tok_mask"])
+        h_cls, h_ent = net.encode(tok8, pair_feat, glob8, batch["tok_mask"])
         match_t = float(sim.tick) * float(sim.tick_dt)
-        k_max = self.opening_k_max if match_t < GEN8_OPENING_SWAP_T else self.midgame_k_max
-        suborders, _, _, _ = self._decode_ar_suborders(enc, h_cls, h_ent, tok8, batch, k_max=k_max)
+        k_max = self.opening_k_max if match_t < self.opening_swap_t else self.midgame_k_max
+        suborders, _, _, _ = self._decode_ar_suborders(enc, h_cls, h_ent, tok8, batch, k_max=k_max, model=net)
         if not suborders:
             return []
         return decode_gen8_suborders_to_orders(sim, enc, suborders)
@@ -1323,35 +1369,40 @@ def _make_tick0_split_candidate(sim: GalconSim, player: int) -> List[Order]:
 
 
 class GalconGen8SearchAgent(GalconGen8Agent):
-    """Opening-aware, C++-accelerated adaptive 1-ply / 2-ply lookahead search over ``GalconGen8Transformer``."""
+    """Fast opening-aware, C++-accelerated 1-ply (optional 2-ply) lookahead search over ``GalconGen8Transformer``."""
 
     def __init__(
         self,
         checkpoint_path: Optional[str | Path] = None,
         *,
         model: Optional[GalconGen8Transformer] = None,
+        opening_model: Optional[GalconGen8Transformer] = None,
+        opening_swap_t: float = GEN8_OPENING_SWAP_T,
         gate_bias: float = 0.0,
         gate_threshold: float = GEN8_DEFAULT_GATE_THRESHOLD,
         sel_threshold: float = GEN8_DEFAULT_SEL_THRESHOLD,
         redir_threshold: float = GEN8_DEFAULT_REDIR_THRESHOLD,
-        search_start_t: float = 0.0,
+        search_start_t: float = 2.0,
         top_k: int = 3,
-        max_candidates: int = 7,
-        rollout_horizon_open: int = 16,
-        rollout_horizon_mid: int = 8,
+        max_candidates: int = 6,
+        rollout_horizon_open: int = 12,
+        rollout_horizon_mid: int = 10,
         heur_horizon: int = 24,
-        val_weight: float = 0.85,
-        val_weight_open: float = 0.60,
+        val_weight: float = 0.88,
+        val_weight_open: float = 0.70,
         wdl_temp: float = 1.0,
-        prior_weight: float = 0.03,
+        prior_weight: float = 0.035,
+        conf_skip_prob: float = 0.94,
         enable_opp_reply: bool = True,
-        enable_2ply_tiebreak: bool = True,
-        tiebreak_margin: float = 0.07,
+        enable_2ply_tiebreak: bool = False,
+        tiebreak_margin: float = 0.025,
         device: str | torch.device = "cpu",
     ) -> None:
         super().__init__(
             checkpoint_path=checkpoint_path,
             model=model,
+            opening_model=opening_model,
+            opening_swap_t=opening_swap_t,
             gate_bias=gate_bias,
             gate_threshold=gate_threshold,
             sel_threshold=sel_threshold,
@@ -1368,6 +1419,7 @@ class GalconGen8SearchAgent(GalconGen8Agent):
         self.val_weight_open = float(val_weight_open)
         self.wdl_temp = max(0.25, float(wdl_temp))
         self.prior_weight = float(prior_weight)
+        self.conf_skip_prob = float(conf_skip_prob)
         self.enable_opp_reply = bool(enable_opp_reply)
         self.enable_2ply_tiebreak = bool(enable_2ply_tiebreak)
         self.tiebreak_margin = float(tiebreak_margin)
@@ -1561,17 +1613,51 @@ class GalconGen8SearchAgent(GalconGen8Agent):
             return []
 
         opp_player = 2 if player == 1 else 1
-        batch = _enc7_to_batch_tensors([enc], self.device)
-        tok8, glob8, pair_feat = augment_gen8_batch(
-            batch["tok"], batch["coords"], batch["ftgt"], batch["glob"],
-            batch["tok_mask"], batch["planet_mask"], batch["raw_ships"],
-            batch["raw_x"], batch["raw_y"], batch["raw_p_rad"], batch["raw_p_ships"],
-            batch["raw_p_own_sign"], batch["map_diag"], batch["fleet_speed"],
-        )
-        h_cls, h_ent = self.main_model.encode(tok8, pair_feat, glob8, batch["tok_mask"])
+        net = self.active_model(sim)
+        k_max = self.opening_k_max if match_t < self.opening_swap_t else self.midgame_k_max
 
-        k_max = self.opening_k_max if match_t < GEN8_OPENING_SWAP_T else self.midgame_k_max
-        ar_subs, ar_lp, gate0_l, tgt0_l = self._decode_ar_suborders(enc, h_cls, h_ent, tok8, batch, k_max=k_max)
+        use_opp = self.enable_opp_reply and (
+            any(p.owner == opp_player for p in sim.planets.values())
+            or any(fl.owner == opp_player for fl in sim.fleets.values())
+        )
+        opp_enc: Optional[EncodedGen7State] = None
+        if use_opp:
+            omx, omy = self._get_mirror(sim, opp_player)
+            opp_enc = _extract_gen8_cpp_one(sim, opp_player, omx, omy)
+            if len(opp_enc.planet_ids) == 0 or not np.any(opp_enc.legal_targets):
+                opp_enc = None
+                use_opp = False
+
+        # Batch [enc, opp_enc] into ONE root transformer encode call (2x faster root inference!)
+        root_encs = [enc, opp_enc] if (use_opp and opp_enc is not None) else [enc]
+        root_batch = _enc7_to_batch_tensors(root_encs, self.device)
+        tok8_all, glob8_all, pair_all = augment_gen8_batch(
+            root_batch["tok"], root_batch["coords"], root_batch["ftgt"], root_batch["glob"],
+            root_batch["tok_mask"], root_batch["planet_mask"], root_batch["raw_ships"],
+            root_batch["raw_x"], root_batch["raw_y"], root_batch["raw_p_rad"], root_batch["raw_p_ships"],
+            root_batch["raw_p_own_sign"], root_batch["map_diag"], root_batch["fleet_speed"],
+        )
+        h_cls_all, h_ent_all = net.encode(tok8_all, pair_all, glob8_all, root_batch["tok_mask"])
+
+        batch = {k: (v[0:1] if isinstance(v, torch.Tensor) else v) for k, v in root_batch.items()}
+        tok8 = tok8_all[0:1]
+        h_cls = h_cls_all[0:1]
+        h_ent = h_ent_all[0:1]
+
+        ar_subs, ar_lp, gate0_l, tgt0_l = self._decode_ar_suborders(
+            enc, h_cls, h_ent, tok8, batch, k_max=k_max, model=net
+        )
+        ar_orders = decode_gen8_suborders_to_orders(sim, enc, ar_subs) if ar_subs else []
+
+        # High-confidence early skip (avoids redundant lookahead on obvious ticks)
+        if self.conf_skip_prob < 1.0:
+            p_act0 = float(torch.sigmoid(gate0_l[0]).item())
+            if not ar_orders and (1.0 - p_act0) >= self.conf_skip_prob:
+                return []
+            if ar_orders and match_t >= self.opening_swap_t and p_act0 >= self.conf_skip_prob:
+                top1_tp = float(F.softmax(tgt0_l[0], dim=-1).max().item())
+                if (p_act0 * top1_tp) >= self.conf_skip_prob:
+                    return ar_orders
 
         cands_by_key: Dict[Tuple[Tuple[int, int, int, int], ...], Tuple[List[Order], float]] = {}
 
@@ -1584,7 +1670,6 @@ class GalconGen8SearchAgent(GalconGen8Agent):
         hold_lp = float(F.logsigmoid(-gate0_l[0]).item())
         _add([], hold_lp)
 
-        ar_orders = decode_gen8_suborders_to_orders(sim, enc, ar_subs) if ar_subs else []
         if ar_orders:
             _add(ar_orders, ar_lp)
             if len(ar_subs) >= 2:
@@ -1601,7 +1686,7 @@ class GalconGen8SearchAgent(GalconGen8Agent):
             if not enc.legal_targets[t_idx]:
                 continue
             s_alt, lp_alt, _, _ = self._decode_ar_suborders(
-                enc, h_cls, h_ent, tok8, batch, k_max=1, force_first_target=int(t_idx)
+                enc, h_cls, h_ent, tok8, batch, k_max=1, force_first_target=int(t_idx), model=net
             )
             o_alt = decode_gen8_suborders_to_orders(sim, enc, s_alt)
             if o_alt:
@@ -1630,10 +1715,15 @@ class GalconGen8SearchAgent(GalconGen8Agent):
             return ordered[0][0] if ordered else []
 
         opp_orders: List[Order] = []
-        if self.enable_opp_reply and any(p.owner == opp_player for p in sim.planets.values()):
-            opp_orders = super().act(sim, opp_player)
+        if use_opp and opp_enc is not None:
+            opp_batch = {k: (v[1:2] if isinstance(v, torch.Tensor) else v) for k, v in root_batch.items()}
+            opp_subs, _, _, _ = self._decode_ar_suborders(
+                opp_enc, h_cls_all[1:2], h_ent_all[1:2], tok8_all[1:2], opp_batch, k_max=k_max, model=net
+            )
+            if opp_subs:
+                opp_orders = decode_gen8_suborders_to_orders(sim, opp_enc, opp_subs)
 
-        horizon = self.rollout_horizon_open if match_t < GEN8_OPENING_SWAP_T else self.rollout_horizon_mid
+        horizon = self.rollout_horizon_open if match_t < self.opening_swap_t else self.rollout_horizon_mid
         val_by_ci = self._eval_candidates_batch(sim, player, enc, mx, my, ordered, opp_orders, horizon)
 
         best_lp = max(lp for _, lp in ordered)
@@ -1702,6 +1792,7 @@ __all__ = [
     "decode_gen8_suborders_to_orders",
     "is_gen8_checkpoint",
     "load_gen8_bundle",
+    "load_gen8_full_bundle",
     "load_gen8_state_dict",
     "orders_to_gen8_suborders",
     "save_gen8_checkpoint",
