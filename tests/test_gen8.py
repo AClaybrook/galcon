@@ -38,6 +38,7 @@ from galcon.gen8_model import (
 from galcon.gen8_train import (
     Gen8LeaguePool,
     _batched_gen8_act,
+    _build_exit_candidates_for_seats,
     _pbrs_opening_weight,
     _resolve_gen8_anchors,
     gen8_ppo_exit_update,
@@ -404,3 +405,61 @@ def test_gen85_dual_net_opening_specialist_and_fast_search(tmp_path: Path) -> No
         tape_seeds=(60000,),
     )
     assert wd["health"]["n_states"] > 0
+
+
+def test_gen8_exit_symmetric_redirect_candidate() -> None:
+    torch.manual_seed(7)
+    model = build_galcon_gen8_transformer(d_model=64, n_heads=4, n_layers=2, dim_ff=128)
+    model.eval()
+    with Gen8VecEnv(2, n_threads=1, use_cpp=False) as env:
+        env.reset_all([make_env_spec(8200 + i, is_s16=True, max_ticks=60) for i in range(2)])
+        # Launch a large overkill fleet toward a tiny neutral so a surplus divertable fleet exists
+        obs0 = env.extract_both_seats()
+        cur_t0 = int(obs0["cur_t"])
+        p1_t = np.full((2, 3), -1, dtype=np.int32)
+        p1_pc = np.full((2, 3), 15, dtype=np.int32)  # 80% send -> big overkill fleet
+        p1_s = np.zeros((2, 3, cur_t0), dtype=np.uint8)
+        p2_t = np.full((2, 3), -1, dtype=np.int32)
+        p2_pc = np.full((2, 3), 9, dtype=np.int32)
+        p2_s = np.zeros((2, 3, cur_t0), dtype=np.uint8)
+        for i in range(2):
+            mine = np.flatnonzero(obs0["sel_mask"][i, :26])
+            neuts = np.flatnonzero(obs0["planet_mask"][i] & (np.abs(obs0["raw_p_own_sign"][i]) < 0.5))
+            # Pick smallest-ship neutral to guarantee heavy overkill surplus
+            tgt = int(neuts[np.argmin(obs0["raw_p_ships"][i, neuts])])
+            p1_t[i, 0] = tgt
+            p1_s[i, 0, mine[0]] = 1
+        env.step_both_seats_multi(
+            p1_t, p1_pc, p1_s, obs0["f_ids"][:2], obs0["f_cnts"][:2],
+            p2_t, p2_pc, p2_s, obs0["f_ids"][2:], obs0["f_cnts"][2:],
+        )
+        obs = env.extract_both_seats()
+        rows = np.array([0, 1], dtype=np.int64)
+        pol_out = _batched_gen8_act(
+            model, obs, rows, torch.device("cpu"), max_p=26,
+            temperature=1.0, greedy=True, need_value=False, return_cache=True,
+        )
+        cand_tgt, cand_pct, cand_prim, cand_sel = _build_exit_candidates_for_seats(
+            model,
+            pol_out["_cache"],
+            np.array([0, 1], dtype=np.int64),
+            pol_out["k_tgt"],
+            pol_out["k_pct"],
+            pol_out["k_prim"],
+            pol_out["k_sel"],
+            np.array([20, 20], dtype=np.int32),
+            max_p=26,
+            device=torch.device("cpu"),
+        )
+        assert cand_tgt.shape[1] == 7
+        assert cand_sel[:, 6, :, 26:].any(), "c6 should propose redirecting a surplus own fleet"
+        # Every redirected fleet in c6 must be selectable and not already targeting the chosen target
+        for ei in range(2):
+            for k in range(cand_tgt.shape[2]):
+                t_k = int(cand_tgt[ei, 6, k])
+                if t_k < 0:
+                    continue
+                fl_idxs = np.flatnonzero(cand_sel[ei, 6, k, 26:])
+                for fi in fl_idxs:
+                    assert bool(obs["sel_mask"][ei, 26 + fi])
+                    assert int(obs["ftgt"][ei, 26 + fi]) != t_k

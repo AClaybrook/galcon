@@ -876,7 +876,7 @@ def _build_exit_candidates_for_seats(
     max_p: int,
     device: torch.device,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Build ``C = 6`` vectorized multi-order candidates per ExIt seat directly on GPU/NumPy.
+    """Build ``C = 7`` vectorized multi-order candidates per ExIt seat directly on GPU/NumPy.
 
     Candidates:
       0: HOLD (no-op)
@@ -885,11 +885,12 @@ def _build_exit_candidates_for_seats(
       3: Alternative top target (2nd-best legal target, or 1st if policy chose HOLD)
       4: 2-target composite (policy k=0 + alt target)
       5: Vectorized opening multi-neutral split (t < 40) / high-ROI capture snipe (t >= 40)
+      6: Vectorized tactical fleet redirect (divert surplus/doomed fleets to rescue or snipe)
     """
     E = int(len(seat_pos))
     km = int(pol_tgt.shape[1])
     cur_t = int(pol_sel.shape[2])
-    C = 6
+    C = 7
 
     cand_tgt = np.full((E, C, km), -1, dtype=np.int32)
     cand_pct = np.full((E, C, km), 9, dtype=np.int32)
@@ -1092,6 +1093,140 @@ def _build_exit_candidates_for_seats(
             cand_sel[ei, 5, out_k, src_i] = 1
             rem_a = max(0.0, rem_a - send_est)
             out_k += 1
+
+    # c6 = symmetric tactical fleet redirect (diverts surplus/doomed own fleets to rescue or capture)
+    cand_tgt[:, 6] = cand_tgt[:, 1]
+    cand_pct[:, 6] = cand_pct[:, 1]
+    cand_prim[:, 6] = cand_prim[:, 1]
+    cand_sel[:, 6] = cand_sel[:, 1]
+    if cur_t > max_p:
+        fl_sel_mask = bt["sel_mask"][sp_t, max_p:].cpu().numpy()
+        fl_ships_np = bt["raw_ships"][sp_t, max_p:].cpu().numpy()
+        fl_x_np = bt["raw_x"][sp_t, max_p:].cpu().numpy()
+        fl_y_np = bt["raw_y"][sp_t, max_p:].cpu().numpy()
+        fl_tgt_np = bt["ftgt"][sp_t, max_p:].cpu().numpy()
+        fl_surp_np = tok8[sp_t, max_p:, 41].cpu().numpy()
+        fl_crit_np = tok8[sp_t, max_p:, 45].cpu().numpy()
+        proj8_np = tok8[sp_t, :max_p, 28].cpu().numpy() * 100.0
+        tneed_np = tok8[sp_t, :max_p, 34].cpu().numpy() * 100.0
+
+        for ei in range(E):
+            valid_p = pmask_np[ei]
+            spd = max(1.0, float(spd_np[ei]))
+            div_fleets: List[Tuple[int, float, int, int]] = []  # (priority, ships, fl_rel, cur_tgt)
+            for fi in range(cur_t - max_p):
+                if not fl_sel_mask[ei, fi]:
+                    continue
+                sh_f = float(fl_ships_np[ei, fi])
+                if sh_f < 3.0:
+                    continue
+                ct = int(fl_tgt_np[ei, fi])
+                is_surplus = float(fl_surp_np[ei, fi]) > 0.5
+                is_doomed = (
+                    (float(fl_crit_np[ei, fi]) < 0.5)
+                    and (0 <= ct < max_p)
+                    and (float(proj8_np[ei, ct]) < -4.0)
+                )
+                if is_surplus or is_doomed:
+                    div_fleets.append((2, sh_f, fi, ct))
+                elif sh_f >= 4.0:
+                    div_fleets.append((1, sh_f, fi, ct))
+            if not div_fleets:
+                continue
+            div_fleets.sort(key=lambda x: (-x[0], -x[1]))
+
+            # Score legal planet targets for redirecting divertable fleets: rescue first, else high-ROI capture
+            best_score = -1.0
+            best_pj = -1
+            best_chosen: List[int] = []
+            for pj in range(max_p):
+                if not valid_p[pj]:
+                    continue
+                avail_f = [(prio, sh_f, fi) for prio, sh_f, fi, ct in div_fleets if ct != pj]
+                if not avail_f:
+                    continue
+                own_j = float(p_own_np[ei, pj])
+                pr8_j = float(proj8_np[ei, pj])
+                need_j = float(tneed_np[ei, pj])
+                px_j, py_j, prad_j = float(raw_x_np[ei, pj]), float(raw_y_np[ei, pj]), float(p_rad_np[ei, pj])
+                prod_j = float(p_prod_np[ei, pj])
+
+                # Pick up to 3 highest-priority eligible fleets needed for this planet
+                is_rescue = (own_j > 0.5) and (pr8_j < -1.0)
+                if not is_rescue and own_j > 0.5:
+                    continue
+                target_need = (-pr8_j + 2.0) if is_rescue else (need_j + 2.0)
+                chosen_f: List[int] = []
+                tot_sh = 0.0
+                eta_sum = 0.0
+                has_free_fleet = False
+                for prio, sh_f, fi in avail_f[:3]:
+                    chosen_f.append(max_p + fi)
+                    tot_sh += sh_f
+                    if prio >= 2:
+                        has_free_fleet = True
+                    d_f = math.hypot(px_j - float(fl_x_np[ei, fi]), py_j - float(fl_y_np[ei, fi]))
+                    eta_sum += max(0.25, max(0.0, d_f - prad_j - 4.0) / spd)
+                    if tot_sh >= target_need * 1.15:
+                        break
+                if not chosen_f:
+                    continue
+                mean_eta = eta_sum / len(chosen_f)
+                if is_rescue:
+                    if tot_sh + pr8_j < -3.0:
+                        continue  # Cannot meaningfully save this planet
+                    sc = 100.0 + (prod_j + 15.0) / (mean_eta + 1.5)
+                else:
+                    min_cov = 0.60 if has_free_fleet else 0.85
+                    if target_need < 1.0 or tot_sh < target_need * min_cov:
+                        continue
+                    sc = (prod_j + 10.0) / ((target_need + 6.0) * (mean_eta + 1.5))
+                    if has_free_fleet:
+                        sc *= 1.5
+                if sc > best_score:
+                    best_score = sc
+                    best_pj = pj
+                    best_chosen = chosen_f
+
+            if best_pj < 0 or not best_chosen:
+                continue
+
+            # Clear c6 slot and assemble legal redirect (standalone, co-redirect, or paired k=1)
+            t0_pol = int(cand_tgt[ei, 1, 0])
+            if t0_pol == best_pj:
+                # Co-redirect: add divertable fleets onto policy's k=0 order toward best_pj (skipping any fleet already used in k>=0)
+                added = False
+                for tok_f in best_chosen:
+                    if not cand_sel[ei, 6, :, tok_f].any():
+                        cand_sel[ei, 6, 0, tok_f] = 1
+                        added = True
+                if not added:
+                    continue
+            else:
+                cand_tgt[ei, 6].fill(-1)
+                cand_pct[ei, 6].fill(9)
+                cand_prim[ei, 6].fill(-1)
+                cand_sel[ei, 6].fill(0)
+                # Pair with policy's k=0 planet send when distinct and disjoint on fleets
+                can_pair = (
+                    (km >= 2)
+                    and (t0_pol >= 0)
+                    and (t0_pol != best_pj)
+                    and not any(cand_sel[ei, 1, 0, tok_f] for tok_f in best_chosen)
+                )
+                if can_pair:
+                    cand_tgt[ei, 6, 0] = t0_pol
+                    cand_pct[ei, 6, 0] = cand_pct[ei, 1, 0]
+                    cand_prim[ei, 6, 0] = cand_prim[ei, 1, 0]
+                    cand_sel[ei, 6, 0] = cand_sel[ei, 1, 0]
+                    rk = 1
+                else:
+                    rk = 0
+                cand_tgt[ei, 6, rk] = best_pj
+                cand_pct[ei, 6, rk] = GEN8_NUM_PCT_BUCKETS - 1
+                cand_prim[ei, 6, rk] = best_chosen[0]
+                for tok_f in best_chosen:
+                    cand_sel[ei, 6, rk, tok_f] = 1
 
     return cand_tgt, cand_pct, cand_prim, cand_sel
 
