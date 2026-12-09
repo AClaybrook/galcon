@@ -364,6 +364,9 @@ def test_gen85_dual_net_opening_specialist_and_fast_search(tmp_path: Path) -> No
         opening_swap_t=4.0,
         iters=1,
         n_envs=4,
+        exit_envs=2,
+        exit_horizon_open=4,
+        exit_pol_coef=0.2,
         max_ticks=32,
         anchor_episodes=0,
         ppo_epochs=1,
@@ -382,12 +385,15 @@ def test_gen85_dual_net_opening_specialist_and_fast_search(tmp_path: Path) -> No
 
     ag_pure = GalconGen8Agent(dual_ckpt, device="cpu")
     ag_search = GalconGen8SearchAgent(dual_ckpt, device="cpu")
+    assert ag_search.enable_2ply_tiebreak is True
+    ag_search_2ply = GalconGen8SearchAgent(dual_ckpt, device="cpu", tiebreak_margin=10.0)
     sim_open = _make_sim(seed=8030, num_planets=16)
     assert ag_pure.active_model(sim_open) is ag_pure.opening_model
     sim_open.tick = 20  # 5.0s >= 4.0s
     assert ag_pure.active_model(sim_open) is ag_pure.main_model
     assert isinstance(ag_pure.act(sim_open, 1), list)
     assert isinstance(ag_search.act(sim_open, 1), list)
+    assert isinstance(ag_search_2ply.act(sim_open, 1), list)
 
     # Watchdog handles dual-net v2 checkpoint cleanly
     wd = run_gen8_watchdog(

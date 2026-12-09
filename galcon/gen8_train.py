@@ -1119,6 +1119,7 @@ def _run_online_exit_step(
     exit_val_weight_open: float = 0.72,
     exit_val_weight_mid: float = 0.85,
     exit_margin: float = 0.015,
+    val_model: Optional[GalconGen8Transformer] = None,
 ) -> Dict[str, Any]:
     """Run vectorized C++ batch lookahead + GPU value scoring for ``E`` ExIt seats."""
     E = int(len(exit_seat_rows))
@@ -1191,9 +1192,10 @@ def _run_online_exit_step(
             l_bt["raw_x"], l_bt["raw_y"], l_bt["raw_p_rad"], l_bt["raw_p_ships"],
             l_bt["raw_p_own_sign"], l_bt["map_diag"], l_bt["fleet_speed"],
         )
+        v_net = val_model if val_model is not None else model
         with _amp_ctx(device):
-            lh_cls, lh_ent = model.encode(ltok8, lpair, lglob8, l_bt["tok_mask"])
-            v_leaf = model.decode_value_only(lh_cls, lh_ent, l_bt["tok_mask"]).float().cpu().numpy()
+            lh_cls, lh_ent = v_net.encode(ltok8, lpair, lglob8, l_bt["tok_mask"])
+            v_leaf = v_net.decode_value_only(lh_cls, lh_ent, l_bt["tok_mask"]).float().cpu().numpy()
         is_open_l = np.repeat(ticks < 40, C)[live_idx]
         vw = np.where(is_open_l, float(exit_val_weight_open), float(exit_val_weight_mid)).astype(np.float32)
         scores[live_idx] = vw * v_leaf + (1.0 - vw) * la["heur"][live_idx]
@@ -3861,6 +3863,11 @@ def train_opening_gen8(
     val_boot_blend: float = 0.30,
     iters: int = 40,
     n_envs: int = 160,
+    exit_envs: int = 0,
+    exit_horizon_open: int = 10,
+    exit_val_weight_open: float = 0.90,
+    exit_margin: float = 0.02,
+    exit_pol_coef: float = 0.20,
     max_ticks: int = 240,
     s16_frac: float = 0.25,
     live_frac: float = 0.55,
@@ -4096,7 +4103,10 @@ def train_opening_gen8(
                 roll_ticks = 0
                 roll_sends = 0
                 roll_redirs = 0
+                roll_exit_checks = 0
+                roll_exit_overrides = 0
                 roll_gate0_sum = 0.0
+                exit_n = max(0, min(int(exit_envs), n_live))
 
                 opening_model.eval()
                 active = np.arange(n_env_eff, dtype=np.int64)
@@ -4112,6 +4122,11 @@ def train_opening_gen8(
                     all_pct = np.full((2 * K, km), 9, dtype=np.int32)
                     all_prim = np.full((2 * K, km), -1, dtype=np.int32)
                     all_sel = np.zeros((2 * K, km, cur_t), dtype=np.uint8)
+                    row_has_policy = np.zeros(0, dtype=np.uint8)
+                    row_has_exit = np.zeros(0, dtype=np.uint8)
+                    row_exit_w = np.zeros(0, dtype=np.float32)
+                    row_has_ev = np.zeros(0, dtype=np.uint8)
+                    row_ev = np.zeros(0, dtype=np.float32)
 
                     if cur_tick < swap_tick:
                         learner_rows_l: List[int] = []
@@ -4131,9 +4146,18 @@ def train_opening_gen8(
                                     opp_groups[sid][1].append(r)
 
                         learner_rows = np.asarray(learner_rows_l, dtype=np.int64)
+                        exit_sel_mask = np.zeros(len(learner_rows), dtype=np.bool_)
+                        if exit_n > 0 and len(learner_rows) > 0 and (cur_tick in GEN8_EXIT_OPENING_TICKS):
+                            for li, r in enumerate(learner_rows):
+                                pos = int(r % K)
+                                if int(active[pos]) < exit_n:
+                                    exit_sel_mask[li] = True
+
+                        need_cache = bool(exit_sel_mask.any())
                         pol_out = _batched_gen8_act(
                             opening_model, obs, learner_rows, device, max_p,
                             temperature=float(temperature), greedy=False, need_value=True,
+                            return_cache=need_cache,
                         )
                         if learner_rows.size > 0:
                             all_tgt[learner_rows] = pol_out["k_tgt"]
@@ -4152,6 +4176,40 @@ def train_opening_gen8(
                             all_pct[o_rows] = opp_out["k_pct"]
                             all_prim[o_rows] = opp_out["k_prim"]
                             all_sel[o_rows] = opp_out["k_sel"]
+
+                        row_has_policy = pol_out["has_policy"].copy()
+                        row_has_exit = np.zeros(len(learner_rows), dtype=np.uint8)
+                        row_exit_w = np.zeros(len(learner_rows), dtype=np.float32)
+                        row_has_ev = np.zeros(len(learner_rows), dtype=np.uint8)
+                        row_ev = np.zeros(len(learner_rows), dtype=np.float32)
+
+                        if need_cache:
+                            ex_pos = np.flatnonzero(exit_sel_mask)
+                            ex_rows = learner_rows[ex_pos]
+                            ex_eids = active[ex_rows % K]
+                            ex_pls = np.where(ex_rows < K, 1, 2).astype(np.int32)
+                            ex_res = _run_online_exit_step(
+                                env, opening_model, obs, active,
+                                ex_rows, ex_eids, ex_pls, ex_pos, pol_out,
+                                all_tgt, all_pct, all_prim, all_sel,
+                                max_p=max_p,
+                                device=device,
+                                exit_horizon_open=int(exit_horizon_open),
+                                exit_horizon_mid=int(exit_horizon_open),
+                                exit_val_weight_open=float(exit_val_weight_open),
+                                exit_val_weight_mid=float(exit_val_weight_open),
+                                exit_margin=float(exit_margin),
+                                val_model=main_model,
+                            )
+                            roll_exit_checks += len(ex_pos)
+                            roll_exit_overrides += int(ex_res["overridden"].sum())
+                            for j, li in enumerate(ex_pos):
+                                row_has_ev[li] = 1 if ex_res["has_exit_val"][j] else 0
+                                row_ev[li] = float(ex_res["exit_val"][j])
+                                if ex_res["overridden"][j]:
+                                    row_has_policy[li] = 0
+                                    row_has_exit[li] = 1 if ex_res["has_exit"][j] else 0
+                                    row_exit_w[li] = float(ex_res["exit_weight"][j])
                     else:
                         # Frozen main_model plays out t >= opening_swap_t for ALL seats in one fast GPU batch!
                         rows_all = np.arange(2 * K, dtype=np.int64)
@@ -4274,11 +4332,11 @@ def train_opening_gen8(
                                     "old_lp_sec": lps_c,
                                     "val": float(pol_out["val"][li]),
                                     "reward": sr_val,
-                                    "has_policy": int(pol_out["has_policy"][li]),
-                                    "has_exit": 0,
-                                    "exit_weight": 0.0,
-                                    "has_exit_val": 0,
-                                    "exit_val": 0.0,
+                                    "has_policy": int(row_has_policy[li]),
+                                    "has_exit": int(row_has_exit[li]),
+                                    "exit_weight": float(row_exit_w[li]),
+                                    "has_exit_val": int(row_has_ev[li]),
+                                    "exit_val": float(row_ev[li]),
                                     "stream_group": sg,
                                 }
                             )
@@ -4400,7 +4458,7 @@ def train_opening_gen8(
                     batch_size=int(batch_size),
                     clip_eps=float(clip_eps),
                     target_kl=float(target_kl),
-                    exit_pol_coef=0.0,
+                    exit_pol_coef=float(exit_pol_coef) if exit_n > 0 else 0.0,
                     val_mse_coef=float(val_mse_coef),
                     val_wdl_coef=float(val_wdl_coef),
                     exit_val_blend=0.0,
@@ -4430,12 +4488,17 @@ def train_opening_gen8(
                 r_pt = roll_redirs / max(1, roll_ticks)
                 ph_open = 100.0 * (1.0 - roll_gate0_sum / max(1, roll_ticks))
                 dt_it = time.time() - it_t0
+                ex_str = (
+                    f" exOvr={roll_exit_overrides}/{roll_exit_checks}({100.0*roll_exit_overrides/max(1,roll_exit_checks):.0f}%)"
+                    if roll_exit_checks > 0
+                    else ""
+                )
                 anc_str = f" anc={anc_w}-{anc_d}-{anc_l}" if anc_games > 0 else ""
                 print(
                     f"[gen8 open it={it+1:04d}] g={total_games:,} tr={len(full_buf):,} lr={cur_lr:.2e} "
-                    f"loss={upd.get('loss',0):.3f} ppo={upd.get('ppo_loss',0):.3f} wdl={upd.get('val_wdl',0):.3f} "
-                    f"mse={upd.get('val_mse',0):.3f} kl={upd.get('approx_kl',0):.4f} "
-                    f"hold={hold_pct:.1f}% (P0={ph_open:.0f}%) k2={k2_pct:.1f}% s/r={s_pt:.2f}/{r_pt:.2f} "
+                    f"loss={upd.get('loss',0):.3f} ppo={upd.get('ppo_loss',0):.3f} exit={upd.get('exit_pol',0):.3f} "
+                    f"wdl={upd.get('val_wdl',0):.3f} mse={upd.get('val_mse',0):.3f} kl={upd.get('approx_kl',0):.4f} "
+                    f"hold={hold_pct:.1f}% (P0={ph_open:.0f}%) k2={k2_pct:.1f}% s/r={s_pt:.2f}/{r_pt:.2f}{ex_str} "
                     f"{pool.summary_str()}{anc_str} ({dt_it:.1f}s)",
                     flush=True,
                 )
@@ -4613,6 +4676,11 @@ def _build_parser() -> argparse.ArgumentParser:
     po.add_argument("--val-boot-blend", type=float, default=0.30)
     po.add_argument("--iters", type=int, default=40)
     po.add_argument("--envs", type=int, default=160)
+    po.add_argument("--exit-envs", type=int, default=0)
+    po.add_argument("--exit-horizon-open", type=int, default=10)
+    po.add_argument("--exit-val-weight-open", type=float, default=0.90)
+    po.add_argument("--exit-margin", type=float, default=0.02)
+    po.add_argument("--exit-pol-coef", type=float, default=0.20)
     po.add_argument("--max-ticks", type=int, default=240)
     po.add_argument("--s16-frac", type=float, default=0.25)
     po.add_argument("--live-frac", type=float, default=0.55)
@@ -4751,6 +4819,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             val_boot_blend=args.val_boot_blend,
             iters=args.iters,
             n_envs=args.envs,
+            exit_envs=args.exit_envs,
+            exit_horizon_open=args.exit_horizon_open,
+            exit_val_weight_open=args.exit_val_weight_open,
+            exit_margin=args.exit_margin,
+            exit_pol_coef=args.exit_pol_coef,
             max_ticks=args.max_ticks,
             s16_frac=args.s16_frac,
             live_frac=args.live_frac,
