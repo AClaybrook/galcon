@@ -1,7 +1,7 @@
 {
-  "updated_utc": "2026-12-09 17:50:13 UTC",
-  "tag": "g8l_b21",
-  "status": "NEW_BEST",
+  "updated_utc": "2026-12-09 20:53:26 UTC",
+  "tag": "g8l_b22",
+  "status": "PR_OPEN",
   "history": [
     {
       "tag": "g8l_b1",
@@ -296,6 +296,20 @@
       "search_26r_50k": 2242.3,
       "pure_26r_avg": 2251.1,
       "search_26r_avg": 2185.8500000000004
+    },
+    {
+      "tag": "g8l_b22",
+      "stage": "selfplay",
+      "total_games": 438184,
+      "status": "PR_OPEN",
+      "pr": "https://github.com/AClaybrook/galcon/pull/79",
+      "pure_26r_40k": 2237.6,
+      "pure_26r_50k": 2309.7,
+      "pure_16r_40k": 1629.0,
+      "search_26r_40k": 2113.7,
+      "search_26r_50k": 2266.5,
+      "pure_26r_avg": 2273.6499999999996,
+      "search_26r_avg": 2190.1
     }
   ]
 }
