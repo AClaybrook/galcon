@@ -1,30 +1,30 @@
-# Gen 8.5 Lean (`2L/D=96`) Telemetry - `g8l_b10` (CHECKPOINT)
+# Gen 8.5 Lean (`2L/D=96`) Telemetry - `g8l_b11` (PR_OPEN)
 
-- **Updated:** `2026-12-09 05:14:05 UTC` | **Elapsed:** `1.04h`
+- **Updated:** `2026-12-09 06:17:02 UTC` | **Elapsed:** `2.09h`
 
 ## Latest Held-Out Benchmark
 
 | Suite | Elo | Rank | W-D-L (Score) | Latency | Key H2H |
 |---|---:|---:|---:|---:|---|
-| `pure_26r_40k` | **1899.7 +/- 77.7** | #4/15 | 97-0-63 (60.6%) | 12.5 ms/t | wafflenn_im5:1-19 wafflenn:2-18 waffleopt:15-5 waffle:17-3 counter:18-2 |
-| `pure_26r_50k` | **2012.4 +/- 79.0** | #4/15 | 109-0-51 (68.1%) | 13.2 ms/t | wafflenn_im5:4-16 wafflenn:7-13 waffleopt:18-2 waffle:16-4 counter:19-1 |
-| `pure_16r_40k` | **1414.5 +/- 46.5** | #4/27 | 70-4-54 (56.2%) | 5.8 ms/t | wafflenn_im5:4-10 wafflenn:7-9 waffleopt:13-3 waffle:13-3 hivemind:8-6 |
-| `search_26r_40k` | **1884.4 +/- 76.9** | #4/15 | 97-0-63 (60.6%) | 35.5 ms/t | wafflenn_im5:3-17 wafflenn:3-17 waffleopt:14-6 waffle:17-3 counter:13-7 |
-| `search_26r_50k` | **2003.0 +/- 79.4** | #4/15 | 107-0-53 (66.9%) | 32.7 ms/t | wafflenn_im5:4-16 wafflenn:4-16 waffleopt:19-1 waffle:18-2 counter:18-2 |
+| `pure_26r_40k` | **2042.5 +/- 79.8** | #4/15 | 111-0-49 (69.4%) | 13.8 ms/t | wafflenn_im5:3-17 wafflenn:6-14 waffleopt:16-4 waffle:20-0 counter:19-1 |
+| `pure_26r_50k` | **2067.3 +/- 79.6** | #4/15 | 115-0-45 (71.9%) | 13.9 ms/t | wafflenn_im5:6-14 wafflenn:8-12 waffleopt:20-0 waffle:18-2 counter:18-2 |
+| `pure_16r_40k` | **1408.4 +/- 46.5** | #4/27 | 69-4-55 (55.5%) | 6.1 ms/t | wafflenn_im5:3-11 wafflenn:2-14 waffleopt:11-5 waffle:14-2 hivemind:8-6 |
+| `search_26r_40k` | **2052.4 +/- 79.5** | #4/15 | 113-0-47 (70.6%) | 38.1 ms/t | wafflenn_im5:5-15 wafflenn:6-14 waffleopt:16-4 waffle:18-2 counter:18-2 |
+| `search_26r_50k` | **2079.7 +/- 80.1** | #4/15 | 115-0-45 (71.9%) | 37.0 ms/t | wafflenn_im5:7-13 wafflenn:6-14 waffleopt:19-1 waffle:19-1 counter:19-1 |
 
-### Wave `g8l_b10` Automated Diagnostics & Self-Steering
+### Wave `g8l_b11` Automated Diagnostics & Self-Steering
 
-- **Health flags:** `opening_hole=True` (`wn t40 prod_d=-157`, `wo t30=+74`), `midgame_passive=False` (`wn mid rdr/t=0.72`), `eval_overfit=False`, `s16_dip=False`, `seed_gap(pure/search)=0.0/0.0`, `stagnation=0`
+- **Health flags:** `opening_hole=False` (`wn t40 prod_d=-48`, `wo t30=+91`), `midgame_passive=False` (`wn mid rdr/t=0.85`), `eval_overfit=False`, `s16_dip=False`, `seed_gap(pure/search)=0.0/0.0`, `stagnation=0`
 
 | Probe Opp | Record (Len) | Open Tempo (`hold` / `snd/t` / `rdr/t`) | Mid Tempo (`hold` / `snd/t` / `rdr/t`) | `t=20` prod | `t=40` prod (`val`) | `t=80` prod |
 |---|---:|---|---|---:|---:|---:|
-| `arena:wafflenn` | 1-0-15 (189t) | 3%/1.14/0.75 (opp 15%/1.02/1.61) | 10%/0.52/0.72 (opp 51%/0.60/1.74) | -23 | -157 (`-0.43`) | -228 |
-| `arena:waffleopt` | 12-0-4 (209t) | 11%/1.28/0.83 (opp 7%/0.89/1.55) | 22%/0.56/0.65 (opp 31%/0.80/0.80) | +6 | +67 (`+0.45`) | -97 |
+| `arena:wafflenn` | 5-0-11 (210t) | 3%/1.28/0.92 (opp 14%/1.00/2.15) | 14%/0.93/0.85 (opp 41%/0.57/2.59) | +29 | -48 (`+0.16`) | -90 |
+| `arena:waffleopt` | 12-0-4 (227t) | 11%/1.42/0.85 (opp 9%/0.91/1.59) | 20%/1.08/0.76 (opp 25%/0.90/0.87) | +34 | +74 (`+0.42`) | -40 |
 
 ### Gen 8.5 Flight Recorder (`HEALTHY`)
-- **Opening:** deadlocks=`0/20` | t0_send=`100%` | t0_multi=`95%`
-- **Gate & Redir:** `P(HOLD)` open=`9.6%` / mid=`18.3%` | `fl_redir_p`=`0.7%`
-- **Value:** `val_mse`=`0.2468` | `sign_acc`=`93.6%` | `bias`=`+0.003`
+- **Opening:** deadlocks=`0/20` | t0_send=`100%` | t0_multi=`100%`
+- **Gate & Redir:** `P(HOLD)` open=`4.3%` / mid=`17.4%` | `fl_redir_p`=`3.5%`
+- **Value:** `val_mse`=`0.3059` | `sign_acc`=`88.1%` | `bias`=`+0.005`
 
 ## Progression
 
@@ -40,3 +40,4 @@
 | `g8l_b8` | selfplay | 105,240 | 1902.2 (1901.7/1902.7) | 1886.0 | 1413.0 | PR_OPEN |
 | `g8l_b9` | selfplay | 130,152 | 1983.5 (1972.8/1994.2) | 1996.9 | 1350.1 | PR_OPEN |
 | `g8l_b10` | selfplay | 155,040 | 1956.1 (1899.7/2012.4) | 1943.7 | 1414.5 | CHECKPOINT |
+| `g8l_b11` | selfplay | 179,952 | 2054.9 (2042.5/2067.3) | 2066.1 | 1408.4 | PR_OPEN |
