@@ -1,30 +1,30 @@
-# Gen 8.5 Lean (`2L/D=96`) Telemetry - `g8l_b11` (PR_OPEN)
+# Gen 8.5 Lean (`2L/D=96`) Telemetry - `g8l_b12` (PR_OPEN)
 
-- **Updated:** `2026-12-09 06:17:02 UTC` | **Elapsed:** `2.09h`
+- **Updated:** `2026-12-09 07:22:21 UTC` | **Elapsed:** `3.18h`
 
 ## Latest Held-Out Benchmark
 
 | Suite | Elo | Rank | W-D-L (Score) | Latency | Key H2H |
 |---|---:|---:|---:|---:|---|
-| `pure_26r_40k` | **2042.5 +/- 79.8** | #4/15 | 111-0-49 (69.4%) | 13.8 ms/t | wafflenn_im5:3-17 wafflenn:6-14 waffleopt:16-4 waffle:20-0 counter:19-1 |
-| `pure_26r_50k` | **2067.3 +/- 79.6** | #4/15 | 115-0-45 (71.9%) | 13.9 ms/t | wafflenn_im5:6-14 wafflenn:8-12 waffleopt:20-0 waffle:18-2 counter:18-2 |
-| `pure_16r_40k` | **1408.4 +/- 46.5** | #4/27 | 69-4-55 (55.5%) | 6.1 ms/t | wafflenn_im5:3-11 wafflenn:2-14 waffleopt:11-5 waffle:14-2 hivemind:8-6 |
-| `search_26r_40k` | **2052.4 +/- 79.5** | #4/15 | 113-0-47 (70.6%) | 38.1 ms/t | wafflenn_im5:5-15 wafflenn:6-14 waffleopt:16-4 waffle:18-2 counter:18-2 |
-| `search_26r_50k` | **2079.7 +/- 80.1** | #4/15 | 115-0-45 (71.9%) | 37.0 ms/t | wafflenn_im5:7-13 wafflenn:6-14 waffleopt:19-1 waffle:19-1 counter:19-1 |
+| `pure_26r_40k` | **2068.2 +/- 79.7** | #4/15 | 115-0-45 (71.9%) | 11.8 ms/t | wafflenn_im5:5-15 wafflenn:6-14 waffleopt:19-1 waffle:19-1 counter:18-2 |
+| `pure_26r_50k` | **2185.1 +/- 81.9** | #3/15 | 124-0-36 (77.5%) | 11.6 ms/t | wafflenn_im5:6-14 wafflenn:10-10 waffleopt:20-0 waffle:20-0 counter:20-0 |
+| `pure_16r_40k` | **1525.4 +/- 48.6** | #4/27 | 82-2-44 (64.8%) | 6.7 ms/t | wafflenn_im5:3-11 wafflenn:3-13 waffleopt:15-1 waffle:15-1 hivemind:12-4 |
+| `search_26r_40k` | **2008.0 +/- 78.8** | #4/15 | 109-0-51 (68.1%) | 42.2 ms/t | wafflenn_im5:6-14 wafflenn:8-12 waffleopt:16-4 waffle:17-3 counter:18-2 |
+| `search_26r_50k` | **2181.8 +/- 81.7** | #3/15 | 124-0-36 (77.5%) | 35.3 ms/t | wafflenn_im5:9-11 wafflenn:9-11 waffleopt:20-0 waffle:20-0 counter:20-0 |
 
-### Wave `g8l_b11` Automated Diagnostics & Self-Steering
+### Wave `g8l_b12` Automated Diagnostics & Self-Steering
 
-- **Health flags:** `opening_hole=False` (`wn t40 prod_d=-48`, `wo t30=+91`), `midgame_passive=False` (`wn mid rdr/t=0.85`), `eval_overfit=False`, `s16_dip=False`, `seed_gap(pure/search)=0.0/0.0`, `stagnation=0`
+- **Health flags:** `opening_hole=False` (`wn t40 prod_d=-5`, `wo t30=+124`), `midgame_passive=False` (`wn mid rdr/t=1.28`), `eval_overfit=False`, `s16_dip=False`, `seed_gap(pure/search)=0.0/0.0`, `stagnation=0`
 
 | Probe Opp | Record (Len) | Open Tempo (`hold` / `snd/t` / `rdr/t`) | Mid Tempo (`hold` / `snd/t` / `rdr/t`) | `t=20` prod | `t=40` prod (`val`) | `t=80` prod |
 |---|---:|---|---|---:|---:|---:|
-| `arena:wafflenn` | 5-0-11 (210t) | 3%/1.28/0.92 (opp 14%/1.00/2.15) | 14%/0.93/0.85 (opp 41%/0.57/2.59) | +29 | -48 (`+0.16`) | -90 |
-| `arena:waffleopt` | 12-0-4 (227t) | 11%/1.42/0.85 (opp 9%/0.91/1.59) | 20%/1.08/0.76 (opp 25%/0.90/0.87) | +34 | +74 (`+0.42`) | -40 |
+| `arena:wafflenn` | 6-0-10 (186t) | 13%/1.41/0.81 (opp 17%/1.08/1.84) | 30%/1.15/1.28 (opp 38%/0.70/2.55) | +14 | -5 (`+0.22`) | -84 |
+| `arena:waffleopt` | 15-0-1 (221t) | 30%/1.16/0.73 (opp 10%/0.92/1.37) | 39%/1.21/0.89 (opp 21%/0.95/0.64) | +20 | +79 (`+0.74`) | +11 |
 
 ### Gen 8.5 Flight Recorder (`HEALTHY`)
 - **Opening:** deadlocks=`0/20` | t0_send=`100%` | t0_multi=`100%`
-- **Gate & Redir:** `P(HOLD)` open=`4.3%` / mid=`17.4%` | `fl_redir_p`=`3.5%`
-- **Value:** `val_mse`=`0.3059` | `sign_acc`=`88.1%` | `bias`=`+0.005`
+- **Gate & Redir:** `P(HOLD)` open=`7.4%` / mid=`18.8%` | `fl_redir_p`=`8.2%`
+- **Value:** `val_mse`=`0.2870` | `sign_acc`=`88.1%` | `bias`=`+0.031`
 
 ## Progression
 
@@ -41,3 +41,4 @@
 | `g8l_b9` | selfplay | 130,152 | 1983.5 (1972.8/1994.2) | 1996.9 | 1350.1 | PR_OPEN |
 | `g8l_b10` | selfplay | 155,040 | 1956.1 (1899.7/2012.4) | 1943.7 | 1414.5 | CHECKPOINT |
 | `g8l_b11` | selfplay | 179,952 | 2054.9 (2042.5/2067.3) | 2066.1 | 1408.4 | PR_OPEN |
+| `g8l_b12` | selfplay | 204,840 | 2126.6 (2068.2/2185.1) | 2094.9 | 1525.4 | PR_OPEN |
