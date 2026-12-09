@@ -44,8 +44,6 @@ import torch.nn.functional as F
 from galcon.fast_sim_cpp import HAS_FAST_SIM_CPP, FastGalconCppSim, _LIB
 from galcon.gen6_model import (
     _combine_disjoint_orders,
-    _make_t1_tactical_variant,
-    _make_tactical_candidates,
     _orders_canonical_key,
     _py_heuristic_fallback,
 )
@@ -1385,16 +1383,20 @@ class GalconGen8SearchAgent(GalconGen8Agent):
         search_start_t: float = 2.0,
         top_k: int = 3,
         max_candidates: int = 6,
-        rollout_horizon_open: int = 12,
-        rollout_horizon_mid: int = 10,
+        rollout_horizon_open: int = 10,
+        rollout_horizon_mid: int = 8,
         heur_horizon: int = 24,
-        val_weight: float = 0.88,
-        val_weight_open: float = 0.70,
+        val_weight: float = 0.95,
+        val_weight_open: float = 0.88,
         wdl_temp: float = 1.0,
-        prior_weight: float = 0.035,
+        prior_weight: float = 0.025,
         conf_skip_prob: float = 0.94,
         enable_opp_reply: bool = True,
         enable_2ply_tiebreak: bool = True,
+        override_margin_1ply: float = 0.035,
+        override_margin_2ply: float = 0.025,
+        ply2_step: int = 3,
+        ply2_horizon: int = 6,
         tiebreak_margin: float = 0.035,
         device: str | torch.device = "cpu",
     ) -> None:
@@ -1422,6 +1424,10 @@ class GalconGen8SearchAgent(GalconGen8Agent):
         self.conf_skip_prob = float(conf_skip_prob)
         self.enable_opp_reply = bool(enable_opp_reply)
         self.enable_2ply_tiebreak = bool(enable_2ply_tiebreak)
+        self.override_margin_1ply = float(override_margin_1ply)
+        self.override_margin_2ply = float(override_margin_2ply)
+        self.ply2_step = max(1, int(ply2_step))
+        self.ply2_horizon = max(2, int(ply2_horizon))
         self.tiebreak_margin = float(tiebreak_margin)
 
     @torch.inference_mode()
@@ -1830,7 +1836,7 @@ class GalconGen8SearchAgent(GalconGen8Agent):
         h_cls = h_cls_all[0:1]
         h_ent = h_ent_all[0:1]
 
-        ar_subs, ar_lp, gate0_l, tgt0_l = self._decode_ar_suborders(
+        ar_subs, _ar_lp, gate0_l, tgt0_l = self._decode_ar_suborders(
             enc, h_cls, h_ent, tok8, batch, k_max=k_max, model=net
         )
         ar_orders = decode_gen8_suborders_to_orders(sim, enc, ar_subs) if ar_subs else []
@@ -1845,60 +1851,67 @@ class GalconGen8SearchAgent(GalconGen8Agent):
                 if (p_act0 * top1_tp) >= self.conf_skip_prob:
                     return ar_orders
 
+        # Calibrated apples-to-apples relative priors anchored at ar_orders = 0.0
+        # (prevents multi-order AR log-prob sum from penalizing sends vs single-Bernoulli HOLD)
+        act0_lp = float(F.logsigmoid(gate0_l[0]).item())
+        hold_lp = float(F.logsigmoid(-gate0_l[0]).item())
+        tgt0_logp = F.log_softmax(tgt0_l[0], dim=-1)
+        ar_tgt0 = int(ar_subs[0][0]) if ar_subs else -1
+        ar_tgt0_lp = float(tgt0_logp[ar_tgt0].item()) if ar_tgt0 >= 0 else float(tgt0_logp.max().item())
+        ar_key = _orders_canonical_key(ar_orders)
+
         cands_by_key: Dict[Tuple[Tuple[int, int, int, int], ...], Tuple[List[Order], float]] = {}
 
-        def _add(ords: List[Order], lp: float) -> None:
+        def _add(ords: List[Order], rel_lp: float) -> None:
             key = _orders_canonical_key(ords)
+            rel_c = max(-1.5, min(0.0, float(rel_lp)))
             prev = cands_by_key.get(key)
-            if prev is None or lp > prev[1]:
-                cands_by_key[key] = (ords, lp)
+            if prev is None or rel_c > prev[1]:
+                cands_by_key[key] = (ords, rel_c)
 
-        hold_lp = float(F.logsigmoid(-gate0_l[0]).item())
-        _add([], hold_lp)
+        _add(ar_orders, 0.0)
+        hold_rel = 0.0 if not ar_orders else min(0.0, hold_lp - act0_lp)
+        _add([], hold_rel)
 
-        if ar_orders:
-            _add(ar_orders, ar_lp)
-            if len(ar_subs) >= 2:
-                _add(decode_gen8_suborders_to_orders(sim, enc, ar_subs[:1]), ar_lp - 0.08)
-            var = _make_t1_tactical_variant(sim, ar_orders, player=player)
-            if var:
-                _add(var, ar_lp - 0.12)
-
-        # Top-K alternative first targets
+        # Top-K alternative first targets decoded with FULL k_max AR continuation
         top_k_n = min(self.top_k, p_cnt)
         top_idxs = torch.topk(tgt0_l[0], k=top_k_n).indices.tolist()
         alt_orders_list: List[Tuple[List[Order], float]] = []
         for t_idx in top_idxs:
             if not enc.legal_targets[t_idx]:
                 continue
-            s_alt, lp_alt, _, _ = self._decode_ar_suborders(
-                enc, h_cls, h_ent, tok8, batch, k_max=1, force_first_target=int(t_idx), model=net
+            s_alt, _, _, _ = self._decode_ar_suborders(
+                enc, h_cls, h_ent, tok8, batch, k_max=k_max, force_first_target=int(t_idx), model=net
             )
             o_alt = decode_gen8_suborders_to_orders(sim, enc, s_alt)
             if o_alt:
-                _add(o_alt, lp_alt)
-                alt_orders_list.append((o_alt, lp_alt))
+                if ar_orders:
+                    rel_t = float(tgt0_logp[t_idx].item()) - ar_tgt0_lp
+                else:
+                    rel_t = (act0_lp - hold_lp) + (float(tgt0_logp[t_idx].item()) - ar_tgt0_lp)
+                rel_t = min(-0.05, rel_t)
+                _add(o_alt, rel_t)
+                alt_orders_list.append((o_alt, rel_t))
 
         if len(alt_orders_list) >= 2:
             comp = _combine_disjoint_orders(alt_orders_list[0][0], alt_orders_list[1][0])
             if len(comp) > len(alt_orders_list[0][0]):
-                _add(comp, max(alt_orders_list[0][1], alt_orders_list[1][1]) - 0.08)
+                _add(comp, max(alt_orders_list[0][1], alt_orders_list[1][1]) - 0.12)
 
-        # Opening multi-neutral split + tactical rescue/snipe/surplus-redir proposals
         t0_split = _make_tick0_split_candidate(sim, player)
         if t0_split:
-            _add(t0_split, max(hold_lp, ar_lp) - 0.15)
-        for tact_o in _make_tactical_candidates(sim, player):
-            _add(tact_o, max(hold_lp, ar_lp) - 0.25)
+            _add(t0_split, -0.20)
 
-        ordered = sorted(cands_by_key.values(), key=lambda kv: -kv[1])
-        if len(ordered) > self.max_candidates:
-            kept = ordered[: self.max_candidates]
-            if not any(len(o) == 0 for o, _ in kept):
-                kept[-1] = ([], hold_lp)
-            ordered = kept
+        # Pin BOTH ar_orders (slot 0) and HOLD so multi-order policy moves are never evicted
+        pinned_keys = [ar_key]
+        hold_key = _orders_canonical_key([])
+        if hold_key != ar_key:
+            pinned_keys.append(hold_key)
+        ordered: List[Tuple[List[Order], float]] = [cands_by_key[k] for k in pinned_keys]
+        rest = sorted((v for k, v in cands_by_key.items() if k not in pinned_keys), key=lambda kv: -kv[1])
+        ordered.extend(rest[: max(0, self.max_candidates - len(ordered))])
         if len(ordered) <= 1:
-            return ordered[0][0] if ordered else []
+            return ar_orders
 
         opp_orders: List[Order] = []
         if use_opp and opp_enc is not None:
@@ -1912,31 +1925,25 @@ class GalconGen8SearchAgent(GalconGen8Agent):
         horizon = self.rollout_horizon_open if match_t < self.opening_swap_t else self.rollout_horizon_mid
         val_by_ci = self._eval_candidates_batch(sim, player, enc, mx, my, ordered, opp_orders, horizon)
 
-        best_lp = max(lp for _, lp in ordered)
-        scored = [
-            (val_by_ci[ci] + self.prior_weight * max(-1.5, ordered[ci][1] - best_lp), ci)
-            for ci in range(len(ordered))
-        ]
-        scored.sort(key=lambda x: -x[0])
+        # ar_orders is always slot 0; only challenge when 1-ply beats ar_orders by >= override_margin_1ply
+        s_by_ci = {ci: val_by_ci[ci] + self.prior_weight * ordered[ci][1] for ci in range(len(ordered))}
+        scored = sorted(((sc, ci) for ci, sc in s_by_ci.items()), key=lambda x: -x[0])
+        best_sc, best_ci = scored[0]
+        if best_ci == 0 or (best_sc - s_by_ci[0]) < self.override_margin_1ply:
+            return ar_orders
 
-        # Batched adaptive 2-ply reactive refinement on close ties (3t reactive reply + 6t follow-through)
-        if (
-            self.enable_2ply_tiebreak
-            and match_t >= 2.0
-            and len(scored) >= 2
-            and abs(scored[0][0] - scored[1][0]) < self.tiebreak_margin
-        ):
-            top2_cis = [scored[0][1], scored[1][1]]
-            s_lookup = {ci: sc for sc, ci in scored}
+        # Active 2-ply reactive override verification: confirm challenger vs ar_orders with both seats replying at t+ply2_step
+        if self.enable_2ply_tiebreak and match_t >= 2.0:
+            pair_cis = [0, best_ci]
             v2_by_ci: Dict[int, float] = {}
             live_wsims: Dict[int, Tuple[GalconSim, EncodedGen7State]] = {}
             ply2_encs: List[EncodedGen7State] = []
             ply2_meta: List[Tuple[int, int, GalconSim, EncodedGen7State]] = []  # (ci, pl, wsim, enc)
 
-            for ci in top2_cis:
+            for ci in pair_cis:
                 wsim = sim.clone()
                 wsim.step({player: ordered[ci][0], opp_player: opp_orders})
-                for _ in range(2):
+                for _ in range(max(0, self.ply2_step - 1)):
                     if wsim.done:
                         break
                     wsim.step({})
@@ -1988,13 +1995,14 @@ class GalconGen8SearchAgent(GalconGen8Agent):
                     (ci, wsim, orders_2.get((ci, player), []), orders_2.get((ci, opp_player), []), enc_s)
                     for ci, (wsim, enc_s) in live_wsims.items()
                 ]
-                v2_by_ci.update(self._eval_ply2_batch(wsims_info, player, mx, my, horizon=6))
+                v2_by_ci.update(self._eval_ply2_batch(wsims_info, player, mx, my, horizon=self.ply2_horizon))
 
-            ref_scores = [(0.5 * s_lookup[ci] + 0.5 * v2_by_ci.get(ci, s_lookup[ci]), ci) for ci in top2_cis]
-            ref_scores.sort(key=lambda x: -x[0])
-            return ordered[ref_scores[0][1]][0]
+            s2_ar = v2_by_ci.get(0, val_by_ci[0])
+            s2_ch = v2_by_ci.get(best_ci, val_by_ci[best_ci]) + self.prior_weight * ordered[best_ci][1]
+            if (s2_ch - s2_ar) < self.override_margin_2ply:
+                return ar_orders
 
-        return ordered[scored[0][1]][0]
+        return ordered[best_ci][0]
 
 
 __all__ = [
