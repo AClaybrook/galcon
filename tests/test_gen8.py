@@ -90,9 +90,10 @@ def test_gen8_physics_augmentation_and_model_forward() -> None:
         torch.from_numpy(obs["map_diag"]),
         torch.from_numpy(obs["fleet_speed"]),
     )
+    from galcon.gen8_model import GEN86_PAIR_DIM
     assert tok8.shape == (B, T, GEN8_TOKEN_DIM)
     assert glob8.shape == (B, GEN8_GLOB_DIM)
-    assert pair_feat.shape == (B, T, T, GEN8_PAIR_DIM)
+    assert pair_feat.shape == (B, T, T, GEN86_PAIR_DIM)
     assert torch.isfinite(tok8).all() and torch.isfinite(glob8).all() and torch.isfinite(pair_feat).all()
 
     model = build_galcon_gen8_transformer(d_model=64, n_heads=4, n_layers=2, dim_ff=128)
@@ -585,4 +586,44 @@ def test_gen8_purity_kl_prior_and_search_redir_candidates() -> None:
         epochs=1, batch_size=4, sec_fleet_ent_coef=0.003, sec_fleet_prior_p=0.06,
     )
     assert np.isfinite(upd["loss"])
+
+
+def test_gen86_4l128_per_layer_pair_bias_and_20p_map() -> None:
+    """Verify Gen 8.6 (4L/D=128, pair_dim=10, per_layer_pair_bias, K_mid=3) + 20p spec + Gen 8.5 backward compat."""
+    from galcon.gen8_model import GEN86_PAIR_DIM, load_gen8_bundle, save_gen8_checkpoint
+    from galcon.gen8_vec_env import make_env_spec
+
+    sp20 = make_env_spec(42, is_s20=True)
+    assert sp20.num_planets == 20 and sp20.width == 542.0 and sp20.height == 361.0
+
+    m86 = build_galcon_gen8_transformer(
+        d_model=128, n_heads=4, n_layers=4, dim_ff=256,
+        pair_dim=GEN86_PAIR_DIM, per_layer_pair_bias=True, midgame_k_max=3,
+    ).eval()
+    n_params = sum(p.numel() for p in m86.parameters())
+    assert 1_000_000 <= n_params <= 1_600_000, f"Unexpected Gen 8.6 param count: {n_params}"
+
+    sim = _make_sim(seed=8066, num_planets=20)
+    sim.tick = 48  # midgame
+    ag86 = GalconGen8Agent(model=m86, device="cpu")
+    assert ag86.midgame_k_max == 3
+    ords = ag86.act(sim, 1)
+    assert isinstance(ords, list)
+
+    # Round-trip save/load preserves Gen 8.6 config & weights
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "gen86.pt"
+        save_gen8_checkpoint(p, m86)
+        m_rel, _ = load_gen8_bundle(p, device="cpu")
+        assert m_rel.per_layer_pair_bias is True and m_rel.pair_dim == 10 and m_rel.midgame_k_max == 3
+
+    # Existing Gen 8.5 Lean checkpoint on main (2L/D=96, pair_dim=8) still loads & runs cleanly!
+    ckpt_85 = Path("/home/austin/GithubOnWSL/galcon/checkpoints/galcon_gen8_pure.pt")
+    if ckpt_85.is_file():
+        ag85 = GalconGen8Agent(ckpt_85, device="cpu")
+        assert ag85.main_model.pair_dim == 8 and ag85.main_model.per_layer_pair_bias is False
+        assert ag85.midgame_k_max == 2
+        assert isinstance(ag85.act(sim, 1), list)
+
 
