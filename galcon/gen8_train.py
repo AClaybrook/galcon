@@ -128,22 +128,44 @@ def _resolve_gen8_anchors(
     arena_root: Path = DEFAULT_ARENA_ROOT,
     *,
     include_own_models: bool = True,
+    include_arena_anchors: bool = False,
     repo_root: Optional[Path] = None,
 ) -> Tuple[str, ...]:
-    """Return active Gen 8 sparring anchors (strictly zero wafflenn / external NNs)."""
+    """Return active Gen 8 sparring anchors (100% pure self-play by default; zero external bots)."""
     anchors: List[str] = []
-    if arena_root.is_dir():
+    if include_arena_anchors and arena_root.is_dir():
         anchors.extend(GEN8_ALGORITHMIC_ANCHORS)
     if include_own_models:
         root = repo_root if repo_root is not None else Path(__file__).resolve().parent.parent
         if (root / "checkpoints" / "galcon_gen7_pure.pt").is_file():
             anchors.extend(GEN8_OWN_MODEL_ANCHORS_GEN7)
-        if (root / "checkpoints" / "galcon_gen6_pure.pt").is_file():
-            anchors.extend(GEN8_OWN_MODEL_ANCHORS_GEN6)
     for a in anchors:
         if "wafflenn" in a.lower():
             raise RuntimeError(f"External NN {a!r} is strictly forbidden in Gen 8 sparring anchors.")
+        if (not include_arena_anchors) and a.lower().startswith("arena:"):
+            raise RuntimeError(f"External arena anchor {a!r} forbidden when include_arena_anchors=False.")
     return tuple(anchors)
+
+
+def _build_gen8_optimizer(model: GalconGen8Transformer, lr: float) -> torch.optim.AdamW:
+    """Build AdamW with dampened LR/weight-decay on shared ``sec_fleet_bias`` to stop redirect drift."""
+    main_params: List[torch.nn.Parameter] = []
+    fleet_bias_params: List[torch.nn.Parameter] = []
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if name == "sec_fleet_bias":
+            fleet_bias_params.append(p)
+        else:
+            main_params.append(p)
+    groups: List[Dict[str, Any]] = [
+        {"params": main_params, "lr": float(lr), "lr_mult": 1.0, "weight_decay": 1e-4},
+    ]
+    if fleet_bias_params:
+        groups.append(
+            {"params": fleet_bias_params, "lr": float(lr) * 0.1, "lr_mult": 0.1, "weight_decay": 1e-3}
+        )
+    return torch.optim.AdamW(groups)
 
 
 def _pack_anchor_chunks(episodes: Sequence[Dict[str, Any]], num_workers: int) -> List[List[Dict[str, Any]]]:
@@ -1509,11 +1531,11 @@ class Gen8TensorBuffer:
         planet_mask = np.zeros((n_tot, max_p), dtype=np.bool_)
         legal_tgt = np.zeros((n_tot, max_p), dtype=np.bool_)
         sel_mask = np.zeros((n_tot, max_t), dtype=np.bool_)
-        raw_ships = np.zeros((n_tot, max_t), dtype=np.float16)
-        raw_x = np.zeros((n_tot, max_t), dtype=np.float16)
-        raw_y = np.zeros((n_tot, max_t), dtype=np.float16)
-        raw_p_rad = np.zeros((n_tot, max_p), dtype=np.float16)
-        raw_p_ships = np.zeros((n_tot, max_p), dtype=np.float16)
+        raw_ships = np.zeros((n_tot, max_t), dtype=np.float32)
+        raw_x = np.zeros((n_tot, max_t), dtype=np.float32)
+        raw_y = np.zeros((n_tot, max_t), dtype=np.float32)
+        raw_p_rad = np.zeros((n_tot, max_p), dtype=np.float32)
+        raw_p_ships = np.zeros((n_tot, max_p), dtype=np.float32)
         raw_p_own_sign = np.zeros((n_tot, max_p), dtype=np.int8)
 
         k_tgt = np.full((n_tot, k_max), -1, dtype=np.int16)
@@ -1652,11 +1674,11 @@ def _pack_episode_steps_to_buffer(
     legal_tgt = np.zeros((N, max_p), dtype=np.bool_)
     sel_mask = np.zeros((N, max_t), dtype=np.bool_)
     glob = np.zeros((N, GEN7_GLOB_DIM), dtype=np.float32)
-    raw_ships = np.zeros((N, max_t), dtype=np.float16)
-    raw_x = np.zeros((N, max_t), dtype=np.float16)
-    raw_y = np.zeros((N, max_t), dtype=np.float16)
-    raw_p_rad = np.zeros((N, max_p), dtype=np.float16)
-    raw_p_ships = np.zeros((N, max_p), dtype=np.float16)
+    raw_ships = np.zeros((N, max_t), dtype=np.float32)
+    raw_x = np.zeros((N, max_t), dtype=np.float32)
+    raw_y = np.zeros((N, max_t), dtype=np.float32)
+    raw_p_rad = np.zeros((N, max_p), dtype=np.float32)
+    raw_p_ships = np.zeros((N, max_p), dtype=np.float32)
     raw_p_own_sign = np.zeros((N, max_p), dtype=np.int8)
     map_diag = np.zeros(N, dtype=np.float32)
     fleet_speed = np.zeros(N, dtype=np.float32)
@@ -2167,6 +2189,7 @@ def _eval_gen8_ar_minibatch(
     k_max_open: int = GEN8_OPENING_K_MAX,
     k_max_mid: int = GEN8_MIDGAME_K_MAX,
     temperature: float = 1.0,
+    sec_fleet_prior_p: float = 0.06,
 ) -> Dict[str, torch.Tensor]:
     """Differentiably replay multi-step AR actions ``(k_tgt, k_pct, k_prim, k_sel)`` on minibatch."""
     B, T, _ = h_ent.shape
@@ -2208,6 +2231,7 @@ def _eval_gen8_ar_minibatch(
     ent_pct_sum = torch.zeros(B, dtype=torch.float32, device=dev)
     ent_sec_p_sum = torch.zeros(B, dtype=torch.float32, device=dev)
     ent_sec_f_sum = torch.zeros(B, dtype=torch.float32, device=dev)
+    kl_sec_f_sum = torch.zeros(B, dtype=torch.float32, device=dev)
     sec_f_p_sum = torch.zeros((), dtype=torch.float32, device=dev)
     sec_f_p_cnt = torch.zeros((), dtype=torch.float32, device=dev)
     logit_reg = torch.zeros((), dtype=torch.float32, device=dev)
@@ -2325,7 +2349,11 @@ def _eval_gen8_ar_minibatch(
             sec_f_mask[a_pos, k] = sm_f
             f_den = sm_f.float().sum(dim=-1).clamp_min(1.0)
             ent_sec_f_sum[a_pos] = ent_sec_f_sum[a_pos] + (s_ent[:, max_p:] * sm_f.float()).sum(dim=-1) / f_den
-            sec_f_p_sum = sec_f_p_sum + (s_p[:, max_p:] * sm_f.float()).sum()
+            rho_f = min(0.45, max(1e-4, float(sec_fleet_prior_p))) if float(sec_fleet_prior_p) > 0.0 else 0.06
+            sf_p = s_p[:, max_p:]
+            s_kl_f = sf_p * torch.log(sf_p / rho_f) + (1.0 - sf_p) * torch.log((1.0 - sf_p) / (1.0 - rho_f))
+            kl_sec_f_sum[a_pos] = kl_sec_f_sum[a_pos] + (s_kl_f * sm_f.float()).sum(dim=-1) / f_den
+            sec_f_p_sum = sec_f_p_sum + (sf_p * sm_f.float()).sum()
             sec_f_p_cnt = sec_f_p_cnt + sm_f.float().sum()
         sc_fin = torch.where(sec_mask, sec_l_a, torch.zeros_like(sec_l_a))
         logit_reg = logit_reg + F.relu(sc_fin.abs() - 12.0).pow(2).mean()
@@ -2371,6 +2399,7 @@ def _eval_gen8_ar_minibatch(
         "ent_pct": ent_pct_sum,
         "ent_sec_p": ent_sec_p_sum,
         "ent_sec_f": ent_sec_f_sum,
+        "kl_sec_f": kl_sec_f_sum,
         "sec_f_p_mean": sec_f_p_sum / sec_f_p_cnt.clamp_min(1.0),
         "sec_f_p_has": sec_f_p_cnt > 0.5,
         "logit_reg": logit_reg,
@@ -2473,6 +2502,7 @@ def gen8_ppo_exit_update(
     pct_ent_coef: float = 0.0005,
     sec_planet_ent_coef: float = 0.015,
     sec_fleet_ent_coef: float = 0.002,
+    sec_fleet_prior_p: float = 0.06,
     logit_reg_coef: float = 1.0e-4,
     temperature: float = 1.0,
     max_grad_norm: float = 1.0,
@@ -2551,6 +2581,7 @@ def gen8_ppo_exit_update(
                         mb["k_tgt"], mb["k_pct"], mb["k_prim"], mb["k_sel"],
                         max_p=max_p,
                         temperature=1.0 if supervised_only else float(temperature),
+                        sec_fleet_prior_p=float(sec_fleet_prior_p),
                     )
 
                 zero = torch.zeros((), dtype=torch.float32, device=device)
@@ -2672,8 +2703,9 @@ def gen8_ppo_exit_update(
                                 d_sp = d_sp.clamp(-10.0, 10.0)
                                 r_sp = torch.exp(d_sp)
                                 ppo_sp = -torch.minimum(r_sp[sp_rows] * adv_r[sp_rows], r_sp[sp_rows].clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_r[sp_rows]).mean()
+                                kl_sp = ((r_sp[sp_rows] - 1.0) - d_sp[sp_rows]).mean()
                             else:
-                                ppo_sp = zero
+                                ppo_sp, kl_sp = zero, zero
 
                             if ev["sec_f_mask"].shape[-1] > 0:
                                 sf_p = ev["sec_f_mask"] & pol_r.unsqueeze(1).unsqueeze(2)
@@ -2684,10 +2716,11 @@ def gen8_ppo_exit_update(
                                     d_sf = d_sf.clamp(-10.0, 10.0)
                                     r_sf = torch.exp(d_sf)
                                     ppo_sf = -torch.minimum(r_sf[sf_rows] * adv_r[sf_rows], r_sf[sf_rows].clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_r[sf_rows]).mean()
+                                    kl_sf = ((r_sf[sf_rows] - 1.0) - d_sf[sf_rows]).mean()
                                 else:
-                                    ppo_sf = zero
+                                    ppo_sf, kl_sf = zero, zero
                             else:
-                                ppo_sf = zero
+                                ppo_sf, kl_sf = zero, zero
 
                             pm_p = pm & pol_r.unsqueeze(1)
                             pc_rows = pm_p.any(dim=-1)
@@ -2697,17 +2730,20 @@ def gen8_ppo_exit_update(
                                 d_pc = d_pc.clamp(-10.0, 10.0)
                                 r_pc = torch.exp(d_pc)
                                 ppo_pc = -torch.minimum(r_pc[pc_rows] * adv_r[pc_rows], r_pc[pc_rows].clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_r[pc_rows]).mean()
+                                kl_pc = ((r_pc[pc_rows] - 1.0) - d_pc[pc_rows]).mean()
                             else:
-                                ppo_pc = zero
+                                ppo_pc, kl_pc = zero, zero
 
-                            kl_sub = ((r_t[a_rows] - 1.0) - d_t[a_rows]).mean()
+                            kl_t = ((r_t[a_rows] - 1.0) - d_t[a_rows]).mean()
+                            kl_pr = ((r_pr[a_rows] - 1.0) - d_pr[a_rows]).mean()
+                            kl_sub = 0.40 * kl_t + 0.20 * kl_pr + 0.15 * kl_pc + 0.15 * kl_sp + 0.10 * kl_sf
                         else:
                             ppo_t = ppo_pr = ppo_sp = ppo_sf = ppo_pc = kl_sub = zero
 
                         ppo_loss = ppo_g + 0.50 * ppo_t + 0.35 * ppo_pr + 0.30 * ppo_pc + 0.30 * ppo_sp + 0.15 * ppo_sf
-                        mb_kl = float(0.6 * kl_g.item() + 0.4 * kl_sub.item())
+                        mb_kl = float(0.45 * kl_g.item() + 0.55 * kl_sub.item())
 
-                        # Decoupled entropy bonuses (keeps HOLD alive while crushing fleet redirect spam!)
+                        # Decoupled entropy bonuses + KL-to-prior fleet regularizer (avoids 0.50 greedy knife-edge!)
                         pf = pol_r.float()
                         p_den = pf.sum().clamp_min(1.0)
                         eg_m = (ev["ent_gate"] * pf).sum() / p_den
@@ -2716,13 +2752,19 @@ def gen8_ppo_exit_update(
                         epc_m = (ev["ent_pct"] * pf).sum() / p_den
                         esp_m = (ev["ent_sec_p"] * pf).sum() / p_den
                         esf_m = (ev["ent_sec_f"] * pf).sum() / p_den
+                        ksf_m = (ev["kl_sec_f"] * pf).sum() / p_den
+                        sec_f_term = (
+                            -float(sec_fleet_ent_coef) * ksf_m
+                            if float(sec_fleet_prior_p) > 0.0
+                            else float(sec_fleet_ent_coef) * esf_m
+                        )
                         ent_bonus = (
                             float(gate_ent_coef) * eg_m
                             + float(tgt_ent_coef) * et_m
                             + float(prim_ent_coef) * epr_m
                             + float(pct_ent_coef) * epc_m
                             + float(sec_planet_ent_coef) * esp_m
-                            + float(sec_fleet_ent_coef) * esf_m
+                            + sec_f_term
                         )
                         metrics["ent_gate"] += float(eg_m.item())
                         metrics["ent_sec_p"] += float(esp_m.item())
@@ -3120,9 +3162,9 @@ def bootstrap_from_gen7(
                         coo_c = np.concatenate([obs["coords"][r, p_sl], obs["coords"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["coords"][r, p_sl].astype(np.float16)
                         ft_c = np.concatenate([obs["ftgt"][r, p_sl], obs["ftgt"][r, f_sl]], axis=0).astype(np.int16) if fc > 0 else obs["ftgt"][r, p_sl].astype(np.int16)
                         sm_c = np.concatenate([obs["sel_mask"][r, p_sl], obs["sel_mask"][r, f_sl]], axis=0).astype(np.uint8) if fc > 0 else obs["sel_mask"][r, p_sl].astype(np.uint8)
-                        rsh_c = np.concatenate([obs["raw_ships"][r, p_sl], obs["raw_ships"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["raw_ships"][r, p_sl].astype(np.float16)
-                        rx_c = np.concatenate([obs["raw_x"][r, p_sl], obs["raw_x"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["raw_x"][r, p_sl].astype(np.float16)
-                        ry_c = np.concatenate([obs["raw_y"][r, p_sl], obs["raw_y"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["raw_y"][r, p_sl].astype(np.float16)
+                        rsh_c = np.concatenate([obs["raw_ships"][r, p_sl], obs["raw_ships"][r, f_sl]], axis=0).astype(np.float32) if fc > 0 else obs["raw_ships"][r, p_sl].astype(np.float32)
+                        rx_c = np.concatenate([obs["raw_x"][r, p_sl], obs["raw_x"][r, f_sl]], axis=0).astype(np.float32) if fc > 0 else obs["raw_x"][r, p_sl].astype(np.float32)
+                        ry_c = np.concatenate([obs["raw_y"][r, p_sl], obs["raw_y"][r, f_sl]], axis=0).astype(np.float32) if fc > 0 else obs["raw_y"][r, p_sl].astype(np.float32)
                         ks_c = np.concatenate([k_sel[r, :, p_sl], k_sel[r, :, f_sl]], axis=1).astype(np.uint8) if fc > 0 else k_sel[r, :, p_sl].astype(np.uint8)
                         kpr_c = k_prim[r].astype(np.int16, copy=True)
                         if max_p > pc:
@@ -3142,8 +3184,8 @@ def bootstrap_from_gen7(
                                 "raw_ships": rsh_c,
                                 "raw_x": rx_c,
                                 "raw_y": ry_c,
-                                "raw_p_rad": obs["raw_p_rad"][r, :pc].astype(np.float16),
-                                "raw_p_ships": obs["raw_p_ships"][r, :pc].astype(np.float16),
+                                "raw_p_rad": obs["raw_p_rad"][r, :pc].astype(np.float32),
+                                "raw_p_ships": obs["raw_p_ships"][r, :pc].astype(np.float32),
                                 "raw_p_own_sign": np.round(obs["raw_p_own_sign"][r, :pc]).astype(np.int8),
                                 "map_diag": float(obs["map_diag"][r]),
                                 "fleet_speed": float(obs["fleet_speed"][r]),
@@ -3301,11 +3343,13 @@ def train_selfplay_gen8(
     anchor_every: int = 2,
     anchor_workers: int = 6,
     include_own_anchors: bool = True,
+    include_arena_anchors: bool = False,
     ppo_epochs: int = 3,
     batch_size: int = 1024,
     lr: float = 8.0e-5,
     lr_end: float = 1.5e-5,
     total_iters_sched: int = 600,
+    lr_iter_offset: int = 0,
     clip_eps: float = 0.20,
     target_kl: float = 0.035,
     gamma: float = 0.995,
@@ -3324,6 +3368,7 @@ def train_selfplay_gen8(
     pct_ent_coef: float = 0.0005,
     sec_planet_ent_coef: float = 0.015,
     sec_fleet_ent_coef: float = 0.002,
+    sec_fleet_prior_p: float = 0.06,
     logit_reg_coef: float = 1.0e-4,
     temperature: float = 1.0,
     snap_every: int = 25,
@@ -3352,7 +3397,7 @@ def train_selfplay_gen8(
         mcfg = {k: v for k, v in dict(st_blob["model_config"]).items() if k != "model_class"}
         model = GalconGen8Transformer(**mcfg).to(device)
         loaded_aux = load_gen8_state_dict(model, st_blob["model_state_dict"])
-        optimizer = torch.optim.AdamW(model.parameters(), lr=float(lr), weight_decay=1e-4)
+        optimizer = _build_gen8_optimizer(model, lr=float(lr))
         if "optimizer_state_dict" in st_blob:
             try:
                 optimizer.load_state_dict(st_blob["optimizer_state_dict"])
@@ -3373,7 +3418,7 @@ def train_selfplay_gen8(
         # Check whether aux keys were present in init_ckpt
         raw_blob = torch.load(str(init_ckpt), map_location="cpu", weights_only=False)
         loaded_aux = any(k.startswith("aux_own_head.") for k in raw_blob.get("model_state_dict", {}).keys())
-        optimizer = torch.optim.AdamW(model.parameters(), lr=float(lr), weight_decay=1e-4)
+        optimizer = _build_gen8_optimizer(model, lr=float(lr))
         total_games = int(imeta.get("total_games", 0))
         print(
             f"[gen8] Warm-started from {Path(init_ckpt).name} (loaded_aux={loaded_aux}) on {device}",
@@ -3383,14 +3428,18 @@ def train_selfplay_gen8(
         model = build_galcon_gen8_transformer(
             d_model=d_model, n_heads=n_heads, n_layers=n_layers, dim_ff=dim_ff
         ).to(device)
-        optimizer = torch.optim.AdamW(model.parameters(), lr=float(lr), weight_decay=1e-4)
+        optimizer = _build_gen8_optimizer(model, lr=float(lr))
         print(f"[gen8] Initialized fresh GalconGen8Transformer ({model.config}) on {device}", flush=True)
 
     # Seed initial snapshot if pool empty
     if not pool.entries:
         pool.add_snapshot(model, step=start_iter, tag="seed", pinned=True)
 
-    anchors = _resolve_gen8_anchors(arena_root=arena_root, include_own_models=include_own_anchors)
+    anchors = _resolve_gen8_anchors(
+        arena_root=arena_root,
+        include_own_models=include_own_anchors,
+        include_arena_anchors=include_arena_anchors,
+    )
     tb_writer = None
     if tb_logdir is not None:
         try:
@@ -3422,11 +3471,12 @@ def train_selfplay_gen8(
         with Gen8VecEnv(n_env_eff, max_p=max_p, max_f=GEN8_MAX_FLEETS, n_threads=cpp_threads) as env:
             for it in range(start_iter, end_iter):
                 it_t0 = time.time()
-                # Cosine LR schedule across total_iters_sched
-                prog = min(1.0, float(it) / max(1.0, float(total_iters_sched)))
+                # Cosine LR schedule across total_iters_sched (supports clean warm restarts via lr_iter_offset)
+                eff_it = max(0, int(it) - int(lr_iter_offset))
+                prog = min(1.0, float(eff_it) / max(1.0, float(total_iters_sched)))
                 cur_lr = float(lr_end) + 0.5 * (float(lr) - float(lr_end)) * (1.0 + math.cos(math.pi * prog))
                 for pg in optimizer.param_groups:
-                    pg["lr"] = cur_lr
+                    pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0))
 
                 # Decide live self-play vs PFSP league env assignment
                 n_live = max(1, int(round(n_env_eff * float(live_frac))))
@@ -3689,9 +3739,9 @@ def train_selfplay_gen8(
                         coo_c = np.concatenate([obs["coords"][r, p_sl], obs["coords"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["coords"][r, p_sl].astype(np.float16)
                         ft_c = np.concatenate([obs["ftgt"][r, p_sl], obs["ftgt"][r, f_sl]], axis=0).astype(np.int16) if fc > 0 else obs["ftgt"][r, p_sl].astype(np.int16)
                         sm_c = np.concatenate([obs["sel_mask"][r, p_sl], obs["sel_mask"][r, f_sl]], axis=0).astype(np.uint8) if fc > 0 else obs["sel_mask"][r, p_sl].astype(np.uint8)
-                        rsh_c = np.concatenate([obs["raw_ships"][r, p_sl], obs["raw_ships"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["raw_ships"][r, p_sl].astype(np.float16)
-                        rx_c = np.concatenate([obs["raw_x"][r, p_sl], obs["raw_x"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["raw_x"][r, p_sl].astype(np.float16)
-                        ry_c = np.concatenate([obs["raw_y"][r, p_sl], obs["raw_y"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["raw_y"][r, p_sl].astype(np.float16)
+                        rsh_c = np.concatenate([obs["raw_ships"][r, p_sl], obs["raw_ships"][r, f_sl]], axis=0).astype(np.float32) if fc > 0 else obs["raw_ships"][r, p_sl].astype(np.float32)
+                        rx_c = np.concatenate([obs["raw_x"][r, p_sl], obs["raw_x"][r, f_sl]], axis=0).astype(np.float32) if fc > 0 else obs["raw_x"][r, p_sl].astype(np.float32)
+                        ry_c = np.concatenate([obs["raw_y"][r, p_sl], obs["raw_y"][r, f_sl]], axis=0).astype(np.float32) if fc > 0 else obs["raw_y"][r, p_sl].astype(np.float32)
                         ks_c = np.concatenate([all_sel[r, :, p_sl], all_sel[r, :, f_sl]], axis=1).astype(np.uint8) if fc > 0 else all_sel[r, :, p_sl].astype(np.uint8)
                         lps_c = np.concatenate([pol_out["lp_sec"][li, :, p_sl], pol_out["lp_sec"][li, :, f_sl]], axis=1).astype(np.float16) if fc > 0 else pol_out["lp_sec"][li, :, p_sl].astype(np.float16)
                         kpr_c = all_prim[r].astype(np.int16, copy=True)
@@ -3714,8 +3764,8 @@ def train_selfplay_gen8(
                                 "raw_ships": rsh_c,
                                 "raw_x": rx_c,
                                 "raw_y": ry_c,
-                                "raw_p_rad": obs["raw_p_rad"][r, :pc].astype(np.float16),
-                                "raw_p_ships": obs["raw_p_ships"][r, :pc].astype(np.float16),
+                                "raw_p_rad": obs["raw_p_rad"][r, :pc].astype(np.float32),
+                                "raw_p_ships": obs["raw_p_ships"][r, :pc].astype(np.float32),
                                 "raw_p_own_sign": np.round(obs["raw_p_own_sign"][r, :pc]).astype(np.int8),
                                 "map_diag": float(obs["map_diag"][r]),
                                 "fleet_speed": float(obs["fleet_speed"][r]),
@@ -3866,6 +3916,7 @@ def train_selfplay_gen8(
                     pct_ent_coef=float(pct_ent_coef),
                     sec_planet_ent_coef=float(sec_planet_ent_coef),
                     sec_fleet_ent_coef=float(sec_fleet_ent_coef),
+                    sec_fleet_prior_p=float(sec_fleet_prior_p),
                     logit_reg_coef=float(logit_reg_coef),
                     temperature=float(temperature),
                     rng=rng,
@@ -3922,6 +3973,7 @@ def train_selfplay_gen8(
 
                 last_iter_summary = {
                     "iter": it + 1,
+                    "lr": float(cur_lr),
                     "total_games": total_games,
                     "total_transitions": total_transitions,
                     "hold_pct": round(hold_pct, 2),
@@ -4010,11 +4062,13 @@ def train_opening_gen8(
     anchor_every: int = 2,
     anchor_workers: int = 6,
     include_own_anchors: bool = True,
+    include_arena_anchors: bool = False,
     ppo_epochs: int = 3,
     batch_size: int = 1024,
     lr: float = 6.0e-5,
     lr_end: float = 1.0e-5,
     total_iters_sched: int = 400,
+    lr_iter_offset: int = 0,
     clip_eps: float = 0.20,
     target_kl: float = 0.035,
     gamma: float = 0.995,
@@ -4033,6 +4087,7 @@ def train_opening_gen8(
     pct_ent_coef: float = 0.0005,
     sec_planet_ent_coef: float = 0.005,
     sec_fleet_ent_coef: float = 0.0002,
+    sec_fleet_prior_p: float = 0.06,
     logit_reg_coef: float = 1.0e-4,
     temperature: float = 1.0,
     snap_every: int = 20,
@@ -4075,7 +4130,7 @@ def train_opening_gen8(
         ocfg = {k: v for k, v in dict(st_blob["model_config"]).items() if k != "model_class"}
         opening_model = GalconGen8Transformer(**ocfg).to(device)
         loaded_aux = load_gen8_state_dict(opening_model, st_blob["model_state_dict"])
-        optimizer = torch.optim.AdamW(opening_model.parameters(), lr=float(lr), weight_decay=1e-4)
+        optimizer = _build_gen8_optimizer(opening_model, lr=float(lr))
         if "optimizer_state_dict" in st_blob:
             try:
                 optimizer.load_state_dict(st_blob["optimizer_state_dict"])
@@ -4095,25 +4150,29 @@ def train_opening_gen8(
         opening_model = (io if io is not None else im).to(device)
         for p in opening_model.parameters():
             p.requires_grad_(True)
-        optimizer = torch.optim.AdamW(opening_model.parameters(), lr=float(lr), weight_decay=1e-4)
+        optimizer = _build_gen8_optimizer(opening_model, lr=float(lr))
         print(f"[gen8 opening] Warm-started opening net from {Path(init_ckpt).name} on {device}", flush=True)
     elif bundled_open is not None:
         opening_model = bundled_open.to(device)
         for p in opening_model.parameters():
             p.requires_grad_(True)
-        optimizer = torch.optim.AdamW(opening_model.parameters(), lr=float(lr), weight_decay=1e-4)
+        optimizer = _build_gen8_optimizer(opening_model, lr=float(lr))
         print(f"[gen8 opening] Warm-started opening net from bundled opening in {main_p.name}", flush=True)
     else:
         opening_model = copy.deepcopy(main_model).to(device)
         for p in opening_model.parameters():
             p.requires_grad_(True)
-        optimizer = torch.optim.AdamW(opening_model.parameters(), lr=float(lr), weight_decay=1e-4)
+        optimizer = _build_gen8_optimizer(opening_model, lr=float(lr))
         print(f"[gen8 opening] Cloned main_model ({main_p.name}) as Stage 2 opening specialist on {device}", flush=True)
 
     if not pool.entries:
         pool.add_snapshot(opening_model, step=start_iter, tag="seed_main", pinned=True)
 
-    anchors = _resolve_gen8_anchors(arena_root=arena_root, include_own_models=include_own_anchors)
+    anchors = _resolve_gen8_anchors(
+        arena_root=arena_root,
+        include_own_models=include_own_anchors,
+        include_arena_anchors=include_arena_anchors,
+    )
     tb_writer = None
     if tb_logdir is not None:
         try:
@@ -4147,10 +4206,11 @@ def train_opening_gen8(
         with Gen8VecEnv(n_env_eff, max_p=max_p, max_f=GEN8_MAX_FLEETS, n_threads=cpp_threads) as env:
             for it in range(start_iter, end_iter):
                 it_t0 = time.time()
-                prog = min(1.0, float(it) / max(1.0, float(total_iters_sched)))
+                eff_it = max(0, int(it) - int(lr_iter_offset))
+                prog = min(1.0, float(eff_it) / max(1.0, float(total_iters_sched)))
                 cur_lr = float(lr_end) + 0.5 * (float(lr) - float(lr_end)) * (1.0 + math.cos(math.pi * prog))
                 for pg in optimizer.param_groups:
-                    pg["lr"] = cur_lr
+                    pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0))
 
                 n_live = max(1, int(round(n_env_eff * float(live_frac))))
                 if not pool.entries:
@@ -4607,6 +4667,7 @@ def train_opening_gen8(
                     pct_ent_coef=float(pct_ent_coef),
                     sec_planet_ent_coef=float(sec_planet_ent_coef),
                     sec_fleet_ent_coef=float(sec_fleet_ent_coef),
+                    sec_fleet_prior_p=float(sec_fleet_prior_p),
                     logit_reg_coef=float(logit_reg_coef),
                     temperature=float(temperature),
                     rng=rng,
@@ -4649,6 +4710,7 @@ def train_opening_gen8(
 
                 last_iter_summary = {
                     "iter": it + 1,
+                    "lr": float(cur_lr),
                     "total_games": total_games,
                     "total_transitions": total_transitions,
                     "hold_pct": round(hold_pct, 2),
@@ -4768,11 +4830,13 @@ def _build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--anchor-every", type=int, default=2)
     ps.add_argument("--anchor-workers", type=int, default=6)
     ps.add_argument("--no-own-anchors", action="store_true")
+    ps.add_argument("--include-arena-anchors", action="store_true")
     ps.add_argument("--ppo-epochs", type=int, default=3)
     ps.add_argument("--batch-size", type=int, default=1024)
     ps.add_argument("--lr", type=float, default=8.0e-5)
     ps.add_argument("--lr-end", type=float, default=1.5e-5)
     ps.add_argument("--total-iters-sched", type=int, default=600)
+    ps.add_argument("--lr-iter-offset", type=int, default=0)
     ps.add_argument("--clip-eps", type=float, default=0.20)
     ps.add_argument("--target-kl", type=float, default=0.035)
     ps.add_argument("--gamma", type=float, default=0.995)
@@ -4791,6 +4855,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--pct-ent-coef", type=float, default=0.0005)
     ps.add_argument("--sec-planet-ent-coef", type=float, default=0.015)
     ps.add_argument("--sec-fleet-ent-coef", type=float, default=0.002)
+    ps.add_argument("--sec-fleet-prior-p", type=float, default=0.06)
     ps.add_argument("--logit-reg-coef", type=float, default=1.0e-4)
     ps.add_argument("--temperature", type=float, default=1.0)
     ps.add_argument("--snap-every", type=int, default=25)
@@ -4823,11 +4888,13 @@ def _build_parser() -> argparse.ArgumentParser:
     po.add_argument("--anchor-every", type=int, default=2)
     po.add_argument("--anchor-workers", type=int, default=6)
     po.add_argument("--no-own-anchors", action="store_true")
+    po.add_argument("--include-arena-anchors", action="store_true")
     po.add_argument("--ppo-epochs", type=int, default=3)
     po.add_argument("--batch-size", type=int, default=1024)
     po.add_argument("--lr", type=float, default=6.0e-5)
     po.add_argument("--lr-end", type=float, default=1.0e-5)
     po.add_argument("--total-iters-sched", type=int, default=400)
+    po.add_argument("--lr-iter-offset", type=int, default=0)
     po.add_argument("--clip-eps", type=float, default=0.20)
     po.add_argument("--target-kl", type=float, default=0.035)
     po.add_argument("--gamma", type=float, default=0.995)
@@ -4846,6 +4913,7 @@ def _build_parser() -> argparse.ArgumentParser:
     po.add_argument("--pct-ent-coef", type=float, default=0.0005)
     po.add_argument("--sec-planet-ent-coef", type=float, default=0.005)
     po.add_argument("--sec-fleet-ent-coef", type=float, default=0.0002)
+    po.add_argument("--sec-fleet-prior-p", type=float, default=0.06)
     po.add_argument("--logit-reg-coef", type=float, default=1.0e-4)
     po.add_argument("--temperature", type=float, default=1.0)
     po.add_argument("--snap-every", type=int, default=20)
@@ -4909,11 +4977,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             anchor_every=args.anchor_every,
             anchor_workers=args.anchor_workers,
             include_own_anchors=not args.no_own_anchors,
+            include_arena_anchors=bool(args.include_arena_anchors),
             ppo_epochs=args.ppo_epochs,
             batch_size=args.batch_size,
             lr=args.lr,
             lr_end=args.lr_end,
             total_iters_sched=args.total_iters_sched,
+            lr_iter_offset=args.lr_iter_offset,
             clip_eps=args.clip_eps,
             target_kl=args.target_kl,
             gamma=args.gamma,
@@ -4932,6 +5002,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             pct_ent_coef=args.pct_ent_coef,
             sec_planet_ent_coef=args.sec_planet_ent_coef,
             sec_fleet_ent_coef=args.sec_fleet_ent_coef,
+            sec_fleet_prior_p=args.sec_fleet_prior_p,
             logit_reg_coef=args.logit_reg_coef,
             temperature=args.temperature,
             snap_every=args.snap_every,
@@ -4966,11 +5037,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             anchor_every=args.anchor_every,
             anchor_workers=args.anchor_workers,
             include_own_anchors=not args.no_own_anchors,
+            include_arena_anchors=bool(args.include_arena_anchors),
             ppo_epochs=args.ppo_epochs,
             batch_size=args.batch_size,
             lr=args.lr,
             lr_end=args.lr_end,
             total_iters_sched=args.total_iters_sched,
+            lr_iter_offset=args.lr_iter_offset,
             clip_eps=args.clip_eps,
             target_kl=args.target_kl,
             gamma=args.gamma,
@@ -4989,6 +5062,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             pct_ent_coef=args.pct_ent_coef,
             sec_planet_ent_coef=args.sec_planet_ent_coef,
             sec_fleet_ent_coef=args.sec_fleet_ent_coef,
+            sec_fleet_prior_p=args.sec_fleet_prior_p,
             logit_reg_coef=args.logit_reg_coef,
             temperature=args.temperature,
             snap_every=args.snap_every,

@@ -121,23 +121,27 @@ def build_or_load_gen8_val_probe_tape(
     *,
     ckpt_path: str | Path,
     arena_root: Path = DEFAULT_ARENA_ROOT,
-    opp_spec: str = "arena:waffleopt",
+    opp_spec: str = "self",
     seeds: Sequence[int] = DEFAULT_TAPE_SEEDS,
     force_rebuild: bool = False,
 ) -> Dict[str, np.ndarray]:
-    """Create once (or load cached) a fixed held-out trajectory tape with full Gen 8 raw fields."""
+    """Create once (or load cached) a balanced pure self-play trajectory tape with full Gen 8 raw fields."""
     tp = Path(tape_path)
-    req_keys = ("tok", "raw_ships", "raw_x", "raw_p_rad", "sel_mask", "outcome")
+    req_keys = ("tok", "raw_ships", "raw_x", "raw_p_rad", "sel_mask", "outcome", "tape_version")
     if tp.is_file() and not force_rebuild:
         try:
             with np.load(str(tp)) as z:
-                if all(k in z for k in req_keys) and len(z["outcome"]) >= 16:
+                if (
+                    all(k in z for k in req_keys)
+                    and int(z["tape_version"][0]) >= 2
+                    and len(z["outcome"]) >= 16
+                ):
                     return {k: z[k] for k in z.files}
         except Exception:
             pass
 
     agent = GalconGen8Agent(ckpt_path, device="cpu")
-    opp = _make_probe_opp(opp_spec, arena_root)
+    opp = GalconGen8Agent(ckpt_path, device="cpu") if str(opp_spec).lower() == "self" else _make_probe_opp(opp_spec, arena_root)
     max_p = GEN8_MAX_PLANETS
     max_f = GEN8_MAX_FLEETS
     max_t = max_p + max_f
@@ -257,6 +261,7 @@ def build_or_load_gen8_val_probe_tape(
         "fleet_speed": np.asarray(rows["fleet_speed"], dtype=np.float32),
         "is_open": np.asarray(rows["is_open"], dtype=np.bool_),
         "outcome": np.asarray(rows["outcome"], dtype=np.float32),
+        "tape_version": np.asarray([2], dtype=np.int32),
     }
     tp.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(str(tp), **tape)
