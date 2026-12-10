@@ -27,6 +27,7 @@
     "lr_end_ref": 1.5e-05,
     "lr_bs_exponent": 0.35,
     "total_iters_sched": 1200,
+    "lr_iter_offset": 0,
     "clip_eps": 0.2,
     "target_kl": 0.035,
     "gamma": 0.995,
@@ -52,12 +53,14 @@
     "prim_ent_coef": 0.0005,
     "pct_ent_coef": 0.0005,
     "sec_planet_ent_coef": 0.004,
-    "sec_fleet_ent_coef": 0.0,
+    "sec_fleet_ent_coef": 0.003,
+    "sec_fleet_prior_p": 0.06,
     "logit_reg_coef": 0.0001,
     "temperature": 1.0,
     "snap_every": 30,
     "max_pool": 24,
     "include_own_anchors": true,
+    "include_arena_anchors": false,
     "tiers": {
       "t4": {
         "envs": 96,

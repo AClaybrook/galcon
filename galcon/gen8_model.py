@@ -1366,6 +1366,117 @@ def _make_tick0_split_candidate(sim: GalconSim, player: int) -> List[Order]:
     return orders if len(orders) >= 2 else []
 
 
+def _make_tactical_redirect_candidate(
+    sim: GalconSim,
+    player: int,
+    ar_orders: List[Order],
+    enc: EncodedGen7State,
+    tok8: torch.Tensor,
+    max_p: int,
+) -> List[Order]:
+    """Symmetric tactical fleet-redirect candidate for Search v3_clean (mirrors ExIt c6)."""
+    if not getattr(sim, "allow_redirect", True):
+        return []
+    p_cnt = len(enc.planet_ids)
+    f_cnt = len(enc.fleet_ids)
+    if p_cnt == 0 or f_cnt == 0 or tok8.shape[1] <= max_p:
+        return []
+    f_avail = min(f_cnt, int(tok8.shape[1]) - max_p)
+    if f_avail <= 0:
+        return []
+
+    t8 = tok8[0].detach().cpu().numpy()
+    proj8 = t8[:p_cnt, 28] * 100.0
+    tneed = t8[:p_cnt, 34] * 100.0
+    fl_surp = t8[max_p : max_p + f_avail, 41]
+    fl_crit = t8[max_p : max_p + f_avail, 45]
+    pid_to_slot = {int(pid): idx for idx, pid in enumerate(enc.planet_ids)}
+    spd = max(1.0, float(sim.fleet_speed))
+
+    div_fleets: List[Tuple[int, float, int, int, Any]] = []  # (prio, ships, fid, cur_slot, fl)
+    for fi in range(f_avail):
+        fid = int(enc.fleet_ids[fi])
+        fl = sim.fleets.get(fid)
+        if fl is None or fl.owner != player:
+            continue
+        sh_f = float(fl.ships)
+        if sh_f < 3.0:
+            continue
+        ct = pid_to_slot.get(int(fl.target), -1)
+        is_surplus = float(fl_surp[fi]) > 0.5
+        is_doomed = (float(fl_crit[fi]) < 0.5) and (0 <= ct < p_cnt) and (float(proj8[ct]) < -4.0)
+        if is_surplus or is_doomed:
+            div_fleets.append((2, sh_f, fid, ct, fl))
+        elif sh_f >= 4.0:
+            div_fleets.append((1, sh_f, fid, ct, fl))
+    if not div_fleets:
+        return []
+    div_fleets.sort(key=lambda x: (-x[0], -x[1]))
+
+    best_score = -1.0
+    best_pid = -1
+    best_fids: List[int] = []
+    for pj in range(p_cnt):
+        if not enc.legal_targets[pj]:
+            continue
+        pid = int(enc.planet_ids[pj])
+        p = sim.planets.get(pid)
+        if p is None:
+            continue
+        avail_f = [(prio, sh_f, fid, fl) for prio, sh_f, fid, ct, fl in div_fleets if ct != pj]
+        if not avail_f:
+            continue
+        pr8_j = float(proj8[pj])
+        need_j = float(tneed[pj])
+        is_rescue = (p.owner == player) and (pr8_j < -1.0)
+        if not is_rescue and p.owner == player:
+            continue
+        target_need = (-pr8_j + 2.0) if is_rescue else (need_j + 2.0)
+        chosen: List[int] = []
+        tot_sh = 0.0
+        eta_sum = 0.0
+        has_free = False
+        for prio, sh_f, fid, fl in avail_f[:3]:
+            chosen.append(fid)
+            tot_sh += sh_f
+            if prio >= 2:
+                has_free = True
+            d_f = math.hypot(float(p.x) - float(fl.x), float(p.y) - float(fl.y))
+            eta_sum += max(0.25, max(0.0, d_f - float(p.radius) - 4.0) / spd)
+            if tot_sh >= target_need * 1.15:
+                break
+        if not chosen:
+            continue
+        mean_eta = eta_sum / len(chosen)
+        if is_rescue:
+            if tot_sh + pr8_j < -3.0:
+                continue
+            sc = 100.0 + (float(p.production) + 15.0) / (mean_eta + 1.5)
+        else:
+            min_cov = 0.60 if has_free else 0.85
+            if target_need < 1.0 or tot_sh < target_need * min_cov:
+                continue
+            sc = (float(p.production) + 10.0) / ((target_need + 6.0) * (mean_eta + 1.5))
+            if has_free:
+                sc *= 1.5
+        if sc > best_score:
+            best_score = sc
+            best_pid = pid
+            best_fids = chosen
+
+    if best_pid < 0 or not best_fids:
+        return []
+
+    used_fids = set(best_fids)
+    # Pair tactical redirects with non-conflicting AR orders (drop any existing RedirOrder on same fleet)
+    out: List[Order] = [
+        o for o in ar_orders if not (isinstance(o, RedirOrder) and int(o.fleet_id) in used_fids)
+    ]
+    for fid in best_fids:
+        out.append(RedirOrder(fleet_id=fid, dst_id=best_pid))
+    return out
+
+
 class GalconGen8SearchAgent(GalconGen8Agent):
     """Fast opening-aware, C++-accelerated 1-ply (optional 2-ply) lookahead search over ``GalconGen8Transformer``."""
 
@@ -1382,7 +1493,7 @@ class GalconGen8SearchAgent(GalconGen8Agent):
         redir_threshold: float = GEN8_DEFAULT_REDIR_THRESHOLD,
         search_start_t: float = 2.0,
         top_k: int = 3,
-        max_candidates: int = 6,
+        max_candidates: int = 8,
         rollout_horizon_open: int = 10,
         rollout_horizon_mid: int = 8,
         heur_horizon: int = 24,
@@ -1901,6 +2012,16 @@ class GalconGen8SearchAgent(GalconGen8Agent):
         t0_split = _make_tick0_split_candidate(sim, player)
         if t0_split:
             _add(t0_split, -0.20)
+
+        # Redirect discipline candidates: c2 (redirect-stripped AR) + c6 (tactical fleet redirect)
+        if any(isinstance(o, RedirOrder) for o in ar_orders):
+            c_noredir = [o for o in ar_orders if not isinstance(o, RedirOrder)]
+            _add(c_noredir, -0.08)
+        c_tact_redir = _make_tactical_redirect_candidate(
+            sim, player, ar_orders, enc, tok8, int(batch["max_p"])
+        )
+        if c_tact_redir:
+            _add(c_tact_redir, -0.10)
 
         # Pin BOTH ar_orders (slot 0) and HOLD so multi-order policy moves are never evicted
         pinned_keys = [ar_key]

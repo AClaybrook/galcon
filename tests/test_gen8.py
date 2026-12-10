@@ -495,3 +495,94 @@ def test_gen8_search_v3_pinned_ar_and_reactive_2ply() -> None:
     # Zero-margin search exercises full 1-ply + reactive 2-ply verification path cleanly
     v3_ords = ag_v3.act(sim, 1)
     assert isinstance(v3_ords, list)
+
+
+def test_gen8_purity_kl_prior_and_search_redir_candidates() -> None:
+    """Verify default anchor purity, KL-to-prior sec_fleet regularizer, dampened sec_fleet_bias, and Search redir candidates."""
+    from galcon.gen8_model import RedirOrder, _enc7_to_batch_tensors, _extract_gen8_cpp_one, _make_tactical_redirect_candidate, augment_gen8_batch
+    from galcon.gen8_train import _build_gen8_optimizer, _resolve_gen8_anchors, gen8_ppo_exit_update
+
+    # 1. Purity guard: default anchors must contain ZERO external arena bots and ZERO gen6_pure
+    anc_default = _resolve_gen8_anchors(include_own_models=True)
+    assert not any(a.startswith("arena:") for a in anc_default)
+    assert not any("gen6" in a for a in anc_default)
+    assert not any("wafflenn" in a.lower() for a in anc_default)
+
+    # 2. Optimizer puts sec_fleet_bias in its own 0.1x LR group
+    model = build_galcon_gen8_transformer(d_model=64, n_heads=4, n_layers=1, dim_ff=128)
+    opt = _build_gen8_optimizer(model, lr=1e-4)
+    assert len(opt.param_groups) == 2
+    assert abs(opt.param_groups[1]["lr"] - 1e-5) < 1e-12
+    assert opt.param_groups[1]["lr_mult"] == 0.1
+
+    # 3. Search v3 tactical redirect candidate generates legal RedirOrders on surplus fleets
+    sim = _make_sim(seed=8055, num_planets=16)
+    p1_home = next(p for p in sim.planets.values() if p.owner == 1)
+    neuts = sorted((p for p in sim.planets.values() if p.owner == 0), key=lambda p: p.ships)
+    sim.step({1: [SendOrder(src_id=p1_home.id, dst_id=neuts[0].id, percent=80)], 2: []})
+    enc = _extract_gen8_cpp_one(sim, 1, False, False)
+    bt = _enc7_to_batch_tensors([enc], torch.device("cpu"))
+    tok8, _, _ = augment_gen8_batch(
+        bt["tok"], bt["coords"], bt["ftgt"], bt["glob"],
+        bt["tok_mask"], bt["planet_mask"], bt["raw_ships"],
+        bt["raw_x"], bt["raw_y"], bt["raw_p_rad"], bt["raw_p_ships"],
+        bt["raw_p_own_sign"], bt["map_diag"], bt["fleet_speed"],
+    )
+    c6_ords = _make_tactical_redirect_candidate(sim, 1, [], enc, tok8, int(bt["max_p"]))
+    assert any(isinstance(o, RedirOrder) for o in c6_ords), "Search tactical redirect should redirect overkill fleet"
+    for o in c6_ords:
+        if isinstance(o, RedirOrder):
+            assert o.fleet_id in sim.fleets and sim.fleets[o.fleet_id].owner == 1
+            assert o.dst_id != sim.fleets[o.fleet_id].target
+
+    # 4. FP32 raw buffers preserve exact raw coordinates/ships in Gen8TensorBuffer
+    from galcon.gen8_train import _pack_episode_steps_to_buffer
+    step = {
+        "p_cnt": len(enc.planet_ids),
+        "f_cnt": len(enc.fleet_ids),
+        "tok": enc.tok.astype(np.float16),
+        "coords": enc.coords.astype(np.float16),
+        "ftgt": enc.ftgt.astype(np.int16),
+        "legal_tgt": enc.legal_targets.astype(np.uint8),
+        "sel_mask": enc.sel_mask.astype(np.uint8),
+        "glob": enc.glob.astype(np.float32),
+        "raw_ships": enc.raw_ships.astype(np.float32),
+        "raw_x": enc.raw_x.astype(np.float32),
+        "raw_y": enc.raw_y.astype(np.float32),
+        "raw_p_rad": enc.raw_p_rad.astype(np.float32),
+        "raw_p_ships": enc.raw_p_ships.astype(np.float32),
+        "raw_p_own_sign": np.round(enc.raw_p_own_sign).astype(np.int8),
+        "map_diag": float(enc.map_diag),
+        "fleet_speed": float(enc.fleet_speed),
+        "k_tgt": np.array([-1, -1, -1], dtype=np.int16),
+        "k_pct": np.array([9, 9, 9], dtype=np.int8),
+        "k_prim": np.array([-1, -1, -1], dtype=np.int16),
+        "k_sel": np.zeros((3, len(enc.planet_ids) + len(enc.fleet_ids)), dtype=np.uint8),
+        "old_lp_gate": np.zeros(3, dtype=np.float32),
+        "old_lp_tgt": np.zeros(3, dtype=np.float32),
+        "old_lp_prim": np.zeros(3, dtype=np.float32),
+        "old_lp_pct": np.zeros(3, dtype=np.float32),
+        "old_lp_sec": np.zeros((3, len(enc.planet_ids) + len(enc.fleet_ids)), dtype=np.float16),
+        "has_policy": 1,
+        "has_exit": 0,
+        "exit_weight": 0.0,
+        "has_exit_val": 0,
+        "exit_val": 0.0,
+        "adv": 0.5,
+        "ret": 0.5,
+        "has_wdl": 1,
+        "wdl": 2,
+        "aux_own": np.zeros((len(enc.planet_ids), 3), dtype=np.int8),
+        "aux_prod": np.zeros(3, dtype=np.float32),
+        "aux_valid": 0,
+        "aux_margin": np.zeros((4, 2), dtype=np.float32),
+        "aux_margin_valid": 0,
+    }
+    buf = _pack_episode_steps_to_buffer([step], max_p=26, k_max=3)
+    assert buf is not None and buf.raw_x.dtype == np.float32 and buf.raw_ships.dtype == np.float32
+    upd = gen8_ppo_exit_update(
+        model, opt, buf, torch.device("cpu"),
+        epochs=1, batch_size=4, sec_fleet_ent_coef=0.003, sec_fleet_prior_p=0.06,
+    )
+    assert np.isfinite(upd["loss"])
+
