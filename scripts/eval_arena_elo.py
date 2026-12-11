@@ -46,7 +46,7 @@ ARENA_CONFIGS: Dict[str, Dict[str, Any]] = {
         "max_ticks": 240,
         "neutral_ships_max": 35,
         "ladder_redir": "ladders/g2_542x361_20p_sym_ns0-35_np15-100_t240_redir.json",
-        "ladder_noredir": "ladders/g2_542x361_20p_sym_ns0-35_np15-100_t240_redir.json",
+        "ladder_noredir": "ladders/g2_542x361_20p_sym_ns0-35_np15-100_t240_noredir.json",
         "default_opps_redir": ["wafflenn_av1_s5", "wafflenn_im7", "wafflenn_im5", "wafflenn_expand1", "wafflenn", "hivemind", "waffleopt", "waffle"],
         "default_opps_noredir": ["wafflenn", "hivemind", "waffleopt", "waffle", "sparkyn", "sparky", "counter"],
     },
@@ -320,6 +320,9 @@ def evaluate_bot_on_arena(
     cfg = ARENA_CONFIGS[arena]
     ladder_rel = cfg["ladder_redir"] if allow_redirect else cfg["ladder_noredir"]
     ladder_path = arena_root / ladder_rel
+    if not ladder_path.is_file():
+        mode = "redirect" if allow_redirect else "no-redirect"
+        raise FileNotFoundError(f"No {mode} ladder for arena preset {arena!r}: {ladder_path} does not exist.")
     raw = json.loads(ladder_path.read_text(encoding="utf-8"))
     ladder = EloLadder.from_dict(raw["ladder"])
 

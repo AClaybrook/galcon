@@ -22,7 +22,7 @@ from galcon.gen7_model import (
     GEN7_TOKEN_DIM,
     extract_gen7_state,
 )
-from galcon.sim import GalconSim, Order, RedirOrder, SendOrder, generate_galcon_map
+from galcon.sim import NEUTRAL_SHIPS_MAX, GalconSim, Order, RedirOrder, SendOrder, generate_galcon_map
 
 
 def gen7_potential(sim: GalconSim, player: int) -> float:
@@ -48,6 +48,7 @@ class EnvSpec:
     max_ticks: int = 240
     allow_redirect: bool = True
     symmetric: bool = True
+    neutral_ships_max: int = NEUTRAL_SHIPS_MAX
 
     @property
     def map_diag(self) -> float:
@@ -81,6 +82,7 @@ def make_env_spec(
             max_ticks=int(max_ticks),
             allow_redirect=bool(allow_redirect),
             symmetric=True,
+            neutral_ships_max=35,  # match eval_arena_elo standard20 ladder (ns0-35)
         )
     return EnvSpec(
         seed=int(seed),
@@ -218,6 +220,7 @@ class Gen7VecEnv:
             width=float(spec.width),
             height=float(spec.height),
             symmetric=bool(spec.symmetric),
+            neutral_ships_max=int(spec.neutral_ships_max),
         )
         py_sim = GalconSim(
             p_raw,

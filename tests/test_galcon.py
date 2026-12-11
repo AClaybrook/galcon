@@ -6,6 +6,7 @@ import io
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 from galcon.gbots_client import GbotsProtocolState, format_gbots_orders, run_gbots_loop

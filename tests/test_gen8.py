@@ -627,3 +627,26 @@ def test_gen86_4l128_per_layer_pair_bias_and_20p_map() -> None:
         assert isinstance(ag85.act(sim, 1), list)
 
 
+
+
+def test_s20_train_maps_match_standard20_eval_preset() -> None:
+    """20p self-play maps must use the same generator params as eval_arena_elo's standard20 preset."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("eval_arena_elo", Path(__file__).resolve().parents[1] / "scripts" / "eval_arena_elo.py")
+    ev = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ev)
+    for name, flags in (("standard20", {"is_s20": True}), ("standard16", {"is_s16": True}), ("standard26", {})):
+        cfg = ev.ARENA_CONFIGS[name]
+        sp = make_env_spec(1, **flags)
+        assert (sp.num_planets, sp.width, sp.height) == (cfg["num_planets"], cfg["width"], cfg["height"]), name
+        assert sp.neutral_ships_max == cfg["neutral_ships_max"], name
+        assert "noredir" in cfg["ladder_noredir"] and "noredir" not in cfg["ladder_redir"], name
+
+    # Plumbing: the vec env must actually generate 20p maps with the 35-ship neutral cap.
+    hi = 0.0
+    with Gen8VecEnv(8, n_threads=1, use_cpp=False) as env:
+        env.reset_all([make_env_spec(100 + i, is_s20=True) for i in range(8)])
+        for sim in env._py_sims:
+            hi = max(hi, max(float(p.ships) for p in sim.planets.values() if p.owner == 0))
+    assert 30.0 < hi <= 35.0, f"max neutral ships {hi} outside standard20's ns0-35 range"
