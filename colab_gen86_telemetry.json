@@ -1,6 +1,6 @@
 {
-  "updated_utc": "2026-12-11 16:48:36 UTC",
-  "tag": "g86_b39",
+  "updated_utc": "2026-12-11 17:59:24 UTC",
+  "tag": "g86_b40",
   "status": "CHECKPOINT",
   "history": [
     {
@@ -548,6 +548,20 @@
       "search_26r_50k": 2333.2,
       "pure_26r_avg": 2251.65,
       "search_26r_avg": 2306.35
+    },
+    {
+      "tag": "g86_b40",
+      "stage": "selfplay",
+      "total_games": 138560,
+      "status": "CHECKPOINT",
+      "pr": "",
+      "pure_26r_40k": 2230.8,
+      "pure_26r_50k": 2242.9,
+      "pure_16r_40k": 1646.4,
+      "search_26r_40k": 2271.7,
+      "search_26r_50k": 2332.4,
+      "pure_26r_avg": 2236.8500000000004,
+      "search_26r_avg": 2302.05
     }
   ]
 }
