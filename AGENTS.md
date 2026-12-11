@@ -1,0 +1,67 @@
+# AGENTS.md
+
+Galcon 2 self-play RL. C++ sim (`galcon/sim_core.cpp`), Gen 8 autoregressive transformer
+(`galcon/gen8_model.py`), PPO/PFSP/ExIt trainer (`galcon/gen8_train.py`), Colab notebooks in
+`notebooks/`, run dials in `configs/`. Elo comes from `scripts/eval_arena_elo.py` against
+esparano's frozen `galcon-bot-arena` ladders (clone into `external/galcon-bot-arena`).
+
+## Experiment guidelines
+
+Goal: don't spend a full Colab run learning something a cheap check could have told us. The GPU
+budget is shared, so match the rigor to the risk. Routine architecture and dial waves can go
+straight to a run once tests and preflight pass. The full ladder in item 4 is for risky loss, PPO
+or value-target changes.
+
+1. **Prefer one change per run.** Mixing architecture, opponent-mix and loss changes makes a result
+   hard to attribute or partly revert. When bundling is cheaper, say so in the run notes.
+2. **Compare against a baseline from the same warm start** (checkpoint, seed and tier) when
+   attribution matters. A recent run on the same settings is usually enough; a dedicated arm is only
+   needed for risky changes.
+3. **Note the hypothesis and the expected effect before launch,** even in one line in the run notes.
+4. **Gates, scaled to risk:**
+   - *Always:* `pytest -q` and `scripts/preflight_gen8_cpu.py`, covering the dials file you'll actually use.
+   - *Risky loss/PPO/value changes:* also a 20-iteration sanity run against the kill signals below,
+     then a Lean proxy (2L/D=96, about 50k games) and a head-to-head of at least 400 games before a full run.
+     Capacity changes win late, so judge them on a longer horizon, not a shorter proxy.
+5. **Kill signals.** Look for sustained trends against a recent healthy run, not single blips:
+   - more than 1% of minibatches with non-finite loss (`train/nonfinite_frac`) over several iterations;
+   - `policy/redirs_per_tick` climbing, or `policy/hold_pct` drifting toward 0% or 100%;
+   - `train/approx_kl` hitting `target_kl` in epoch 1 on most iterations;
+   - `train/val_wdl` flat;
+   - win rate against `gen7_search` (`anchors/wr`) flat or falling over 20 iterations;
+   - `exit/override_pct` sustained above 50%, or near 0% (ExIt inert). 25–35% early and mid
+     training is normal.
+6. **Decide with head-to-heads, report with the ladder.**
+   - Treat a delta as real when the paired head-to-head 95% CI excludes 0, or an SPRT (H0 = 0, H1 = +20 Elo) passes.
+   - The CI half-width is about 680/√N Elo near 50%, so ±50 Elo needs about 190 games and ±20 needs about 1,200.
+   - Ladder Elo from 320 games has an SE of 30 Elo or more, and more above the top anchor, so a +10 Elo move is noise.
+7. **Keep selection and report seeds separate.** Pick checkpoints on one seed base and report on
+   another, rotated per generation.
+8. **Eval opponents never appear in training** (PFSP pool, anchors or sparring bots).
+9. **When the eval roster or ladder changes,** re-measure the last 2–3 champions before comparing anything new to them.
+10. **Report search and ExIt lift with a CI** at fixed latency. Search is the primary competition
+    metric, so keep search eval every 1–2 blocks.
+11. **Log runs, including failures and mid-run dial edits,** with:
+    - git SHA and dials digest;
+    - seed and games played;
+    - per-opponent W-D-L with CI.
+
+## Tests worth keeping green
+
+- `tests/test_gen8_logprob_parity.py`: rollout log-probs equal replayed log-probs (PPO ratio of 1
+  before the update). Run it after touching the AR heads, masks, deduction or temperature.
+- `tests/test_gen8.py::test_s20_train_maps_match_standard20_eval_preset`: training maps use the
+  eval presets' generator params. Upstream ships no 20-planet no-redirect ladder, so `--no-redirect` on
+  `standard20` fails loudly by design.
+- Known failures on main: two Gen 7.5 tests in `tests/test_galcon.py` (`test_gen75_phantom_hold_*`,
+  `test_gen75_bucketed_ppo_parity_*`).
+
+## Open ideas
+
+- **Partial joint PPO ratio.** Make the ratio joint over the 4 scalar heads (gate, target, primary,
+  pct) and keep the secondary-source (`sec`) head mean-normalised. A full joint ratio across up to
+  50 `sec` Bernoullis explodes the ratio variance.
+- **Soft ExIt targets:** a softmax over candidate Q values, with a few sampled opponent replies.
+- **League exploiters** in the PFSP pool.
+- **`torch.compile`** for Gen 8.
+- **Dedupe** `train_opening_gen8` / `train_selfplay_gen8`.

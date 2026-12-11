@@ -88,7 +88,7 @@ from galcon.gen8_model import (
     save_gen8_checkpoint,
 )
 from galcon.gen8_vec_env import EnvSpec, Gen8VecEnv, gen7_potential, make_env_spec
-from galcon.sim import GalconSim, Order, RedirOrder, SendOrder, TIE_EPS, generate_galcon_map
+from galcon.sim import NEUTRAL_SHIPS_MAX, GalconSim, Order, RedirOrder, SendOrder, TIE_EPS, generate_galcon_map
 
 
 # ---------------------------------------------------------------------------
@@ -701,7 +701,7 @@ def _batched_gen8_act(
             "lp_tgt": np.zeros((0, km), dtype=np.float32),
             "lp_prim": np.zeros((0, km), dtype=np.float32),
             "lp_pct": np.zeros((0, km), dtype=np.float32),
-            "lp_sec": np.zeros((0, km, cur_t), dtype=np.float16),
+            "lp_sec": np.zeros((0, km, cur_t), dtype=np.float32),
             "val": np.zeros(0, dtype=np.float32),
             "has_policy": np.zeros(0, dtype=np.uint8),
             "gate0_prob": np.zeros(0, dtype=np.float32),
@@ -884,7 +884,7 @@ def _batched_gen8_act(
         "lp_tgt": lp_tgt.cpu().numpy().astype(np.float32),
         "lp_prim": lp_prim.cpu().numpy().astype(np.float32),
         "lp_pct": lp_pct.cpu().numpy().astype(np.float32),
-        "lp_sec": lp_sec.cpu().numpy().astype(np.float16),
+        "lp_sec": lp_sec.cpu().numpy().astype(np.float32),
         "val": val_t.cpu().numpy().astype(np.float32),
         "has_policy": has_any0.cpu().numpy().astype(np.uint8),
         "gate0_prob": gate0_prob.cpu().numpy().astype(np.float32),
@@ -1466,7 +1466,7 @@ class Gen8TensorBuffer:
         old_lp_tgt: np.ndarray,      # (N, k_max) float32
         old_lp_prim: np.ndarray,     # (N, k_max) float32
         old_lp_pct: np.ndarray,      # (N, k_max) float32
-        old_lp_sec: np.ndarray,      # (N, k_max, max_t) float16
+        old_lp_sec: np.ndarray,      # (N, k_max, max_t) float32
         has_policy: np.ndarray,      # (N,) uint8
         has_exit: np.ndarray,        # (N,) uint8
         exit_weight: np.ndarray,     # (N,) float32
@@ -1567,7 +1567,7 @@ class Gen8TensorBuffer:
         old_lp_tgt = np.zeros((n_tot, k_max), dtype=np.float32)
         old_lp_prim = np.zeros((n_tot, k_max), dtype=np.float32)
         old_lp_pct = np.zeros((n_tot, k_max), dtype=np.float32)
-        old_lp_sec = np.zeros((n_tot, k_max, max_t), dtype=np.float16)
+        old_lp_sec = np.zeros((n_tot, k_max, max_t), dtype=np.float32)
         aux_own = np.full((n_tot, max_p, n_h), -1, dtype=np.int8)
 
         row = 0
@@ -1712,7 +1712,7 @@ def _pack_episode_steps_to_buffer(
     old_lp_tgt = np.zeros((N, k_max), dtype=np.float32)
     old_lp_prim = np.zeros((N, k_max), dtype=np.float32)
     old_lp_pct = np.zeros((N, k_max), dtype=np.float32)
-    old_lp_sec = np.zeros((N, k_max, max_t), dtype=np.float16)
+    old_lp_sec = np.zeros((N, k_max, max_t), dtype=np.float32)
 
     has_policy = np.zeros(N, dtype=np.uint8)
     has_exit = np.zeros(N, dtype=np.uint8)
@@ -1901,6 +1901,7 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
             width=float(ep["width"]),
             height=float(ep["height"]),
             symmetric=True,
+            neutral_ships_max=int(ep.get("neutral_ships_max", NEUTRAL_SHIPS_MAX)),
         )
         sim = GalconSim(
             p_raw,
@@ -2554,13 +2555,14 @@ def gen8_ppo_exit_update(
     order = np.argsort(lengths, kind="mergesort")
     chunk = max(batch_size * 4, 256)
     py_rng = rng if rng is not None else random.Random(42)
+    np_rng = np.random.default_rng(py_rng.getrandbits(63))
 
     model.train()
     metrics: Dict[str, float] = {
         "loss": 0.0, "ppo_loss": 0.0, "exit_loss": 0.0,
         "val_mse": 0.0, "val_wdl": 0.0, "aux_loss": 0.0,
         "approx_kl": 0.0, "ent_gate": 0.0, "ent_sec_p": 0.0, "ent_sec_f": 0.0,
-        "steps": 0.0, "exit_rows": 0.0,
+        "steps": 0.0, "exit_rows": 0.0, "nonfinite_skips": 0.0,
     }
     early_stop = False
 
@@ -2572,7 +2574,7 @@ def gen8_ppo_exit_update(
             batches: List[np.ndarray] = []
             for s in range(0, N, chunk):
                 blk = order[s : s + chunk].copy()
-                np.random.shuffle(blk)
+                np_rng.shuffle(blk)
                 for b0 in range(0, len(blk), batch_size):
                     mb = blk[b0 : b0 + batch_size]
                     if len(mb) >= 4:
@@ -2849,6 +2851,7 @@ def gen8_ppo_exit_update(
 
                 if not torch.isfinite(total_loss):
                     optimizer.zero_grad(set_to_none=True)
+                    metrics["nonfinite_skips"] += 1.0
                     continue
 
                 optimizer.zero_grad(set_to_none=True)
@@ -2872,6 +2875,10 @@ def gen8_ppo_exit_update(
     finally:
         buf.adv = buf_adv_orig
 
+    n_skip = metrics["nonfinite_skips"]
+    metrics["nonfinite_frac"] = n_skip / max(1.0, n_skip + metrics["steps"])
+    if metrics["nonfinite_frac"] > 0.01:
+        print(f"[gen8_ppo_exit_update] WARNING: skipped {int(n_skip)} minibatches ({metrics['nonfinite_frac']:.1%}) with non-finite loss", flush=True)
     steps_n = max(1.0, metrics["steps"])
     for k in ("loss", "ppo_loss", "exit_loss", "val_mse", "val_wdl", "aux_loss", "approx_kl", "ent_gate", "ent_sec_p", "ent_sec_f"):
         metrics[k] /= steps_n
@@ -3537,6 +3544,7 @@ def train_selfplay_gen8(
                                 "width": sp.width,
                                 "height": sp.height,
                                 "max_ticks": sp.max_ticks,
+                                "neutral_ships_max": sp.neutral_ships_max,
                                 "allow_redirect": sp.allow_redirect,
                             }
                         )
@@ -3986,6 +3994,7 @@ def train_selfplay_gen8(
                     tb_writer.add_scalar("train/val_mse", upd.get("val_mse", 0.0), step_g)
                     tb_writer.add_scalar("train/aux_loss", upd.get("aux_loss", 0.0), step_g)
                     tb_writer.add_scalar("train/approx_kl", upd.get("approx_kl", 0.0), step_g)
+                    tb_writer.add_scalar("train/nonfinite_frac", upd.get("nonfinite_frac", 0.0), step_g)
                     tb_writer.add_scalar("train/lr", cur_lr, step_g)
                     tb_writer.add_scalar("policy/hold_pct", hold_pct, step_g)
                     tb_writer.add_scalar("policy/p_hold_open", ph_open, step_g)
@@ -4269,6 +4278,7 @@ def train_opening_gen8(
                                 "width": sp.width,
                                 "height": sp.height,
                                 "max_ticks": sp.max_ticks,
+                                "neutral_ships_max": sp.neutral_ships_max,
                                 "allow_redirect": sp.allow_redirect,
                             }
                         )

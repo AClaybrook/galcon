@@ -1,0 +1,121 @@
+"""Rollout/replay log-prob parity for Gen 8 PPO.
+
+The log-probs recorded at rollout time (``_batched_gen8_act``) must equal the ones the PPO
+update recomputes by replaying the same actions (``_eval_gen8_ar_minibatch``) with unchanged
+weights, i.e. the importance ratio is exactly 1 before the first gradient step. Any mismatch
+(mask drift, sequential-deduction drift, temperature handling) silently biases every update.
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Tuple
+
+import numpy as np
+import pytest
+import torch
+
+from galcon.gen8_model import augment_gen8_batch, build_galcon_gen8_transformer
+from galcon.gen8_train import _batched_gen8_act, _eval_gen8_ar_minibatch, _obs_slice_to_tensors
+from galcon.gen8_vec_env import Gen8VecEnv, make_env_spec
+
+_BUFFER_FP16_KEYS = ("tok", "coords", "raw_ships", "raw_x", "raw_y", "raw_p_rad", "raw_p_ships", "raw_p_own_sign")
+_LP_KEYS = ("gate", "tgt", "prim", "pct", "sec")
+
+
+def _collect_rollout(
+    model: torch.nn.Module, n_envs: int, n_ticks: int, temperature: float, seed: int
+) -> List[Tuple[Dict[str, np.ndarray], np.ndarray, Dict[str, np.ndarray]]]:
+    """Play ``n_ticks`` of model-vs-model self-play, keeping (obs, rows, act_out) per tick."""
+    torch.manual_seed(seed)
+    out = []
+    dev = torch.device("cpu")
+    specs = [make_env_spec(seed + i, is_s16=(i % 3 == 1), is_s20=(i % 3 == 2), max_ticks=200) for i in range(n_envs)]
+    with Gen8VecEnv(n_envs, n_threads=1, use_cpp=False) as env:
+        env.reset_all(specs)
+        max_p = env.max_p
+        for _ in range(n_ticks):
+            obs = env.extract_both_seats()
+            rows = np.arange(2 * n_envs)
+            act = _batched_gen8_act(model, obs, rows, dev, max_p, temperature=temperature, need_value=False)
+            out.append((obs, rows, act))
+            K = n_envs
+            env.step_both_seats_multi(
+                act["k_tgt"][:K], act["k_pct"][:K], act["k_sel"][:K], obs["f_ids"][:K], obs["f_cnts"][:K],
+                act["k_tgt"][K:], act["k_pct"][K:], act["k_sel"][K:], obs["f_ids"][K:], obs["f_cnts"][K:],
+            )
+    return out
+
+
+def _replay(
+    model: torch.nn.Module,
+    obs: Dict[str, np.ndarray],
+    rows: np.ndarray,
+    act: Dict[str, np.ndarray],
+    max_p: int,
+    temperature: float,
+    fp16_obs: bool = False,
+) -> Dict[str, torch.Tensor]:
+    bt = _obs_slice_to_tensors(obs, rows, torch.device("cpu"))
+    if fp16_obs:  # mimic Gen8TensorBuffer storage
+        for k in _BUFFER_FP16_KEYS:
+            bt[k] = bt[k].half().float()
+    with torch.no_grad():
+        tok8, glob8, pair = augment_gen8_batch(
+            bt["tok"], bt["coords"], bt["ftgt"], bt["glob"], bt["tok_mask"], bt["planet_mask"],
+            bt["raw_ships"], bt["raw_x"], bt["raw_y"], bt["raw_p_rad"], bt["raw_p_ships"],
+            bt["raw_p_own_sign"], bt["map_diag"], bt["fleet_speed"],
+        )
+        h_cls, h_ent = model.encode(tok8, pair, glob8, bt["tok_mask"])
+        return _eval_gen8_ar_minibatch(
+            model, h_cls, h_ent, tok8, bt,
+            torch.from_numpy(act["k_tgt"].astype(np.int64)),
+            torch.from_numpy(act["k_pct"].astype(np.int64)),
+            torch.from_numpy(act["k_prim"].astype(np.int64)),
+            torch.from_numpy(act["k_sel"].astype(np.bool_)),
+            max_p=max_p,
+            temperature=temperature,
+        )
+
+
+def _max_abs_diffs(
+    model, rollout, temperature: float, fp16_obs: bool = False
+) -> Tuple[Dict[str, float], int]:
+    diffs = {k: 0.0 for k in _LP_KEYS}
+    n_orders = 0
+    for obs, rows, act in rollout:
+        max_p = int(obs["planet_mask"].shape[1])
+        ev = _replay(model, obs, rows, act, max_p, temperature, fp16_obs=fp16_obs)
+        n_orders += int((act["k_tgt"] >= 0).sum())
+        for k in _LP_KEYS:
+            old = torch.from_numpy(act[f"lp_{k}"])
+            new = ev[f"new_lp_{k}"].float()
+            if k == "sec":
+                t = min(old.shape[-1], new.shape[-1])
+                old, new = old[..., :t], new[..., :t]
+            diffs[k] = max(diffs[k], float((new - old).abs().max()))
+    return diffs, n_orders
+
+
+@pytest.fixture(scope="module")
+def lean_model() -> torch.nn.Module:
+    torch.manual_seed(0)
+    # Gen 8.5 Lean shape (2L/D=96/H=4/ff=192); eval() matches rollout, dropout is 0 by default anyway.
+    return build_galcon_gen8_transformer(d_model=96, n_heads=4, n_layers=2, dim_ff=192).eval()
+
+
+@pytest.mark.parametrize("temperature", [1.0, 0.7])
+def test_gen8_rollout_replay_logprob_parity(lean_model, temperature: float) -> None:
+    rollout = _collect_rollout(lean_model, n_envs=3, n_ticks=24, temperature=temperature, seed=8500)
+    diffs, n_orders = _max_abs_diffs(lean_model, rollout, temperature)
+    assert n_orders > 20, f"rollout produced too few orders ({n_orders}) to exercise the AR heads"
+    bad = {k: v for k, v in diffs.items() if v > 1e-4}
+    assert not bad, f"rollout vs replay log-prob mismatch (max |Δlogp| per head): {diffs}"
+
+
+def test_gen8_fp16_buffer_logprob_drift_is_small(lean_model) -> None:
+    """Gen8TensorBuffer stores observations as fp16; the replay drift this causes must stay well inside the PPO clip."""
+    rollout = _collect_rollout(lean_model, n_envs=3, n_ticks=24, temperature=1.0, seed=8600)
+    diffs, _ = _max_abs_diffs(lean_model, rollout, 1.0, fp16_obs=True)
+    # Measured ~0.03 max on the secondary-source head (2026-12); 0.1 keeps per-row ratios within
+    # ~10%, still inside clip_eps=0.2. If this trips, store observations in fp32 like the log-probs.
+    assert max(diffs.values()) < 0.1, f"fp16 observation storage drifts replay log-probs too much: {diffs}"
