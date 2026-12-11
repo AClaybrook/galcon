@@ -73,6 +73,7 @@ from galcon.gen8_model import (
     GEN8_NUM_PCT_BUCKETS,
     GEN8_OPENING_K_MAX,
     GEN8_OPENING_SWAP_T,
+    GEN8_PAIR_DIM,
     GalconGen8Transformer,
     _extract_gen8_cpp_one,
     augment_gen8_batch,
@@ -166,6 +167,25 @@ def _build_gen8_optimizer(model: GalconGen8Transformer, lr: float) -> torch.opti
             {"params": fleet_bias_params, "lr": float(lr) * 0.1, "lr_mult": 0.1, "weight_decay": 1e-3}
         )
     return torch.optim.AdamW(groups)
+
+
+def _sample_gen8_env_spec(
+    rng: random.Random,
+    *,
+    s16_frac: float = 0.25,
+    s20_frac: float = 0.0,
+    max_ticks: int = 240,
+) -> EnvSpec:
+    u = rng.random()
+    is_s16 = u < float(s16_frac)
+    is_s20 = (not is_s16) and (u < float(s16_frac) + float(s20_frac))
+    return make_env_spec(
+        rng.randint(1, 2_000_000_000),
+        is_s16=is_s16,
+        is_s20=is_s20,
+        allow_redirect=True,
+        max_ticks=int(max_ticks),
+    )
 
 
 def _pack_anchor_chunks(episodes: Sequence[Dict[str, Any]], num_workers: int) -> List[List[Dict[str, Any]]]:
@@ -662,13 +682,14 @@ def _batched_gen8_act(
     greedy: bool = False,
     need_value: bool = True,
     k_max_open: int = GEN8_OPENING_K_MAX,
-    k_max_mid: int = GEN8_MIDGAME_K_MAX,
+    k_max_mid: Optional[int] = None,
     return_cache: bool = False,
 ) -> Dict[str, Any]:
     """Run one batched GPU/CPU autoregressive Gen 8 forward pass for ``M = len(row_indices)`` seats."""
     M = int(len(row_indices))
     cur_t = int(obs["cur_t"])
-    km = max(1, min(GEN8_MAX_SUBORDERS, max(int(k_max_open), int(k_max_mid))))
+    eff_k_mid = int(model.config.get("midgame_k_max", GEN8_MIDGAME_K_MAX)) if k_max_mid is None else int(k_max_mid)
+    km = max(1, min(GEN8_MAX_SUBORDERS, max(int(k_max_open), eff_k_mid)))
     if M == 0:
         return {
             "k_tgt": np.full((0, km), -1, dtype=np.int32),
@@ -706,7 +727,7 @@ def _batched_gen8_act(
     seat_k_max = torch.where(
         is_open,
         torch.full((M,), int(k_max_open), dtype=torch.long, device=device),
-        torch.full((M,), int(k_max_mid), dtype=torch.long, device=device),
+        torch.full((M,), int(eff_k_mid), dtype=torch.long, device=device),
     )
 
     rem_ships = bt["raw_ships"].clone()
@@ -2187,7 +2208,7 @@ def _eval_gen8_ar_minibatch(
     max_p: int,
     *,
     k_max_open: int = GEN8_OPENING_K_MAX,
-    k_max_mid: int = GEN8_MIDGAME_K_MAX,
+    k_max_mid: Optional[int] = None,
     temperature: float = 1.0,
     sec_fleet_prior_p: float = 0.06,
 ) -> Dict[str, torch.Tensor]:
@@ -2196,12 +2217,13 @@ def _eval_gen8_ar_minibatch(
     km = int(k_tgt.shape[1])
     dev = h_ent.device
     inv_t = 1.0 / max(0.1, float(temperature))
+    eff_k_mid = int(model.config.get("midgame_k_max", GEN8_MIDGAME_K_MAX)) if k_max_mid is None else int(k_max_mid)
 
     is_open = bt["glob"][:, 1] > 0.5
     seat_k_max = torch.where(
         is_open,
         torch.full((B,), int(k_max_open), dtype=torch.long, device=dev),
-        torch.full((B,), int(k_max_mid), dtype=torch.long, device=dev),
+        torch.full((B,), int(eff_k_mid), dtype=torch.long, device=dev),
     )
 
     rem_ships = bt["raw_ships"].clone()
@@ -2869,10 +2891,14 @@ def bootstrap_from_gen7(
     n_heads: int = 5,
     n_layers: int = 5,
     dim_ff: int = 320,
+    pair_dim: int = GEN8_PAIR_DIM,
+    per_layer_pair_bias: bool = False,
+    midgame_k_max: int = GEN8_MIDGAME_K_MAX,
     n_games: int = 256,
     n_envs: int = 48,
     max_ticks: int = 240,
     s16_frac: float = 0.25,
+    s20_frac: float = 0.0,
     epochs: int = 6,
     batch_size: int = 768,
     lr: float = 6.0e-4,
@@ -2914,7 +2940,13 @@ def bootstrap_from_gen7(
         g8_t_swap = GEN8_OPENING_SWAP_T
 
     model = build_galcon_gen8_transformer(
-        d_model=d_model, n_heads=n_heads, n_layers=n_layers, dim_ff=dim_ff
+        d_model=d_model,
+        n_heads=n_heads,
+        n_layers=n_layers,
+        dim_ff=dim_ff,
+        pair_dim=pair_dim,
+        per_layer_pair_bias=per_layer_pair_bias,
+        midgame_k_max=midgame_k_max,
     ).to(device)
 
     rng = random.Random(int(seed))
@@ -2936,12 +2968,7 @@ def bootstrap_from_gen7(
             if cur_n <= 0:
                 break
             specs = [
-                make_env_spec(
-                    rng.randint(1, 2_000_000_000),
-                    is_s16=(rng.random() < float(s16_frac)),
-                    allow_redirect=True,
-                    max_ticks=int(max_ticks),
-                )
+                _sample_gen8_env_spec(rng, s16_frac=s16_frac, s20_frac=s20_frac, max_ticks=int(max_ticks))
                 for _ in range(n_env_eff)
             ]
             env.reset_all(specs)
@@ -3325,6 +3352,9 @@ def train_selfplay_gen8(
     n_heads: int = 5,
     n_layers: int = 5,
     dim_ff: int = 320,
+    pair_dim: int = GEN8_PAIR_DIM,
+    per_layer_pair_bias: bool = False,
+    midgame_k_max: int = GEN8_MIDGAME_K_MAX,
     iters: int = 35,
     n_envs: int = 128,
     exit_envs: int = 24,
@@ -3338,6 +3368,7 @@ def train_selfplay_gen8(
     exit_val_blend: float = 0.45,
     max_ticks: int = 240,
     s16_frac: float = 0.25,
+    s20_frac: float = 0.0,
     live_frac: float = 0.55,
     anchor_episodes: int = 16,
     anchor_every: int = 2,
@@ -3496,8 +3527,7 @@ def train_selfplay_gen8(
                 if anchor_exec is not None and (it % max(1, int(anchor_every)) == 0):
                     anc_eps: List[Dict[str, Any]] = []
                     for a_i in range(int(anchor_episodes)):
-                        is_s16 = rng.random() < float(s16_frac)
-                        sp = make_env_spec(rng.randint(1, 2_000_000_000), is_s16=is_s16, allow_redirect=True, max_ticks=int(max_ticks))
+                        sp = _sample_gen8_env_spec(rng, s16_frac=s16_frac, s20_frac=s20_frac, max_ticks=int(max_ticks))
                         anc_eps.append(
                             {
                                 "opp_spec": anchors[rng.randrange(len(anchors))],
@@ -4057,6 +4087,7 @@ def train_opening_gen8(
     exit_pol_coef: float = 0.20,
     max_ticks: int = 240,
     s16_frac: float = 0.25,
+    s20_frac: float = 0.0,
     live_frac: float = 0.55,
     anchor_episodes: int = 16,
     anchor_every: int = 2,
@@ -4228,8 +4259,7 @@ def train_opening_gen8(
                 if anchor_exec is not None and (it % max(1, int(anchor_every)) == 0):
                     anc_eps: List[Dict[str, Any]] = []
                     for a_i in range(int(anchor_episodes)):
-                        is_s16 = rng.random() < float(s16_frac)
-                        sp = make_env_spec(rng.randint(1, 2_000_000_000), is_s16=is_s16, allow_redirect=True, max_ticks=int(max_ticks))
+                        sp = _sample_gen8_env_spec(rng, s16_frac=s16_frac, s20_frac=s20_frac, max_ticks=int(max_ticks))
                         anc_eps.append(
                             {
                                 "opp_spec": anchors[rng.randrange(len(anchors))],
@@ -4790,10 +4820,14 @@ def _build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--n-heads", type=int, default=5)
     pb.add_argument("--n-layers", type=int, default=5)
     pb.add_argument("--dim-ff", type=int, default=320)
+    pb.add_argument("--pair-dim", type=int, default=GEN8_PAIR_DIM)
+    pb.add_argument("--per-layer-pair-bias", action="store_true")
+    pb.add_argument("--midgame-k-max", type=int, default=GEN8_MIDGAME_K_MAX)
     pb.add_argument("--games", type=int, default=256)
     pb.add_argument("--envs", type=int, default=48)
     pb.add_argument("--max-ticks", type=int, default=240)
     pb.add_argument("--s16-frac", type=float, default=0.25)
+    pb.add_argument("--s20-frac", type=float, default=0.0)
     pb.add_argument("--epochs", type=int, default=6)
     pb.add_argument("--batch-size", type=int, default=768)
     pb.add_argument("--lr", type=float, default=6.0e-4)
@@ -4812,6 +4846,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--n-heads", type=int, default=5)
     ps.add_argument("--n-layers", type=int, default=5)
     ps.add_argument("--dim-ff", type=int, default=320)
+    ps.add_argument("--pair-dim", type=int, default=GEN8_PAIR_DIM)
+    ps.add_argument("--per-layer-pair-bias", action="store_true")
+    ps.add_argument("--midgame-k-max", type=int, default=GEN8_MIDGAME_K_MAX)
     ps.add_argument("--iters", type=int, default=35)
     ps.add_argument("--envs", type=int, default=128)
     ps.add_argument("--exit-envs", type=int, default=24)
@@ -4825,6 +4862,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--exit-val-blend", type=float, default=0.45)
     ps.add_argument("--max-ticks", type=int, default=240)
     ps.add_argument("--s16-frac", type=float, default=0.25)
+    ps.add_argument("--s20-frac", type=float, default=0.0)
     ps.add_argument("--live-frac", type=float, default=0.55)
     ps.add_argument("--anchor-episodes", type=int, default=16)
     ps.add_argument("--anchor-every", type=int, default=2)
@@ -4883,6 +4921,7 @@ def _build_parser() -> argparse.ArgumentParser:
     po.add_argument("--exit-pol-coef", type=float, default=0.20)
     po.add_argument("--max-ticks", type=int, default=240)
     po.add_argument("--s16-frac", type=float, default=0.25)
+    po.add_argument("--s20-frac", type=float, default=0.0)
     po.add_argument("--live-frac", type=float, default=0.55)
     po.add_argument("--anchor-episodes", type=int, default=16)
     po.add_argument("--anchor-every", type=int, default=2)
@@ -4935,10 +4974,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             n_heads=args.n_heads,
             n_layers=args.n_layers,
             dim_ff=args.dim_ff,
+            pair_dim=args.pair_dim,
+            per_layer_pair_bias=bool(args.per_layer_pair_bias),
+            midgame_k_max=args.midgame_k_max,
             n_games=args.games,
             n_envs=args.envs,
             max_ticks=args.max_ticks,
             s16_frac=args.s16_frac,
+            s20_frac=args.s20_frac,
             epochs=args.epochs,
             batch_size=args.batch_size,
             lr=args.lr,
@@ -4959,6 +5002,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             n_heads=args.n_heads,
             n_layers=args.n_layers,
             dim_ff=args.dim_ff,
+            pair_dim=args.pair_dim,
+            per_layer_pair_bias=bool(args.per_layer_pair_bias),
+            midgame_k_max=args.midgame_k_max,
             iters=args.iters,
             n_envs=args.envs,
             exit_envs=args.exit_envs,
@@ -4972,6 +5018,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             exit_val_blend=args.exit_val_blend,
             max_ticks=args.max_ticks,
             s16_frac=args.s16_frac,
+            s20_frac=args.s20_frac,
             live_frac=args.live_frac,
             anchor_episodes=args.anchor_episodes,
             anchor_every=args.anchor_every,
@@ -5032,6 +5079,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             exit_pol_coef=args.exit_pol_coef,
             max_ticks=args.max_ticks,
             s16_frac=args.s16_frac,
+            s20_frac=args.s20_frac,
             live_frac=args.live_frac,
             anchor_episodes=args.anchor_episodes,
             anchor_every=args.anchor_every,

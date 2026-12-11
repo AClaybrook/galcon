@@ -67,6 +67,7 @@ GEN8_MAX_FLEETS = GEN7_MAX_FLEETS
 GEN8_TOKEN_DIM = 48
 GEN8_GLOB_DIM = 16
 GEN8_PAIR_DIM = 8
+GEN86_PAIR_DIM = 10
 GEN8_SEL_EXTRA_DIM = 14
 GEN8_NUM_PCT_BUCKETS = GEN7_NUM_PCT_BUCKETS  # 20 buckets: 5%..100%
 GEN8_MAX_SUBORDERS = 3
@@ -262,6 +263,26 @@ def augment_gen8_batch(
     is_pl_j = tok[:, :, 0].float().unsqueeze(1)              # (B, 1, T)
     redir_delta = is_fleet_i * is_pl_j * ((cur_eta_i - surf_eta) / 10.0).clamp(-2.0, 2.0)
 
+    # Gen 8.6 edge features (cols 8..9; sliced to :8 automatically by Gen 8.5 checkpoints):
+    # Col 8: relative arrival order vs earliest committed enemy fleet targeting planet j
+    en_fl_mask = (tok[:, :, 1] > 0.5) & (tok[:, :, 3] > 0.5) & tok_mask  # (B, T)
+    en_ft_eta = torch.where(
+        (is_ft > 0.5) & en_fl_mask.unsqueeze(2),
+        cur_eta_i.expand(-1, -1, T),
+        torch.full_like(surf_eta, 99.0),
+    )
+    min_en_eta_j = en_ft_eta.min(dim=1).values  # (B, T)
+    has_en_threat_j = (min_en_eta_j < 90.0).float().unsqueeze(1)  # (B, 1, T)
+    rel_arrival = has_en_threat_j * is_pl_j * torch.tanh((min_en_eta_j.unsqueeze(1) - surf_eta) / 5.0)
+
+    # Col 9: friendly fleet can divert to j before enemy's earliest arrival (or quick <=6s non-owned capture)
+    my_fl_i = (tok[:, :, 1].float() * mine_all).unsqueeze(2)  # (B, T, 1)
+    divert_race = my_fl_i * is_pl_j * torch.where(
+        has_en_threat_j > 0.5,
+        (surf_eta < min_en_eta_j.unsqueeze(1)).float(),
+        (surf_eta <= 6.0).float() * (1.0 - mine_all.unsqueeze(1)),
+    )
+
     pair_feat = torch.stack(
         [
             (surf_eta / 20.0).clamp(0.0, 2.0),
@@ -272,6 +293,8 @@ def augment_gen8_batch(
             same_own,
             opp_own,
             redir_delta,
+            rel_arrival,
+            divert_race,
         ],
         dim=-1,
     )
@@ -412,11 +435,16 @@ class GalconGen8Transformer(nn.Module):
         num_val_queries: int = 4,
         max_suborders: int = GEN8_MAX_SUBORDERS,
         dropout: float = 0.0,
+        per_layer_pair_bias: bool = False,
+        midgame_k_max: int = GEN8_MIDGAME_K_MAX,
     ) -> None:
         super().__init__()
         self.d_model = int(d_model)
         self.n_heads = int(n_heads)
         self.n_layers = int(n_layers)
+        self.pair_dim = int(pair_dim)
+        self.per_layer_pair_bias = bool(per_layer_pair_bias)
+        self.midgame_k_max = max(1, min(int(max_suborders), int(midgame_k_max)))
         self.num_pct_buckets = int(num_pct_buckets)
         self.max_suborders = int(max_suborders)
         self.config: Dict[str, Any] = {
@@ -433,6 +461,8 @@ class GalconGen8Transformer(nn.Module):
             "num_val_queries": int(num_val_queries),
             "max_suborders": int(max_suborders),
             "dropout": float(dropout),
+            "per_layer_pair_bias": bool(per_layer_pair_bias),
+            "midgame_k_max": int(self.midgame_k_max),
         }
 
         self.tok_in = nn.Sequential(
@@ -449,14 +479,23 @@ class GalconGen8Transformer(nn.Module):
         )
         self.cls_token = nn.Parameter(torch.zeros(1, 1, d_model))
 
-        # Static 8-feature pairwise edge-bias MLP -> (B, H, T, T), computed ONCE before layers
-        self.pair_mlp = nn.Sequential(
-            nn.Linear(pair_dim, 16),
-            nn.SiLU(),
-            nn.Linear(16, n_heads),
-        )
-        self.w_cls_to_ent = nn.Parameter(torch.zeros(n_heads))
-        self.w_ent_to_cls = nn.Parameter(torch.zeros(n_heads))
+        # Pairwise edge-bias MLP: shared (Gen 8.5) OR per-layer (Gen 8.6 -> L*H heads)
+        if self.per_layer_pair_bias:
+            self.pair_mlp = nn.Sequential(
+                nn.Linear(pair_dim, 24),
+                nn.SiLU(),
+                nn.Linear(24, n_layers * n_heads),
+            )
+            self.w_cls_to_ent = nn.Parameter(torch.zeros(n_layers, n_heads))
+            self.w_ent_to_cls = nn.Parameter(torch.zeros(n_layers, n_heads))
+        else:
+            self.pair_mlp = nn.Sequential(
+                nn.Linear(pair_dim, 16),
+                nn.SiLU(),
+                nn.Linear(16, n_heads),
+            )
+            self.w_cls_to_ent = nn.Parameter(torch.zeros(n_heads))
+            self.w_ent_to_cls = nn.Parameter(torch.zeros(n_heads))
 
         self.layers = nn.ModuleList(
             [Gen7RelationalBlock(d_model, n_heads, dim_ff, dropout=dropout) for _ in range(n_layers)]
@@ -553,10 +592,27 @@ class GalconGen8Transformer(nn.Module):
             nn.init.zeros_(h_mod[-1].bias)
 
     def _build_attn_bias(self, pair_feat: torch.Tensor, tok_mask: torch.Tensor) -> torch.Tensor:
-        """Build ``(B, H, 1+T, 1+T)`` attention bias via static pairwise MLP."""
-        B, T, _, _ = pair_feat.shape
+        """Build attention bias ``(B, H, 1+T, 1+T)`` (shared) or ``(B, L, H, 1+T, 1+T)`` (per-layer)."""
+        B, T, _, pf_d = pair_feat.shape
+        pf = pair_feat if pf_d == self.pair_dim else pair_feat[..., : self.pair_dim]
         H = self.n_heads
-        ent_bias = self.pair_mlp(pair_feat).permute(0, 3, 1, 2)  # (B, H, T, T)
+        if self.per_layer_pair_bias:
+            L = self.n_layers
+            ent_bias = self.pair_mlp(pf).view(B, T, T, L, H).permute(3, 0, 4, 1, 2)  # (L, B, H, T, T)
+            dtype = ent_bias.dtype
+            full_bias = ent_bias.new_zeros((L, B, H, T + 1, T + 1))
+            full_bias[:, :, :, 1:, 1:] = ent_bias
+            full_bias[:, :, :, 0, 1:] = self.w_cls_to_ent.to(dtype).view(L, 1, H, 1)
+            full_bias[:, :, :, 1:, 0] = self.w_ent_to_cls.to(dtype).view(L, 1, H, 1)
+            if not (tok_mask.device.type == "cpu" and bool(tok_mask.all())):
+                mask_val = -1e4 if dtype == torch.float16 else -1e9
+                pad_ent = ~tok_mask
+                full_bias[:, :, :, :, 1:] = full_bias[:, :, :, :, 1:].masked_fill(
+                    pad_ent[None, :, None, None, :], mask_val
+                )
+            return full_bias
+
+        ent_bias = self.pair_mlp(pf).permute(0, 3, 1, 2)  # (B, H, T, T)
         dtype = ent_bias.dtype
 
         full_bias = ent_bias.new_zeros((B, H, T + 1, T + 1))
@@ -582,8 +638,12 @@ class GalconGen8Transformer(nn.Module):
         ent_emb = self.tok_in(tok8)
         x = torch.cat([cls_emb, ent_emb], dim=1)
         attn_bias = self._build_attn_bias(pair_feat, tok_mask)
-        for layer in self.layers:
-            x = layer(x, attn_bias)
+        if self.per_layer_pair_bias:
+            for li, layer in enumerate(self.layers):
+                x = layer(x, attn_bias[li])
+        else:
+            for layer in self.layers:
+                x = layer(x, attn_bias)
         x = self.final_norm(x)
         return x[:, 0], x[:, 1:]
 
@@ -768,6 +828,9 @@ def build_galcon_gen8_transformer(
     n_heads: int = 5,
     n_layers: int = 5,
     dim_ff: int = 320,
+    pair_dim: int = GEN8_PAIR_DIM,
+    per_layer_pair_bias: bool = False,
+    midgame_k_max: int = GEN8_MIDGAME_K_MAX,
     dropout: float = 0.0,
 ) -> GalconGen8Transformer:
     return GalconGen8Transformer(
@@ -775,6 +838,9 @@ def build_galcon_gen8_transformer(
         n_heads=n_heads,
         n_layers=n_layers,
         dim_ff=dim_ff,
+        pair_dim=pair_dim,
+        per_layer_pair_bias=per_layer_pair_bias,
+        midgame_k_max=midgame_k_max,
         dropout=dropout,
     )
 
@@ -1125,7 +1191,7 @@ class GalconGen8Agent:
         sel_threshold: float = GEN8_DEFAULT_SEL_THRESHOLD,
         redir_threshold: float = GEN8_DEFAULT_REDIR_THRESHOLD,
         opening_k_max: int = GEN8_OPENING_K_MAX,
-        midgame_k_max: int = GEN8_MIDGAME_K_MAX,
+        midgame_k_max: Optional[int] = None,
         device: str | torch.device = "cpu",
     ) -> None:
         self.device = torch.device(device)
@@ -1134,7 +1200,6 @@ class GalconGen8Agent:
         self.sel_threshold = float(sel_threshold)
         self.redir_threshold = float(redir_threshold)
         self.opening_k_max = max(1, min(GEN8_MAX_SUBORDERS, int(opening_k_max)))
-        self.midgame_k_max = max(1, min(GEN8_MAX_SUBORDERS, int(midgame_k_max)))
         self.opening_swap_t = float(opening_swap_t)
         self._mirror_cache: Dict[Tuple[object, ...], Tuple[bool, bool]] = {}
 
@@ -1150,6 +1215,8 @@ class GalconGen8Agent:
             self.opening_swap_t = float(ck_swap_t)
         else:
             raise ValueError("Provide either checkpoint_path or model")
+        eff_mid_k = int(self.main_model.config.get("midgame_k_max", GEN8_MIDGAME_K_MAX)) if midgame_k_max is None else int(midgame_k_max)
+        self.midgame_k_max = max(1, min(GEN8_MAX_SUBORDERS, eff_mid_k))
 
     def active_model(self, sim: GalconSim) -> GalconGen8Transformer:
         if self.opening_model is not None and float(sim.tick) * float(sim.tick_dt) < self.opening_swap_t:

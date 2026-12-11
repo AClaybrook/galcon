@@ -58,6 +58,7 @@ def make_env_spec(
     seed: int,
     *,
     is_s16: bool = False,
+    is_s20: bool = False,
     allow_redirect: bool = True,
     max_ticks: int = 240,
 ) -> EnvSpec:
@@ -67,6 +68,16 @@ def make_env_spec(
             num_planets=16,
             width=480.0,
             height=320.0,
+            max_ticks=int(max_ticks),
+            allow_redirect=bool(allow_redirect),
+            symmetric=True,
+        )
+    if is_s20:
+        return EnvSpec(
+            seed=int(seed),
+            num_planets=20,
+            width=542.0,
+            height=361.0,
             max_ticks=int(max_ticks),
             allow_redirect=bool(allow_redirect),
             symmetric=True,
