@@ -650,3 +650,41 @@ def test_s20_train_maps_match_standard20_eval_preset() -> None:
         for sim in env._py_sims:
             hi = max(hi, max(float(p.ships) for p in sim.planets.values() if p.owner == 0))
     assert 30.0 < hi <= 35.0, f"max neutral ships {hi} outside standard20's ns0-35 range"
+
+
+def test_soup_gen8_checkpoints_weighted_and_mismatch(tmp_path: Path) -> None:
+    """Checkpoint souping must compute exact weighted averages and reject architecture mismatches."""
+    import importlib.util
+    import pytest
+
+    spec = importlib.util.spec_from_file_location(
+        "soup_gen8_checkpoints",
+        Path(__file__).resolve().parents[1] / "scripts" / "soup_gen8_checkpoints.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    torch.manual_seed(11)
+    m1 = build_galcon_gen8_transformer(d_model=64, n_heads=4, n_layers=2, dim_ff=128, pair_dim=10, per_layer_pair_bias=True, midgame_k_max=3)
+    torch.manual_seed(22)
+    m2 = build_galcon_gen8_transformer(d_model=64, n_heads=4, n_layers=2, dim_ff=128, pair_dim=10, per_layer_pair_bias=True, midgame_k_max=3)
+    m_bad = build_galcon_gen8_transformer(d_model=96, n_heads=4, n_layers=2, dim_ff=192)
+
+    p1 = save_gen8_checkpoint(tmp_path / "m1.pt", m1)
+    p2 = save_gen8_checkpoint(tmp_path / "m2.pt", m2)
+    p_bad = save_gen8_checkpoint(tmp_path / "m_bad.pt", m_bad)
+    p_out = tmp_path / "soup.pt"
+
+    mod.soup_gen8_checkpoints([p1, p2], p_out, weights=[1.0, 3.0], verify=True)
+    m_soup, _, _, meta = mod.load_gen8_full_bundle(p_out, device="cpu")
+    assert meta["soup_weights"] == [0.25, 0.75]
+
+    sd1, sd2, sds = m1.state_dict(), m2.state_dict(), m_soup.state_dict()
+    for k, v in sds.items():
+        if v.is_floating_point() and not k.startswith("aux_"):
+            expected = 0.25 * sd1[k].double() + 0.75 * sd2[k].double()
+            assert torch.allclose(v.double(), expected, atol=1e-5, rtol=1e-5), k
+
+    with pytest.raises(ValueError, match="Config mismatch"):
+        mod.soup_gen8_checkpoints([p1, p_bad], tmp_path / "bad_soup.pt")
+
