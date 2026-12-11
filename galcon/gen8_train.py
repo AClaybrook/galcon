@@ -3464,6 +3464,176 @@ def bootstrap_from_gen7(
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Rollout helpers shared by train_selfplay_gen8 and train_opening_gen8
+# ---------------------------------------------------------------------------
+
+
+def _assign_pfsp_envs(
+    pool: Gen8LeaguePool, rng: random.Random, n_env_eff: int, live_frac: float
+) -> Tuple[int, int, List[Optional[Dict[str, Any]]], np.ndarray]:
+    """Split envs into live self-play (first ``n_live``) and PFSP envs with a sampled pool opponent each."""
+    n_live = max(1, int(round(n_env_eff * float(live_frac))))
+    if not pool.entries:
+        n_live = n_env_eff
+    n_pfsp = n_env_eff - n_live
+    env_opp_snap: List[Optional[Dict[str, Any]]] = [None] * n_env_eff
+    env_learner_seat = np.ones(n_env_eff, dtype=np.int32)  # used for PFSP envs (1 or 2)
+    if n_pfsp > 0:
+        snaps = pool.sample_opponents(min(4, len(pool.entries)), rng)
+        for e in range(n_live, n_env_eff):
+            env_opp_snap[e] = snaps[(e - n_live) % len(snaps)]
+            env_learner_seat[e] = 1 if (e % 2 == 0) else 2
+    return n_live, n_pfsp, env_opp_snap, env_learner_seat
+
+
+def _partition_learner_rows(
+    active: np.ndarray,
+    K: int,
+    is_learner: np.ndarray,
+    env_opp_snap: Sequence[Optional[Dict[str, Any]]],
+) -> Tuple[np.ndarray, Dict[int, Tuple[Dict[str, Any], List[int]]]]:
+    """Partition the 2K obs rows into learner rows and per-snapshot PFSP opponent row groups."""
+    learner_rows_l: List[int] = []
+    opp_groups: Dict[int, Tuple[Dict[str, Any], List[int]]] = {}
+    for pos, e_raw in enumerate(active):
+        e = int(e_raw)
+        for s_i in (0, 1):
+            r = pos + s_i * K
+            if is_learner[e, s_i]:
+                learner_rows_l.append(r)
+            else:
+                snap = env_opp_snap[e]
+                assert snap is not None
+                sid = int(snap["id"])
+                if sid not in opp_groups:
+                    opp_groups[sid] = (snap, [])
+                opp_groups[sid][1].append(r)
+    return np.asarray(learner_rows_l, dtype=np.int64), opp_groups
+
+
+def _act_pfsp_opponents(
+    pool: Gen8LeaguePool,
+    opp_groups: Dict[int, Tuple[Dict[str, Any], List[int]]],
+    obs: Dict[str, np.ndarray],
+    device: torch.device,
+    max_p: int,
+    all_tgt: np.ndarray,
+    all_pct: np.ndarray,
+    all_prim: np.ndarray,
+    all_sel: np.ndarray,
+) -> None:
+    """Run each PFSP snapshot once on its row group and write its orders into ``all_*`` in place."""
+    for _sid, (snap, o_rows_l) in opp_groups.items():
+        o_rows = np.asarray(o_rows_l, dtype=np.int64)
+        opp_m = pool.get_model(snap, device)
+        opp_out = _batched_gen8_act(
+            opp_m, obs, o_rows, device, max_p,
+            temperature=0.85, greedy=False, need_value=False,
+        )
+        all_tgt[o_rows] = opp_out["k_tgt"]
+        all_pct[o_rows] = opp_out["k_pct"]
+        all_prim[o_rows] = opp_out["k_prim"]
+        all_sel[o_rows] = opp_out["k_sel"]
+
+
+def _apply_exit_results(
+    ex_res: Dict[str, Any],
+    ex_pos: np.ndarray,
+    row_has_policy: np.ndarray,
+    row_has_exit: np.ndarray,
+    row_exit_w: np.ndarray,
+    row_has_ev: np.ndarray,
+    row_ev: np.ndarray,
+) -> None:
+    """Write ExIt value targets for every checked row; overridden rows switch from PPO to ExIt CE."""
+    for j, li in enumerate(ex_pos):
+        row_has_ev[li] = 1 if ex_res["has_exit_val"][j] else 0
+        row_ev[li] = float(ex_res["exit_val"][j])
+        if ex_res["overridden"][j]:
+            # CRITICAL: disable PPO on overridden ticks -> zero off-policy ratio bias!
+            row_has_policy[li] = 0
+            row_has_exit[li] = 1 if ex_res["has_exit"][j] else 0
+            row_exit_w[li] = float(ex_res["exit_weight"][j])
+
+
+def _compact_learner_step(
+    obs: Dict[str, np.ndarray],
+    r: int,
+    li: int,
+    pc: int,
+    fc: int,
+    max_p: int,
+    all_tgt: np.ndarray,
+    all_pct: np.ndarray,
+    all_prim: np.ndarray,
+    all_sel: np.ndarray,
+    pol_out: Dict[str, Any],
+    *,
+    raw_dtype: Any,
+    reward: float,
+    has_policy: Any,
+    has_exit: Any,
+    exit_weight: Any,
+    has_exit_val: Any,
+    exit_val: Any,
+    stream_group: str,
+) -> Dict[str, Any]:
+    """Compact one learner transition (obs row ``r``, policy row ``li``) to ``pc`` planets + ``fc`` fleets.
+
+    ``raw_dtype`` is the storage dtype of the raw ship/coordinate features (fp32 in self-play, fp16 in
+    the opening trainer, as before).
+    """
+    t_row = obs["tok"][r]
+    p_sl = slice(0, pc)
+    f_sl = slice(max_p, max_p + fc)
+
+    def _cat(a: np.ndarray, dt: Any, axis: int = 0) -> np.ndarray:
+        if axis == 0:
+            return np.concatenate([a[p_sl], a[f_sl]], axis=0).astype(dt) if fc > 0 else a[p_sl].astype(dt)
+        return np.concatenate([a[:, p_sl], a[:, f_sl]], axis=1).astype(dt) if fc > 0 else a[:, p_sl].astype(dt)
+
+    kpr_c = all_prim[r].astype(np.int16, copy=True)
+    if max_p > pc:
+        fm = kpr_c >= max_p
+        kpr_c[fm] -= (max_p - pc)
+    return {
+        "p_cnt": pc,
+        "f_cnt": fc,
+        "tok": _cat(t_row, np.float16),
+        "coords": _cat(obs["coords"][r], np.float16),
+        "ftgt": _cat(obs["ftgt"][r], np.int16),
+        "legal_tgt": obs["legal_tgt"][r, :pc].astype(np.uint8),
+        "sel_mask": _cat(obs["sel_mask"][r], np.uint8),
+        "glob": obs["glob"][r].astype(np.float32),
+        "raw_ships": _cat(obs["raw_ships"][r], raw_dtype),
+        "raw_x": _cat(obs["raw_x"][r], raw_dtype),
+        "raw_y": _cat(obs["raw_y"][r], raw_dtype),
+        "raw_p_rad": obs["raw_p_rad"][r, :pc].astype(raw_dtype),
+        "raw_p_ships": obs["raw_p_ships"][r, :pc].astype(raw_dtype),
+        "raw_p_own_sign": np.round(obs["raw_p_own_sign"][r, :pc]).astype(np.int8),
+        "map_diag": float(obs["map_diag"][r]),
+        "fleet_speed": float(obs["fleet_speed"][r]),
+        "k_tgt": all_tgt[r].astype(np.int16),
+        "k_pct": all_pct[r].astype(np.int8),
+        "k_prim": kpr_c,
+        "k_sel": _cat(all_sel[r], np.uint8, axis=1),
+        "old_lp_gate": pol_out["lp_gate"][li].astype(np.float32),
+        "old_lp_tgt": pol_out["lp_tgt"][li].astype(np.float32),
+        "old_lp_prim": pol_out["lp_prim"][li].astype(np.float32),
+        "old_lp_pct": pol_out["lp_pct"][li].astype(np.float32),
+        "old_lp_sec": _cat(pol_out["lp_sec"][li], np.float32, axis=1),
+        "val": float(pol_out["val"][li]),
+        "reward": reward,
+        "has_policy": int(has_policy),
+        "has_exit": int(has_exit),
+        "exit_weight": float(exit_weight),
+        "has_exit_val": int(has_exit_val),
+        "exit_val": float(exit_val),
+        "stream_group": stream_group,
+    }
+
+
 def _run_exploiter_phase(
     main_model: GalconGen8Transformer,
     pool: Gen8LeaguePool,
@@ -3706,18 +3876,7 @@ def train_selfplay_gen8(
                 for pg in optimizer.param_groups:
                     pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0))
 
-                # Decide live self-play vs PFSP league env assignment
-                n_live = max(1, int(round(n_env_eff * float(live_frac))))
-                if not pool.entries:
-                    n_live = n_env_eff
-                n_pfsp = n_env_eff - n_live
-                env_opp_snap: List[Optional[Dict[str, Any]]] = [None] * n_env_eff
-                env_learner_seat = np.ones(n_env_eff, dtype=np.int32)  # used for PFSP envs (1 or 2)
-                if n_pfsp > 0:
-                    snaps = pool.sample_opponents(min(4, len(pool.entries)), rng)
-                    for e in range(n_live, n_env_eff):
-                        env_opp_snap[e] = snaps[(e - n_live) % len(snaps)]
-                        env_learner_seat[e] = 1 if (e % 2 == 0) else 2
+                n_live, n_pfsp, env_opp_snap, env_learner_seat = _assign_pfsp_envs(pool, rng, n_env_eff, live_frac)
 
                 # Launch async CPU anchor sparring concurrently with GPU rollout
                 anchor_futs = []
@@ -3807,24 +3966,7 @@ def train_selfplay_gen8(
                     cur_t = int(obs["cur_t"])
                     ticks_now = env.tick[active]
 
-                    # Partition 2K rows into learner rows vs PFSP snapshot groups
-                    learner_rows_l: List[int] = []
-                    opp_groups: Dict[int, Tuple[Dict[str, Any], List[int]]] = {}
-                    for pos, e_raw in enumerate(active):
-                        e = int(e_raw)
-                        for s_i in (0, 1):
-                            r = pos + s_i * K
-                            if is_learner[e, s_i]:
-                                learner_rows_l.append(r)
-                            else:
-                                snap = env_opp_snap[e]
-                                assert snap is not None
-                                sid = int(snap["id"])
-                                if sid not in opp_groups:
-                                    opp_groups[sid] = (snap, [])
-                                opp_groups[sid][1].append(r)
-
-                    learner_rows = np.asarray(learner_rows_l, dtype=np.int64)
+                    learner_rows, opp_groups = _partition_learner_rows(active, K, is_learner, env_opp_snap)
                     # Determine which learner rows will run online Playout-Cap ExIt on this tick
                     exit_sel_mask = np.zeros(len(learner_rows), dtype=np.bool_)
                     if exit_n > 0 and len(learner_rows) > 0:
@@ -3857,18 +3999,7 @@ def train_selfplay_gen8(
                         all_prim[learner_rows] = pol_out["k_prim"]
                         all_sel[learner_rows] = pol_out["k_sel"]
 
-                    # Run grouped PFSP opponent snapshots
-                    for _sid, (snap, o_rows_l) in opp_groups.items():
-                        o_rows = np.asarray(o_rows_l, dtype=np.int64)
-                        opp_m = pool.get_model(snap, device)
-                        opp_out = _batched_gen8_act(
-                            opp_m, obs, o_rows, device, max_p,
-                            temperature=0.85, greedy=False, need_value=False,
-                        )
-                        all_tgt[o_rows] = opp_out["k_tgt"]
-                        all_pct[o_rows] = opp_out["k_pct"]
-                        all_prim[o_rows] = opp_out["k_prim"]
-                        all_sel[o_rows] = opp_out["k_sel"]
+                    _act_pfsp_opponents(pool, opp_groups, obs, device, max_p, all_tgt, all_pct, all_prim, all_sel)
 
                     # Online Playout-Cap ExIt on selected learner seats
                     row_has_policy = pol_out["has_policy"].copy()
@@ -3902,14 +4033,7 @@ def train_selfplay_gen8(
                         for ci_v in ex_res["c_star"]:
                             if 0 <= int(ci_v) < 7:
                                 roll_exit_c_counts[int(ci_v)] += 1
-                        for j, li in enumerate(ex_pos):
-                            row_has_ev[li] = 1 if ex_res["has_exit_val"][j] else 0
-                            row_ev[li] = float(ex_res["exit_val"][j])
-                            if ex_res["overridden"][j]:
-                                # CRITICAL: disable PPO on overridden ticks -> zero off-policy ratio bias!
-                                row_has_policy[li] = 0
-                                row_has_exit[li] = 1 if ex_res["has_exit"][j] else 0
-                                row_exit_w[li] = float(ex_res["exit_weight"][j])
+                        _apply_exit_results(ex_res, ex_pos, row_has_policy, row_has_exit, row_exit_w, row_has_ev, row_ev)
 
                     # Step environment with final multi-orders
                     step_res = env.step_both_seats_multi(
@@ -3964,60 +4088,14 @@ def train_selfplay_gen8(
                         ep_ps[acc_idx].append(float(obs["glob"][r, 10]))
                         ep_mar[acc_idx].append(_margin_from_glob(obs["glob"][r]))
 
-                        p_sl = slice(0, pc)
-                        f_sl = slice(max_p, max_p + fc)
-                        tok_c = np.concatenate([t_row[p_sl], t_row[f_sl]], axis=0).astype(np.float16) if fc > 0 else t_row[p_sl].astype(np.float16)
-                        coo_c = np.concatenate([obs["coords"][r, p_sl], obs["coords"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["coords"][r, p_sl].astype(np.float16)
-                        ft_c = np.concatenate([obs["ftgt"][r, p_sl], obs["ftgt"][r, f_sl]], axis=0).astype(np.int16) if fc > 0 else obs["ftgt"][r, p_sl].astype(np.int16)
-                        sm_c = np.concatenate([obs["sel_mask"][r, p_sl], obs["sel_mask"][r, f_sl]], axis=0).astype(np.uint8) if fc > 0 else obs["sel_mask"][r, p_sl].astype(np.uint8)
-                        rsh_c = np.concatenate([obs["raw_ships"][r, p_sl], obs["raw_ships"][r, f_sl]], axis=0).astype(np.float32) if fc > 0 else obs["raw_ships"][r, p_sl].astype(np.float32)
-                        rx_c = np.concatenate([obs["raw_x"][r, p_sl], obs["raw_x"][r, f_sl]], axis=0).astype(np.float32) if fc > 0 else obs["raw_x"][r, p_sl].astype(np.float32)
-                        ry_c = np.concatenate([obs["raw_y"][r, p_sl], obs["raw_y"][r, f_sl]], axis=0).astype(np.float32) if fc > 0 else obs["raw_y"][r, p_sl].astype(np.float32)
-                        ks_c = np.concatenate([all_sel[r, :, p_sl], all_sel[r, :, f_sl]], axis=1).astype(np.uint8) if fc > 0 else all_sel[r, :, p_sl].astype(np.uint8)
-                        lps_c = np.concatenate([pol_out["lp_sec"][li, :, p_sl], pol_out["lp_sec"][li, :, f_sl]], axis=1).astype(np.float32) if fc > 0 else pol_out["lp_sec"][li, :, p_sl].astype(np.float32)
-                        kpr_c = all_prim[r].astype(np.int16, copy=True)
-                        if max_p > pc:
-                            fm = kpr_c >= max_p
-                            kpr_c[fm] -= (max_p - pc)
-
                         sr_val = float(step_r_p1[pos]) if s_i == 0 else float(-step_r_p1[pos])
                         sg = "live" if e < n_live else f"pfsp:{int(env_opp_snap[e]['id'])}"
                         ep_steps[acc_idx].append(
-                            {
-                                "p_cnt": pc,
-                                "f_cnt": fc,
-                                "tok": tok_c,
-                                "coords": coo_c,
-                                "ftgt": ft_c,
-                                "legal_tgt": obs["legal_tgt"][r, :pc].astype(np.uint8),
-                                "sel_mask": sm_c,
-                                "glob": obs["glob"][r].astype(np.float32),
-                                "raw_ships": rsh_c,
-                                "raw_x": rx_c,
-                                "raw_y": ry_c,
-                                "raw_p_rad": obs["raw_p_rad"][r, :pc].astype(np.float32),
-                                "raw_p_ships": obs["raw_p_ships"][r, :pc].astype(np.float32),
-                                "raw_p_own_sign": np.round(obs["raw_p_own_sign"][r, :pc]).astype(np.int8),
-                                "map_diag": float(obs["map_diag"][r]),
-                                "fleet_speed": float(obs["fleet_speed"][r]),
-                                "k_tgt": all_tgt[r].astype(np.int16),
-                                "k_pct": all_pct[r].astype(np.int8),
-                                "k_prim": kpr_c,
-                                "k_sel": ks_c,
-                                "old_lp_gate": pol_out["lp_gate"][li].astype(np.float32),
-                                "old_lp_tgt": pol_out["lp_tgt"][li].astype(np.float32),
-                                "old_lp_prim": pol_out["lp_prim"][li].astype(np.float32),
-                                "old_lp_pct": pol_out["lp_pct"][li].astype(np.float32),
-                                "old_lp_sec": lps_c,
-                                "val": float(pol_out["val"][li]),
-                                "reward": sr_val,
-                                "has_policy": int(row_has_policy[li]),
-                                "has_exit": int(row_has_exit[li]),
-                                "exit_weight": float(row_exit_w[li]),
-                                "has_exit_val": int(row_has_ev[li]),
-                                "exit_val": float(row_ev[li]),
-                                "stream_group": sg,
-                            }
+                            _compact_learner_step(
+                                obs, r, li, pc, fc, max_p, all_tgt, all_pct, all_prim, all_sel, pol_out, raw_dtype=np.float32,
+                                reward=sr_val, has_policy=row_has_policy[li], has_exit=row_has_exit[li], exit_weight=row_exit_w[li],
+                                has_exit_val=row_has_ev[li], exit_val=row_ev[li], stream_group=sg,
+                            )
                         )
 
                     active = active[step_res["done"] == 0]
@@ -4461,17 +4539,7 @@ def train_opening_gen8(
                 for pg in optimizer.param_groups:
                     pg["lr"] = cur_lr * float(pg.get("lr_mult", 1.0))
 
-                n_live = max(1, int(round(n_env_eff * float(live_frac))))
-                if not pool.entries:
-                    n_live = n_env_eff
-                n_pfsp = n_env_eff - n_live
-                env_opp_snap: List[Optional[Dict[str, Any]]] = [None] * n_env_eff
-                env_learner_seat = np.ones(n_env_eff, dtype=np.int32)
-                if n_pfsp > 0:
-                    snaps = pool.sample_opponents(min(4, len(pool.entries)), rng)
-                    for e in range(n_live, n_env_eff):
-                        env_opp_snap[e] = snaps[(e - n_live) % len(snaps)]
-                        env_learner_seat[e] = 1 if (e % 2 == 0) else 2
+                n_live, n_pfsp, env_opp_snap, env_learner_seat = _assign_pfsp_envs(pool, rng, n_env_eff, live_frac)
 
                 anchor_futs = []
                 if anchor_exec is not None and (it % max(1, int(anchor_every)) == 0):
@@ -4573,23 +4641,7 @@ def train_opening_gen8(
                     row_ev = np.zeros(0, dtype=np.float32)
 
                     if cur_tick < swap_tick:
-                        learner_rows_l: List[int] = []
-                        opp_groups: Dict[int, Tuple[Dict[str, Any], List[int]]] = {}
-                        for pos, e_raw in enumerate(active):
-                            e = int(e_raw)
-                            for s_i in (0, 1):
-                                r = pos + s_i * K
-                                if is_learner[e, s_i]:
-                                    learner_rows_l.append(r)
-                                else:
-                                    snap = env_opp_snap[e]
-                                    assert snap is not None
-                                    sid = int(snap["id"])
-                                    if sid not in opp_groups:
-                                        opp_groups[sid] = (snap, [])
-                                    opp_groups[sid][1].append(r)
-
-                        learner_rows = np.asarray(learner_rows_l, dtype=np.int64)
+                        learner_rows, opp_groups = _partition_learner_rows(active, K, is_learner, env_opp_snap)
                         exit_sel_mask = np.zeros(len(learner_rows), dtype=np.bool_)
                         if exit_n > 0 and len(learner_rows) > 0 and (cur_tick in GEN8_EXIT_OPENING_TICKS):
                             for li, r in enumerate(learner_rows):
@@ -4609,17 +4661,7 @@ def train_opening_gen8(
                             all_prim[learner_rows] = pol_out["k_prim"]
                             all_sel[learner_rows] = pol_out["k_sel"]
 
-                        for _sid, (snap, o_rows_l) in opp_groups.items():
-                            o_rows = np.asarray(o_rows_l, dtype=np.int64)
-                            opp_m = pool.get_model(snap, device)
-                            opp_out = _batched_gen8_act(
-                                opp_m, obs, o_rows, device, max_p,
-                                temperature=0.85, greedy=False, need_value=False,
-                            )
-                            all_tgt[o_rows] = opp_out["k_tgt"]
-                            all_pct[o_rows] = opp_out["k_pct"]
-                            all_prim[o_rows] = opp_out["k_prim"]
-                            all_sel[o_rows] = opp_out["k_sel"]
+                        _act_pfsp_opponents(pool, opp_groups, obs, device, max_p, all_tgt, all_pct, all_prim, all_sel)
 
                         row_has_policy = pol_out["has_policy"].copy()
                         row_has_exit = np.zeros(len(learner_rows), dtype=np.uint8)
@@ -4650,13 +4692,7 @@ def train_opening_gen8(
                             )
                             roll_exit_checks += len(ex_pos)
                             roll_exit_overrides += int(ex_res["overridden"].sum())
-                            for j, li in enumerate(ex_pos):
-                                row_has_ev[li] = 1 if ex_res["has_exit_val"][j] else 0
-                                row_ev[li] = float(ex_res["exit_val"][j])
-                                if ex_res["overridden"][j]:
-                                    row_has_policy[li] = 0
-                                    row_has_exit[li] = 1 if ex_res["has_exit"][j] else 0
-                                    row_exit_w[li] = float(ex_res["exit_weight"][j])
+                            _apply_exit_results(ex_res, ex_pos, row_has_policy, row_has_exit, row_exit_w, row_has_ev, row_ev)
                     else:
                         # Frozen main_model plays out t >= opening_swap_t for ALL seats in one fast GPU batch!
                         rows_all = np.arange(2 * K, dtype=np.int64)
@@ -4732,60 +4768,14 @@ def train_opening_gen8(
                                 roll_redirs += int(step_res["redirs_p2"][pos])
 
                             t_row = obs["tok"][r]
-                            p_sl = slice(0, pc)
-                            f_sl = slice(max_p, max_p + fc)
-                            tok_c = np.concatenate([t_row[p_sl], t_row[f_sl]], axis=0).astype(np.float16) if fc > 0 else t_row[p_sl].astype(np.float16)
-                            coo_c = np.concatenate([obs["coords"][r, p_sl], obs["coords"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["coords"][r, p_sl].astype(np.float16)
-                            ft_c = np.concatenate([obs["ftgt"][r, p_sl], obs["ftgt"][r, f_sl]], axis=0).astype(np.int16) if fc > 0 else obs["ftgt"][r, p_sl].astype(np.int16)
-                            sm_c = np.concatenate([obs["sel_mask"][r, p_sl], obs["sel_mask"][r, f_sl]], axis=0).astype(np.uint8) if fc > 0 else obs["sel_mask"][r, p_sl].astype(np.uint8)
-                            rsh_c = np.concatenate([obs["raw_ships"][r, p_sl], obs["raw_ships"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["raw_ships"][r, p_sl].astype(np.float16)
-                            rx_c = np.concatenate([obs["raw_x"][r, p_sl], obs["raw_x"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["raw_x"][r, p_sl].astype(np.float16)
-                            ry_c = np.concatenate([obs["raw_y"][r, p_sl], obs["raw_y"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["raw_y"][r, p_sl].astype(np.float16)
-                            ks_c = np.concatenate([all_sel[r, :, p_sl], all_sel[r, :, f_sl]], axis=1).astype(np.uint8) if fc > 0 else all_sel[r, :, p_sl].astype(np.uint8)
-                            lps_c = np.concatenate([pol_out["lp_sec"][li, :, p_sl], pol_out["lp_sec"][li, :, f_sl]], axis=1).astype(np.float32) if fc > 0 else pol_out["lp_sec"][li, :, p_sl].astype(np.float32)
-                            kpr_c = all_prim[r].astype(np.int16, copy=True)
-                            if max_p > pc:
-                                fm = kpr_c >= max_p
-                                kpr_c[fm] -= (max_p - pc)
-
                             sr_val = float(step_r_p1[pos]) if s_i == 0 else float(-step_r_p1[pos])
                             sg = "live" if e < n_live else f"pfsp:{int(env_opp_snap[e]['id'])}"
                             ep_steps[acc_idx].append(
-                                {
-                                    "p_cnt": pc,
-                                    "f_cnt": fc,
-                                    "tok": tok_c,
-                                    "coords": coo_c,
-                                    "ftgt": ft_c,
-                                    "legal_tgt": obs["legal_tgt"][r, :pc].astype(np.uint8),
-                                    "sel_mask": sm_c,
-                                    "glob": obs["glob"][r].astype(np.float32),
-                                    "raw_ships": rsh_c,
-                                    "raw_x": rx_c,
-                                    "raw_y": ry_c,
-                                    "raw_p_rad": obs["raw_p_rad"][r, :pc].astype(np.float16),
-                                    "raw_p_ships": obs["raw_p_ships"][r, :pc].astype(np.float16),
-                                    "raw_p_own_sign": np.round(obs["raw_p_own_sign"][r, :pc]).astype(np.int8),
-                                    "map_diag": float(obs["map_diag"][r]),
-                                    "fleet_speed": float(obs["fleet_speed"][r]),
-                                    "k_tgt": all_tgt[r].astype(np.int16),
-                                    "k_pct": all_pct[r].astype(np.int8),
-                                    "k_prim": kpr_c,
-                                    "k_sel": ks_c,
-                                    "old_lp_gate": pol_out["lp_gate"][li].astype(np.float32),
-                                    "old_lp_tgt": pol_out["lp_tgt"][li].astype(np.float32),
-                                    "old_lp_prim": pol_out["lp_prim"][li].astype(np.float32),
-                                    "old_lp_pct": pol_out["lp_pct"][li].astype(np.float32),
-                                    "old_lp_sec": lps_c,
-                                    "val": float(pol_out["val"][li]),
-                                    "reward": sr_val,
-                                    "has_policy": int(row_has_policy[li]),
-                                    "has_exit": int(row_has_exit[li]),
-                                    "exit_weight": float(row_exit_w[li]),
-                                    "has_exit_val": int(row_has_ev[li]),
-                                    "exit_val": float(row_ev[li]),
-                                    "stream_group": sg,
-                                }
+                                _compact_learner_step(
+                                    obs, r, li, pc, fc, max_p, all_tgt, all_pct, all_prim, all_sel, pol_out, raw_dtype=np.float16,
+                                    reward=sr_val, has_policy=row_has_policy[li], has_exit=row_has_exit[li], exit_weight=row_exit_w[li],
+                                    has_exit_val=row_has_ev[li], exit_val=row_ev[li], stream_group=sg,
+                                )
                             )
 
                     active = active[step_res["done"] == 0]

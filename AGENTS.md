@@ -56,12 +56,16 @@ or value-target changes.
 - Known failures on main: two Gen 7.5 tests in `tests/test_galcon.py` (`test_gen75_phantom_hold_*`,
   `test_gen75_bucketed_ppo_parity_*`).
 
-## Open ideas
+## Opt-in upgrades
 
-- **Partial joint PPO ratio.** Make the ratio joint over the 4 scalar heads (gate, target, primary,
-  pct) and keep the secondary-source (`sec`) head mean-normalised. A full joint ratio across up to
-  50 `sec` Bernoullis explodes the ratio variance.
-- **Soft ExIt targets:** a softmax over candidate Q values, with a few sampled opponent replies.
-- **League exploiters** in the PFSP pool.
-- **`torch.compile`** for Gen 8.
-- **Dedupe** `train_opening_gen8` / `train_selfplay_gen8`.
+These are off by default, so a run with unchanged dials reproduces the previous behaviour exactly
+(checked by seeded CPU runs of both trainers). Turn them on through the `self_play` dials in the
+Lean notebook or with the CLI flags, one per run (guideline 1).
+
+| Dial / flag | What it does | Risk |
+|---|---|---|
+| `ppo_ratio_mode: "joint_scalar"` / `--ppo-ratio-mode` | One clipped ratio over the summed log-prob change of gate, target, primary and pct. `sec` stays per-head and mean-normalised. | Risky (PPO). The joint KL runs larger than the per-head average, so watch early-stops against `target_kl`. |
+| `exit_soft_tau` (e.g. 0.03) / `--exit-soft-tau` | Samples the ExIt override from `softmax(Q / tau)` and uses the softmax-weighted value as `exit_val`, removing the max-over-noise bias. | Risky (value target). |
+| `exit_opp_replies` (e.g. 2–3) / `--exit-opp-replies` | Averages each candidate's Q over several opponent replies. Costs that many times the ExIt lookahead. | Low. |
+| `exploiter_every`, `exploiter_iters`, `exploiter_envs` (self-play only) | Every N iterations, forks main, trains it against the frozen main only, and pins it in the PFSP pool as `exploiter_i*`. | Medium. Costs about `exploiter_iters` × `exploiter_envs` games per phase. |
+| `torch_compile` / `--torch-compile` | Compiles the relational blocks and pair MLP in place on CUDA, falling back to eager on error. Checkpoints are unchanged. | Low. Measure it/s before and after. |
