@@ -58,7 +58,7 @@
     "prim_ent_coef": 0.0005,
     "pct_ent_coef": 0.0005,
     "sec_planet_ent_coef": 0.002,
-    "sec_fleet_ent_coef": 0.003,
+    "sec_fleet_ent_coef": 0.006,
     "sec_fleet_prior_p": 0.12,
     "logit_reg_coef": 0.0001,
     "temperature": 1.0,
