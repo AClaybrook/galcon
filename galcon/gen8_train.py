@@ -3347,7 +3347,7 @@ def bootstrap_from_gen7(
                                 "old_lp_tgt": np.zeros(km, dtype=np.float32),
                                 "old_lp_prim": np.zeros(km, dtype=np.float32),
                                 "old_lp_pct": np.zeros(km, dtype=np.float32),
-                                "old_lp_sec": np.zeros((km, pc + fc), dtype=np.float16),
+                                "old_lp_sec": np.zeros((km, pc + fc), dtype=np.float32),
                                 "has_policy": 1,
                                 "has_exit": 1,
                                 "exit_weight": 1.0,
@@ -3974,7 +3974,7 @@ def train_selfplay_gen8(
                         rx_c = np.concatenate([obs["raw_x"][r, p_sl], obs["raw_x"][r, f_sl]], axis=0).astype(np.float32) if fc > 0 else obs["raw_x"][r, p_sl].astype(np.float32)
                         ry_c = np.concatenate([obs["raw_y"][r, p_sl], obs["raw_y"][r, f_sl]], axis=0).astype(np.float32) if fc > 0 else obs["raw_y"][r, p_sl].astype(np.float32)
                         ks_c = np.concatenate([all_sel[r, :, p_sl], all_sel[r, :, f_sl]], axis=1).astype(np.uint8) if fc > 0 else all_sel[r, :, p_sl].astype(np.uint8)
-                        lps_c = np.concatenate([pol_out["lp_sec"][li, :, p_sl], pol_out["lp_sec"][li, :, f_sl]], axis=1).astype(np.float16) if fc > 0 else pol_out["lp_sec"][li, :, p_sl].astype(np.float16)
+                        lps_c = np.concatenate([pol_out["lp_sec"][li, :, p_sl], pol_out["lp_sec"][li, :, f_sl]], axis=1).astype(np.float32) if fc > 0 else pol_out["lp_sec"][li, :, p_sl].astype(np.float32)
                         kpr_c = all_prim[r].astype(np.int16, copy=True)
                         if max_p > pc:
                             fm = kpr_c >= max_p
@@ -4742,7 +4742,7 @@ def train_opening_gen8(
                             rx_c = np.concatenate([obs["raw_x"][r, p_sl], obs["raw_x"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["raw_x"][r, p_sl].astype(np.float16)
                             ry_c = np.concatenate([obs["raw_y"][r, p_sl], obs["raw_y"][r, f_sl]], axis=0).astype(np.float16) if fc > 0 else obs["raw_y"][r, p_sl].astype(np.float16)
                             ks_c = np.concatenate([all_sel[r, :, p_sl], all_sel[r, :, f_sl]], axis=1).astype(np.uint8) if fc > 0 else all_sel[r, :, p_sl].astype(np.uint8)
-                            lps_c = np.concatenate([pol_out["lp_sec"][li, :, p_sl], pol_out["lp_sec"][li, :, f_sl]], axis=1).astype(np.float16) if fc > 0 else pol_out["lp_sec"][li, :, p_sl].astype(np.float16)
+                            lps_c = np.concatenate([pol_out["lp_sec"][li, :, p_sl], pol_out["lp_sec"][li, :, f_sl]], axis=1).astype(np.float32) if fc > 0 else pol_out["lp_sec"][li, :, p_sl].astype(np.float32)
                             kpr_c = all_prim[r].astype(np.int16, copy=True)
                             if max_p > pc:
                                 fm = kpr_c >= max_p
