@@ -65,6 +65,7 @@ from galcon.gen7_train import (
 )
 from galcon.gen8_model import (
     GEN8_AUX_HORIZONS,
+    GEN8_GLOB_DIM,
     GEN8_MARGIN_HORIZONS,
     GEN8_MAX_FLEETS,
     GEN8_MAX_PLANETS,
@@ -74,6 +75,7 @@ from galcon.gen8_model import (
     GEN8_OPENING_K_MAX,
     GEN8_OPENING_SWAP_T,
     GEN8_PAIR_DIM,
+    GEN8_TOKEN_DIM,
     GalconGen8Transformer,
     _extract_gen8_cpp_one,
     augment_gen8_batch,
@@ -146,6 +148,52 @@ def _resolve_gen8_anchors(
         if (not include_arena_anchors) and a.lower().startswith("arena:"):
             raise RuntimeError(f"External arena anchor {a!r} forbidden when include_arena_anchors=False.")
     return tuple(anchors)
+
+
+def _compile_targets_gen8(model: GalconGen8Transformer) -> List[nn.Module]:
+    return [*model.layers, model.pair_mlp]
+
+
+def _uncompile_gen8(model: GalconGen8Transformer) -> None:
+    for m in _compile_targets_gen8(model):
+        m._compiled_call_impl = None
+
+
+def maybe_compile_gen8(
+    model: GalconGen8Transformer,
+    device: torch.device,
+    enabled: bool,
+    *,
+    allow_cpu: bool = False,
+) -> bool:
+    """Optionally ``torch.compile`` the Gen 8 trunk (relational blocks + edge-bias MLP) in place.
+
+    Uses ``nn.Module.compile`` so parameter names, checkpoints and optimizer state are unchanged.
+    Runs a small warm-up ``encode``; on any compile error it reverts to eager and returns False.
+    Only CUDA by default (Inductor on CPU needs a C++ toolchain and rarely pays off here).
+    """
+    if not enabled:
+        return False
+    if (device.type != "cuda" and not allow_cpu) or not hasattr(nn.Module, "compile"):
+        print(f"[gen8 compile] skipped on {device.type}; using eager.", flush=True)
+        return False
+    try:
+        for m in _compile_targets_gen8(model):
+            m.compile(dynamic=True)
+        B, T = 2, 24
+        with torch.no_grad(), _amp_ctx(device):
+            model.encode(
+                torch.zeros((B, T, GEN8_TOKEN_DIM), device=device),
+                torch.zeros((B, T, T, int(model.pair_dim)), device=device),
+                torch.zeros((B, GEN8_GLOB_DIM), device=device),
+                torch.ones((B, T), dtype=torch.bool, device=device),
+            )
+        print("[gen8 compile] torch.compile enabled for relational blocks + pair MLP.", flush=True)
+        return True
+    except Exception as exc:
+        _uncompile_gen8(model)
+        print(f"[gen8 compile] torch.compile failed ({exc}); reverted to eager.", flush=True)
+        return False
 
 
 def _build_gen8_optimizer(model: GalconGen8Transformer, lr: float) -> torch.optim.AdamW:
@@ -1298,8 +1346,22 @@ def _run_online_exit_step(
     exit_val_weight_mid: float = 0.85,
     exit_margin: float = 0.015,
     val_model: Optional[GalconGen8Transformer] = None,
+    exit_soft_tau: float = 0.0,
+    exit_opp_replies: int = 1,
+    rng: Optional[random.Random] = None,
 ) -> Dict[str, Any]:
-    """Run vectorized C++ batch lookahead + GPU value scoring for ``E`` ExIt seats."""
+    """Run vectorized C++ batch lookahead + GPU value scoring for ``E`` ExIt seats.
+
+    Defaults reproduce hard ExIt: one opponent reply (the opponent's actual sampled move), argmax
+    over candidate Q, and ``exit_val = max Q``. Soft ExIt options:
+      * ``exit_opp_replies = R > 1`` scores each candidate against R opponent replies (the actual
+        move plus R-1 extra samples from ``model`` at temperature 1) and averages, cutting rollout
+        noise. Costs R x the lookahead.
+      * ``exit_soft_tau > 0`` samples the override candidate from ``softmax(Q / tau)`` instead of
+        taking the argmax, and uses the softmax-weighted value as ``exit_val``. This removes the
+        max-over-noisy-estimates bias from both the policy target (in expectation) and the value
+        target.
+    """
     E = int(len(exit_seat_rows))
     K = int(len(active_envs))
     km = int(all_tgt.shape[1])
@@ -1339,22 +1401,34 @@ def _run_online_exit_step(
 
     # Opponent row in obs (if seat row is pos < K, opp is pos + K; else pos - K)
     opp_rows = np.where(exit_seat_rows < K, exit_seat_rows + K, exit_seat_rows - K)
-    flat_o_tgt = np.repeat(all_tgt[opp_rows], C, axis=0)
-    flat_o_pct = np.repeat(all_pct[opp_rows], C, axis=0)
-    flat_o_sel = np.repeat(all_sel[opp_rows], C, axis=0)
+    replies = [(all_tgt[opp_rows], all_pct[opp_rows], all_sel[opp_rows])]
+    for _ in range(max(1, int(exit_opp_replies)) - 1):
+        ro = _batched_gen8_act(model, obs, opp_rows, device, max_p, temperature=1.0, need_value=False)
+        if ro["k_tgt"].shape != replies[0][0].shape or ro["k_sel"].shape != replies[0][2].shape:
+            raise ValueError(f"ExIt reply shape mismatch: {ro['k_tgt'].shape} vs {replies[0][0].shape}")
+        replies.append((ro["k_tgt"], ro["k_pct"], ro["k_sel"]))
+    R = len(replies)
     flat_o_fids = np.repeat(obs["f_ids"][opp_rows], C, axis=0)
     flat_o_fcnt = np.repeat(obs["f_cnts"][opp_rows], C, axis=0)
 
+    # Stack R reply blocks of M rows each: row r*M + m pairs candidate m with reply r.
+    la_envs = np.tile(la_envs, R)
+    la_players = np.tile(la_players, R)
+    la_horizons = np.tile(la_horizons, R)
     la = env.batch_lookahead(
         la_envs, la_players,
-        flat_c_tgt, flat_c_pct, flat_c_sel, flat_c_fids, flat_c_fcnt,
-        flat_o_tgt, flat_o_pct, flat_o_sel, flat_o_fids, flat_o_fcnt,
+        np.tile(flat_c_tgt, (R, 1)), np.tile(flat_c_pct, (R, 1)), np.tile(flat_c_sel, (R, 1, 1)),
+        np.tile(flat_c_fids, (R, 1)), np.tile(flat_c_fcnt, (R,) + (1,) * (flat_c_fcnt.ndim - 1)),
+        np.concatenate([np.repeat(rt, C, axis=0) for rt, _, _ in replies]),
+        np.concatenate([np.repeat(rp, C, axis=0) for _, rp, _ in replies]),
+        np.concatenate([np.repeat(rs, C, axis=0) for _, _, rs in replies]),
+        np.tile(flat_o_fids, (R, 1)), np.tile(flat_o_fcnt, (R,) + (1,) * (flat_o_fcnt.ndim - 1)),
         la_horizons,
         heur_horizon=24,
         trim_fleets=True,
     )
 
-    scores = np.zeros(M, dtype=np.float32)
+    scores = np.zeros(M * R, dtype=np.float32)
     done_mask = la["done"] != 0
     if np.any(done_mask):
         w_d = la["winner"][done_mask]
@@ -1374,15 +1448,25 @@ def _run_online_exit_step(
         with _amp_ctx(device):
             lh_cls, lh_ent = v_net.encode(ltok8, lpair, lglob8, l_bt["tok_mask"])
             v_leaf = v_net.decode_value_only(lh_cls, lh_ent, l_bt["tok_mask"]).float().cpu().numpy()
-        is_open_l = np.repeat(ticks < 40, C)[live_idx]
+        is_open_l = np.tile(np.repeat(ticks < 40, C), R)[live_idx]
         vw = np.where(is_open_l, float(exit_val_weight_open), float(exit_val_weight_mid)).astype(np.float32)
         scores[live_idx] = vw * v_leaf + (1.0 - vw) * la["heur"][live_idx]
 
-    q_mat = scores.reshape(E, C)
+    q_mat = scores.reshape(R, E, C).mean(axis=0)
     # Tiny tie-break preference for policy c1 so noise doesn't randomly flip equal moves
     q_pick = q_mat.copy()
     q_pick[:, 1] += 0.002
-    c_star = np.argmax(q_pick, axis=1).astype(np.int32)
+    if float(exit_soft_tau) > 0.0:
+        z = q_pick / float(exit_soft_tau)
+        z -= z.max(axis=1, keepdims=True)
+        p_soft = np.exp(z)
+        p_soft /= p_soft.sum(axis=1, keepdims=True)
+        u = np.array([(rng.random() if rng is not None else np.random.random()) for _ in range(E)])
+        c_star = np.minimum((p_soft.cumsum(axis=1) < u[:, None]).sum(axis=1), C - 1).astype(np.int32)
+        v_target = (p_soft * q_mat).sum(axis=1)
+    else:
+        c_star = np.argmax(q_pick, axis=1).astype(np.int32)
+        v_target = q_mat[np.arange(E), c_star]
     q_best = q_mat[np.arange(E), c_star]
     q_pol = q_mat[:, 1]
     q_gain = (q_best - q_pol).astype(np.float32)
@@ -1415,7 +1499,7 @@ def _run_online_exit_step(
     return {
         "has_exit": has_exit,
         "has_exit_val": np.ones(E, dtype=np.bool_),
-        "exit_val": np.clip(q_best, -1.0, 1.0).astype(np.float32),
+        "exit_val": np.clip(v_target, -1.0, 1.0).astype(np.float32),
         "exit_weight": exit_weight,
         "overridden": overridden,
         "c_star": c_star,
@@ -2531,8 +2615,20 @@ def gen8_ppo_exit_update(
     max_grad_norm: float = 1.0,
     supervised_only: bool = False,
     rng: Optional[random.Random] = None,
+    ppo_ratio_mode: str = "per_head",
 ) -> Dict[str, float]:
-    """Run length-bucketed GPU PPO + Advantage-Filtered ExIt + KataGo aux update."""
+    """Run length-bucketed GPU PPO + Advantage-Filtered ExIt + KataGo aux update.
+
+    ``ppo_ratio_mode``:
+      * ``"per_head"`` (default): separate clipped ratios per head, each the mean log-prob change
+        over a tick's sub-orders.
+      * ``"joint_scalar"``: one clipped ratio over the summed log-prob change of the 4 scalar heads
+        (gate, target, primary, pct) across all sub-orders, i.e. the true joint ratio of those
+        decisions. The secondary-source heads keep their mean-normalised per-head ratios, since a
+        joint ratio over up to ~50 Bernoullis explodes variance.
+    """
+    if ppo_ratio_mode not in ("per_head", "joint_scalar"):
+        raise ValueError(f"Unknown ppo_ratio_mode={ppo_ratio_mode!r}")
     N = len(buf)
     if N == 0:
         return {}
@@ -2703,6 +2799,7 @@ def gen8_ppo_exit_update(
 
                         # Sub-head PPO (target, primary, pct, secondary)
                         am_p = am & pol_r.unsqueeze(1)
+                        kl_sp = kl_sf = zero
                         if bool(am_p.any()):
                             a_rows = am_p.any(dim=-1)
                             a_cnt = am_p.float().sum(dim=-1).clamp_min(1.0)
@@ -2764,8 +2861,27 @@ def gen8_ppo_exit_update(
                         else:
                             ppo_t = ppo_pr = ppo_sp = ppo_sf = ppo_pc = kl_sub = zero
 
-                        ppo_loss = ppo_g + 0.50 * ppo_t + 0.35 * ppo_pr + 0.30 * ppo_pc + 0.30 * ppo_sp + 0.15 * ppo_sf
-                        mb_kl = float(0.45 * kl_g.item() + 0.55 * kl_sub.item())
+                        if ppo_ratio_mode == "joint_scalar":
+                            pm_p = pm & pol_r.unsqueeze(1)
+                            d_j = (
+                                ((ev["new_lp_gate"] - mb["old_lp_gate"]) * gm_p.float()).sum(dim=-1)
+                                + ((ev["new_lp_tgt"] - mb["old_lp_tgt"]) * am_p.float()).sum(dim=-1)
+                                + ((ev["new_lp_prim"] - mb["old_lp_prim"]) * am_p.float()).sum(dim=-1)
+                                + ((ev["new_lp_pct"] - mb["old_lp_pct"]) * pm_p.float()).sum(dim=-1)
+                            ).clamp(-10.0, 10.0)
+                            j_rows = gm_p.any(dim=-1) | am_p.any(dim=-1)
+                            if bool(j_rows.any()):
+                                r_j = torch.exp(d_j[j_rows])
+                                a_j = adv_r[j_rows]
+                                ppo_j = -torch.minimum(r_j * a_j, r_j.clamp(1.0 - clip_eps, 1.0 + clip_eps) * a_j).mean()
+                                kl_j = ((r_j - 1.0) - d_j[j_rows]).mean()
+                            else:
+                                ppo_j, kl_j = zero, zero
+                            ppo_loss = ppo_j + 0.30 * ppo_sp + 0.15 * ppo_sf
+                            mb_kl = float(0.75 * kl_j.item() + 0.15 * kl_sp.item() + 0.10 * kl_sf.item())
+                        else:
+                            ppo_loss = ppo_g + 0.50 * ppo_t + 0.35 * ppo_pr + 0.30 * ppo_pc + 0.30 * ppo_sp + 0.15 * ppo_sf
+                            mb_kl = float(0.45 * kl_g.item() + 0.55 * kl_sub.item())
 
                         # Decoupled entropy bonuses + KL-to-prior fleet regularizer (avoids 0.50 greedy knife-edge!)
                         pf = pol_r.float()
@@ -3348,6 +3464,61 @@ def bootstrap_from_gen7(
 # ---------------------------------------------------------------------------
 
 
+def _run_exploiter_phase(
+    main_model: GalconGen8Transformer,
+    pool: Gen8LeaguePool,
+    base_kwargs: Dict[str, Any],
+    *,
+    it: int,
+    lr_now: float,
+    n_iters: int,
+    n_envs: int,
+    device: torch.device,
+) -> Dict[str, Any]:
+    """Train a main exploiter (a fork of ``main_model``) purely against the frozen main, then pin it in ``pool``.
+
+    Reuses ``train_selfplay_gen8`` in a throwaway directory: its pool holds only the frozen main, so
+    with ``live_frac=0`` nearly every env is exploiter vs. main. ExIt, anchors and snapshots are off.
+    """
+    import tempfile
+
+    t0 = time.time()
+    with tempfile.TemporaryDirectory(prefix="gen8_exploiter_") as td_s:
+        td = Path(td_s)
+        main_ckpt = td / "main_frozen.pt"
+        save_gen8_checkpoint(main_ckpt, main_model, meta={"tag": f"exploit_target_i{it}"}, fp16=False, include_aux=True)
+        kw = dict(base_kwargs)
+        kw.update(
+            save_path=td / "exploiter.pt",
+            init_ckpt=main_ckpt,
+            state_path=td / "exploiter_state.pt",
+            pool_dir=td / "pool",
+            tb_logdir=None,
+            iters=max(1, int(n_iters)),
+            n_envs=max(2, int(n_envs)),
+            live_frac=0.0,
+            exit_envs=0,
+            anchor_episodes=0,
+            include_own_anchors=False,
+            include_arena_anchors=False,
+            snap_every=0,
+            lr=float(lr_now),
+            lr_end=float(lr_now),
+            lr_iter_offset=0,
+            exploiter_every=0,
+            seed=int(base_kwargs.get("seed", 81001)) + 7919 * (int(it) + 1),
+        )
+        meta = train_selfplay_gen8(**kw)
+        exp_model, _ = load_gen8_bundle(td / "exploiter.pt", device=device)
+        entry = pool.add_snapshot(exp_model, step=int(it), tag=f"exploiter_i{it}", pinned=True)
+    print(
+        f"[gen8 exploiter] i{it}: trained {kw['iters']} iters x {kw['n_envs']} envs vs frozen main, "
+        f"added pool snap #{entry['id']} ({time.time() - t0:.1f}s) {pool.summary_str()}",
+        flush=True,
+    )
+    return {"entry": entry, "meta": meta}
+
+
 def train_selfplay_gen8(
     *,
     save_path: str | Path,
@@ -3415,8 +3586,25 @@ def train_selfplay_gen8(
     arena_root: Path = DEFAULT_ARENA_ROOT,
     seed: int = 81001,
     device_str: str = "auto",
+    ppo_ratio_mode: str = "per_head",
+    exit_soft_tau: float = 0.0,
+    exit_opp_replies: int = 1,
+    torch_compile: bool = False,
+    exploiter_every: int = 0,
+    exploiter_iters: int = 4,
+    exploiter_envs: int = 64,
 ) -> Dict[str, Any]:
-    """Run Stage 1 Gen 8 online Playout-Cap ExIt + multi-step AR PPO + PFSP league training."""
+    """Run Stage 1 Gen 8 online Playout-Cap ExIt + multi-step AR PPO + PFSP league training.
+
+    Opt-in upgrades (all off by default, so runs reproduce the previous behaviour):
+      * ``ppo_ratio_mode="joint_scalar"``: see ``gen8_ppo_exit_update``.
+      * ``exit_soft_tau`` / ``exit_opp_replies``: soft ExIt targets, see ``_run_online_exit_step``.
+      * ``torch_compile``: compile the trunk in place on CUDA, see ``maybe_compile_gen8``.
+      * ``exploiter_every = N > 0``: every N iterations, fork the current main, train it for
+        ``exploiter_iters`` iterations purely against the frozen main (``exploiter_envs`` envs, no
+        ExIt/anchors), and add it to the PFSP pool as a pinned ``exploiter_i*`` snapshot.
+    """
+    _call_kwargs = dict(locals())
     t_start = time.time()
     device = _resolve_device(device_str)
     save_p = Path(save_path)
@@ -3468,6 +3656,8 @@ def train_selfplay_gen8(
         ).to(device)
         optimizer = _build_gen8_optimizer(model, lr=float(lr))
         print(f"[gen8] Initialized fresh GalconGen8Transformer ({model.config}) on {device}", flush=True)
+
+    maybe_compile_gen8(model, device, bool(torch_compile))
 
     # Seed initial snapshot if pool empty
     if not pool.entries:
@@ -3703,6 +3893,9 @@ def train_selfplay_gen8(
                             exit_val_weight_open=float(exit_val_weight_open),
                             exit_val_weight_mid=float(exit_val_weight_mid),
                             exit_margin=float(exit_margin),
+                            exit_soft_tau=float(exit_soft_tau),
+                            exit_opp_replies=int(exit_opp_replies),
+                            rng=rng,
                         )
                         roll_exit_checks += len(ex_pos)
                         roll_exit_overrides += int(ex_res["overridden"].sum())
@@ -3958,6 +4151,7 @@ def train_selfplay_gen8(
                     logit_reg_coef=float(logit_reg_coef),
                     temperature=float(temperature),
                     rng=rng,
+                    ppo_ratio_mode=str(ppo_ratio_mode),
                 )
 
                 total_games += n_env_eff + anc_games
@@ -3965,6 +4159,15 @@ def train_selfplay_gen8(
 
                 if snap_every > 0 and ((it + 1) % int(snap_every) == 0):
                     pool.add_snapshot(model, step=it + 1, tag=f"i{it+1}")
+
+                if int(exploiter_every) > 0 and ((it + 1) % int(exploiter_every) == 0):
+                    model.eval()
+                    _run_exploiter_phase(
+                        model, pool, _call_kwargs,
+                        it=it + 1, lr_now=cur_lr,
+                        n_iters=int(exploiter_iters), n_envs=int(exploiter_envs),
+                        device=device,
+                    )
 
                 hold_pct = 100.0 * roll_holds / max(1, roll_ticks)
                 k2_pct = 100.0 * roll_k2 / max(1, roll_ticks)
@@ -4136,6 +4339,10 @@ def train_opening_gen8(
     arena_root: Path = DEFAULT_ARENA_ROOT,
     seed: int = 82001,
     device_str: str = "auto",
+    ppo_ratio_mode: str = "per_head",
+    exit_soft_tau: float = 0.0,
+    exit_opp_replies: int = 1,
+    torch_compile: bool = False,
 ) -> Dict[str, Any]:
     """Train a dedicated ``t < opening_swap_t`` Opening Specialist against frozen ``main_model``.
 
@@ -4204,6 +4411,8 @@ def train_opening_gen8(
             p.requires_grad_(True)
         optimizer = _build_gen8_optimizer(opening_model, lr=float(lr))
         print(f"[gen8 opening] Cloned main_model ({main_p.name}) as Stage 2 opening specialist on {device}", flush=True)
+
+    maybe_compile_gen8(opening_model, device, bool(torch_compile))
 
     if not pool.entries:
         pool.add_snapshot(opening_model, step=start_iter, tag="seed_main", pinned=True)
@@ -4435,6 +4644,9 @@ def train_opening_gen8(
                                 exit_val_weight_mid=float(exit_val_weight_open),
                                 exit_margin=float(exit_margin),
                                 val_model=main_model,
+                                exit_soft_tau=float(exit_soft_tau),
+                                exit_opp_replies=int(exit_opp_replies),
+                                rng=rng,
                             )
                             roll_exit_checks += len(ex_pos)
                             roll_exit_overrides += int(ex_res["overridden"].sum())
@@ -4711,6 +4923,7 @@ def train_opening_gen8(
                     logit_reg_coef=float(logit_reg_coef),
                     temperature=float(temperature),
                     rng=rng,
+                    ppo_ratio_mode=str(ppo_ratio_mode),
                 )
 
                 total_games += n_env_eff + anc_games
@@ -4912,6 +5125,13 @@ def _build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--arena-root", type=str, default=str(DEFAULT_ARENA_ROOT))
     ps.add_argument("--seed", type=int, default=81001)
     ps.add_argument("--device", type=str, default="auto")
+    ps.add_argument("--ppo-ratio-mode", choices=["per_head", "joint_scalar"], default="per_head")
+    ps.add_argument("--exit-soft-tau", type=float, default=0.0, help="Softmax temperature over ExIt candidate Q (0 = argmax).")
+    ps.add_argument("--exit-opp-replies", type=int, default=1, help="Opponent replies averaged per ExIt candidate.")
+    ps.add_argument("--torch-compile", action="store_true", help="torch.compile the trunk on CUDA (eager fallback).")
+    ps.add_argument("--exploiter-every", type=int, default=0, help="Train a main exploiter every N iters (0 = off).")
+    ps.add_argument("--exploiter-iters", type=int, default=4)
+    ps.add_argument("--exploiter-envs", type=int, default=64)
 
     po = sub.add_parser("train_opening", help="Stage 2 dedicated t < 10s opening specialist PPO against frozen main net")
     po.add_argument("--main-ckpt", type=str, required=True)
@@ -4971,6 +5191,10 @@ def _build_parser() -> argparse.ArgumentParser:
     po.add_argument("--arena-root", type=str, default=str(DEFAULT_ARENA_ROOT))
     po.add_argument("--seed", type=int, default=82001)
     po.add_argument("--device", type=str, default="auto")
+    po.add_argument("--ppo-ratio-mode", choices=["per_head", "joint_scalar"], default="per_head")
+    po.add_argument("--exit-soft-tau", type=float, default=0.0, help="Softmax temperature over ExIt candidate Q (0 = argmax).")
+    po.add_argument("--exit-opp-replies", type=int, default=1, help="Opponent replies averaged per ExIt candidate.")
+    po.add_argument("--torch-compile", action="store_true", help="torch.compile the trunk on CUDA (eager fallback).")
     return p
 
 
@@ -5068,6 +5292,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             arena_root=Path(args.arena_root),
             seed=args.seed,
             device_str=args.device,
+            ppo_ratio_mode=args.ppo_ratio_mode,
+            exit_soft_tau=args.exit_soft_tau,
+            exit_opp_replies=args.exit_opp_replies,
+            torch_compile=bool(args.torch_compile),
+            exploiter_every=args.exploiter_every,
+            exploiter_iters=args.exploiter_iters,
+            exploiter_envs=args.exploiter_envs,
         )
         return 0
     if args.cmd == "train_opening":
@@ -5129,6 +5360,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             arena_root=Path(args.arena_root),
             seed=args.seed,
             device_str=args.device,
+            ppo_ratio_mode=args.ppo_ratio_mode,
+            exit_soft_tau=args.exit_soft_tau,
+            exit_opp_replies=args.exit_opp_replies,
+            torch_compile=bool(args.torch_compile),
         )
         return 0
     return 1

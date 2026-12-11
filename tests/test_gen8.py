@@ -688,3 +688,64 @@ def test_soup_gen8_checkpoints_weighted_and_mismatch(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Config mismatch"):
         mod.soup_gen8_checkpoints([p1, p_bad], tmp_path / "bad_soup.pt")
 
+
+
+def test_gen8_opt_in_upgrades_end_to_end(tmp_path: Path) -> None:
+    """joint_scalar PPO + soft ExIt (2 replies) + league exploiters run cleanly; exploiters land pinned in the pool."""
+    common = dict(
+        d_model=64, n_heads=4, n_layers=2, dim_ff=128, n_envs=4, max_ticks=32, anchor_episodes=0,
+        ppo_epochs=1, batch_size=32, cpp_threads=1, device_str="cpu",
+        ppo_ratio_mode="joint_scalar", exit_soft_tau=0.05, exit_opp_replies=2,
+    )
+    save_p = tmp_path / "sp.pt"
+    state_p = tmp_path / "sp_state.pt"
+    meta = train_selfplay_gen8(
+        save_path=save_p, state_path=state_p, pool_dir=tmp_path / "pool", iters=2,
+        exit_envs=2, exit_mid_prob=0.5, exit_horizon_open=6, exit_horizon_mid=4, snap_every=0,
+        exploiter_every=2, exploiter_iters=1, exploiter_envs=4, **common,
+    )
+    assert meta["iter"] == 2
+    st = torch.load(str(state_p), map_location="cpu", weights_only=False)
+    exps = [e for e in st["league_pool"]["entries"] if str(e["tag"]).startswith("exploiter_")]
+    assert len(exps) == 1 and exps[0]["pinned"] and Path(exps[0]["path"]).is_file()
+    m, _ = load_gen8_bundle(save_p, device="cpu")
+    assert all(torch.isfinite(p).all() for p in m.parameters())
+
+    from galcon.gen8_train import train_opening_gen8
+
+    train_opening_gen8(
+        main_ckpt=save_p, save_path=tmp_path / "op.pt", pool_dir=tmp_path / "pool_op",
+        iters=1, exit_envs=2, **{k: v for k, v in common.items() if k not in ("d_model", "n_heads", "n_layers", "dim_ff")},
+    )
+    assert (tmp_path / "op.pt").is_file()
+
+    with pytest.raises(ValueError):
+        from galcon.gen8_train import Gen8TensorBuffer, gen8_ppo_exit_update  # noqa: F401
+
+        gen8_ppo_exit_update(m, torch.optim.AdamW(m.parameters()), _NonEmpty(), torch.device("cpu"), ppo_ratio_mode="joint")
+
+
+class _NonEmpty:
+    def __len__(self) -> int:
+        return 1
+
+
+def test_maybe_compile_gen8_matches_eager() -> None:
+    import copy
+
+    from galcon.gen8_train import maybe_compile_gen8
+
+    torch.manual_seed(0)
+    m = build_galcon_gen8_transformer(d_model=64, n_heads=4, n_layers=2, dim_ff=128).eval()
+    ref = copy.deepcopy(m)
+    keys = list(m.state_dict().keys())
+    assert maybe_compile_gen8(m, torch.device("cpu"), False) is False
+    assert maybe_compile_gen8(m, torch.device("cpu"), True) is False  # CPU skipped unless allow_cpu
+    if not maybe_compile_gen8(m, torch.device("cpu"), True, allow_cpu=True):
+        pytest.skip("torch.compile unavailable in this environment")
+    assert list(m.state_dict().keys()) == keys
+    B, T = 3, 30
+    x = (torch.randn(B, T, 48), torch.randn(B, T, T, m.pair_dim), torch.randn(B, 16), torch.ones(B, T, dtype=torch.bool))
+    with torch.no_grad():
+        for a, b in zip(m.encode(*x), ref.encode(*x)):
+            assert torch.allclose(a, b, atol=1e-4)
