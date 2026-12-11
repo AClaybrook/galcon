@@ -32,10 +32,23 @@ ARENA_CONFIGS: Dict[str, Dict[str, Any]] = {
         "height": 412.0,
         "symmetric": True,
         "max_ticks": 240,
+        "neutral_ships_max": 45,
         "ladder_redir": "ladders/g2_618x412_26p_sym_ns0-45_np15-100_t240_redir.json",
         "ladder_noredir": "ladders/g2_618x412_26p_sym_ns0-45_np15-100_t240_noredir.json",
-        "default_opps_redir": ["wafflenn_im5", "wafflenn", "wafflenn_main", "waffleopt", "waffle", "sparkyn", "counter", "sparky"],
+        "default_opps_redir": ["wafflenn_av1_s5", "wafflenn_im7", "wafflenn_im5", "wafflenn_expand1", "wafflenn", "wafflenn_main", "waffleopt", "waffle"],
         "default_opps_noredir": ["wafflenn", "sparkyn", "wafflenn_main", "waffleopt", "waffle", "sparky", "counter"],
+    },
+    "standard20": {
+        "num_planets": 20,
+        "width": 542.0,
+        "height": 361.0,
+        "symmetric": True,
+        "max_ticks": 240,
+        "neutral_ships_max": 35,
+        "ladder_redir": "ladders/g2_542x361_20p_sym_ns0-35_np15-100_t240_redir.json",
+        "ladder_noredir": "ladders/g2_542x361_20p_sym_ns0-35_np15-100_t240_redir.json",
+        "default_opps_redir": ["wafflenn_av1_s5", "wafflenn_im7", "wafflenn_im5", "wafflenn_expand1", "wafflenn", "hivemind", "waffleopt", "waffle"],
+        "default_opps_noredir": ["wafflenn", "hivemind", "waffleopt", "waffle", "sparkyn", "sparky", "counter"],
     },
     "standard16": {
         "num_planets": 16,
@@ -43,9 +56,10 @@ ARENA_CONFIGS: Dict[str, Dict[str, Any]] = {
         "height": 320.0,
         "symmetric": True,
         "max_ticks": 240,
+        "neutral_ships_max": 45,
         "ladder_redir": "ladders/g2_480x320_16p_sym_ns0-45_np15-100_t240_redir.json",
         "ladder_noredir": "ladders/g2_480x320_16p_sym_ns0-45_np15-100_t240_noredir.json",
-        "default_opps_redir": ["wafflenn_im5", "wafflenn", "wafflenn_main", "hivemind", "waffleopt", "waffle", "sparkyn", "sparky"],
+        "default_opps_redir": ["wafflenn_av1_s5", "wafflenn_im7", "wafflenn_im5", "wafflenn", "wafflenn_main", "hivemind", "waffleopt", "waffle"],
         "default_opps_noredir": ["hivemind", "wafflenn", "sparkyn", "waffle", "waffleopt", "wafflenn_main", "sparky", "counter"],
     },
 }
@@ -144,6 +158,7 @@ def _run_opponent_pair(task: Dict[str, Any]) -> Dict[str, Any]:
     height = float(task["height"])
     symmetric = bool(task["symmetric"])
     max_ticks = int(task["max_ticks"])
+    neutral_ships_max = int(task.get("neutral_ships_max", 45))
     allow_redirect = bool(task["allow_redirect"])
     seeds = [int(s) for s in task["seeds"]]
 
@@ -163,7 +178,7 @@ def _run_opponent_pair(task: Dict[str, Any]) -> Dict[str, Any]:
             home_ships=100.0,
             home_prod=100.0,
             neutral_ships_min=0,
-            neutral_ships_max=45,
+            neutral_ships_max=neutral_ships_max,
             neutral_prod_min=15,
             neutral_prod_max=100,
         )
@@ -338,6 +353,7 @@ def evaluate_bot_on_arena(
                     "height": cfg["height"],
                     "symmetric": cfg["symmetric"],
                     "max_ticks": cfg["max_ticks"],
+                    "neutral_ships_max": int(cfg.get("neutral_ships_max", 45)),
                     "allow_redirect": allow_redirect,
                     "seeds": ch,
                 }
