@@ -53,7 +53,7 @@
     "aux_prod_coef": 0.1,
     "aux_margin_coef": 0.15,
     "aux_warmup_iters": 5,
-    "gate_ent_coef": 0.0020,
+    "gate_ent_coef": 0.0010,
     "tgt_ent_coef": 0.0004,
     "prim_ent_coef": 0.0005,
     "pct_ent_coef": 0.0005,
