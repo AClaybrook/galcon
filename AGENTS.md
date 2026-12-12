@@ -53,8 +53,18 @@ or value-target changes.
 - `tests/test_gen8.py::test_s20_train_maps_match_standard20_eval_preset`: training maps use the
   eval presets' generator params. Upstream ships no 20-planet no-redirect ladder, so `--no-redirect` on
   `standard20` fails loudly by design.
+- `tests/test_gen8_mcts.py::test_tree_transition_matches_galcon_sim`: a Search v4 tree edge (slot-form
+  joint action stepped in C++) equals `GalconSim.step` on the same orders. Run it after touching
+  `orders_to_gen8_suborders` or `sim_batch_step_gen8`.
 - Known failures on main: two Gen 7.5 tests in `tests/test_galcon.py` (`test_gen75_phantom_hold_*`,
   `test_gen75_bucketed_ppo_parity_*`).
+
+## Search head-to-heads
+
+`scripts/h2h_gen8.py` plays two Gen 8 agents (`pure`, `search` = v3, `mcts` = v4, with overrides as
+`mcts:sims=32`) on the 16p/20p/26p eval boards in the local C++ sim. Each seed is played in both
+seats, and it reports W-D-L, an Elo CI paired over seeds, timeouts and ms/tick. Use it for search
+A/Bs at zero GPU cost; tune on seed base 60000 and report on 80000 (guideline 7).
 
 ## Open ideas
 

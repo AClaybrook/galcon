@@ -1967,20 +1967,26 @@ class GalconGen8SearchAgent(GalconGen8Agent):
         return val_by_ci
 
     @torch.inference_mode()
-    def act(self, sim: GalconSim, player: int) -> List[Order]:
+    def _search_root(self, sim: GalconSim, player: int) -> Tuple[Optional[List[Order]], Optional[Dict[str, Any]]]:
+        """Build the root candidate set shared by Search v3 and v4.
+
+        Returns ``(orders, None)`` when the move is decided without search (early tick, nothing
+        to move, confident policy, single candidate), else ``(None, ctx)`` with the encoded root,
+        the ordered candidate list (policy at slot 0, HOLD pinned) and the opponent's policy reply.
+        """
         match_t = float(sim.tick) * float(sim.tick_dt)
         if match_t < self.search_start_t:
-            return super().act(sim, player)
+            return GalconGen8Agent.act(self, sim, player), None
         if not any(p.owner == player for p in sim.planets.values()) and not any(
             fl.owner == player for fl in sim.fleets.values()
         ):
-            return []
+            return [], None
 
         mx, my = self._get_mirror(sim, player)
         enc = _extract_gen8_cpp_one(sim, player, mx, my)
         p_cnt = len(enc.planet_ids)
         if p_cnt == 0 or not np.any(enc.legal_targets):
-            return []
+            return [], None
 
         opp_player = 2 if player == 1 else 1
         net = self.active_model(sim)
@@ -2023,11 +2029,11 @@ class GalconGen8SearchAgent(GalconGen8Agent):
         if self.conf_skip_prob < 1.0:
             p_act0 = float(torch.sigmoid(gate0_l[0]).item())
             if not ar_orders and (1.0 - p_act0) >= self.conf_skip_prob:
-                return []
+                return [], None
             if ar_orders and match_t >= self.opening_swap_t and p_act0 >= self.conf_skip_prob:
                 top1_tp = float(F.softmax(tgt0_l[0], dim=-1).max().item())
                 if (p_act0 * top1_tp) >= self.conf_skip_prob:
-                    return ar_orders
+                    return ar_orders, None
 
         # Calibrated apples-to-apples relative priors anchored at ar_orders = 0.0
         # (prevents multi-order AR log-prob sum from penalizing sends vs single-Bernoulli HOLD)
@@ -2099,17 +2105,34 @@ class GalconGen8SearchAgent(GalconGen8Agent):
         rest = sorted((v for k, v in cands_by_key.items() if k not in pinned_keys), key=lambda kv: -kv[1])
         ordered.extend(rest[: max(0, self.max_candidates - len(ordered))])
         if len(ordered) <= 1:
-            return ar_orders
+            return ar_orders, None
 
         opp_orders: List[Order] = []
+        opp_gate0_l: Optional[torch.Tensor] = None
         if use_opp and opp_enc is not None:
             opp_batch = {k: (v[1:2] if isinstance(v, torch.Tensor) else v) for k, v in root_batch.items()}
-            opp_subs, _, _, _ = self._decode_ar_suborders(
+            opp_subs, _, opp_gate0_l, _ = self._decode_ar_suborders(
                 opp_enc, h_cls_all[1:2], h_ent_all[1:2], tok8_all[1:2], opp_batch, k_max=k_max, model=net
             )
             if opp_subs:
                 opp_orders = decode_gen8_suborders_to_orders(sim, opp_enc, opp_subs)
 
+        return None, {
+            "match_t": match_t, "enc": enc, "mx": mx, "my": my, "net": net, "k_max": k_max,
+            "ar_orders": ar_orders, "ordered": ordered, "opp_orders": opp_orders,
+            "use_opp": use_opp, "opp_enc": opp_enc, "opp_player": opp_player,
+            "gate0_l": gate0_l, "opp_gate0_l": opp_gate0_l,
+        }
+
+    @torch.inference_mode()
+    def act(self, sim: GalconSim, player: int) -> List[Order]:
+        early, ctx = self._search_root(sim, player)
+        if ctx is None:
+            return early if early is not None else []
+        match_t = ctx["match_t"]
+        enc, mx, my = ctx["enc"], ctx["mx"], ctx["my"]
+        ar_orders, ordered, opp_orders = ctx["ar_orders"], ctx["ordered"], ctx["opp_orders"]
+        opp_player = ctx["opp_player"]
         horizon = self.rollout_horizon_open if match_t < self.opening_swap_t else self.rollout_horizon_mid
         val_by_ci = self._eval_candidates_batch(sim, player, enc, mx, my, ordered, opp_orders, horizon)
 
