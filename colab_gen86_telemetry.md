@@ -1,36 +1,35 @@
-# Gen 8.6 (`4L/D=128`) Telemetry - `g86_b54` (CHECKPOINT)
+# Gen 8.6 (`4L/D=128`) Telemetry - `g86_b55` (PR_OPEN)
 
-- **Updated:** `2026-12-12 16:13:21 UTC` | **Elapsed:** `4.26h`
+- **Updated:** `2026-12-12 18:27:23 UTC` | **Elapsed:** `2.18h`
 
 ## Latest Held-Out Benchmark
 
 | Suite | Elo | Rank | W-D-L (Score) | Latency | Key H2H |
 |---|---:|---:|---:|---:|---|
-| `pure_26r_40k` | **2430.7 +/- 78.1** | #1/22 | 131-0-29 (81.9%) | 20.3 ms/t | wafflenn_im5:15-5 wafflenn:20-0 waffleopt:19-1 waffle:20-0 |
-| `pure_26r_50k` | **2412.0 +/- 77.7** | #1/22 | 129-0-31 (80.6%) | 20.0 ms/t | wafflenn_im5:16-4 wafflenn:18-2 waffleopt:20-0 waffle:20-0 |
-| `pure_16r_40k` | **1873.8 +/- 49.8** | #1/34 | 95-12-21 (78.9%) | 18.5 ms/t | wafflenn_im5:11-3 wafflenn:15-1 waffleopt:15-0 waffle:15-0 hivemind:13-1 |
-| `search_26r_40k` | **2392.6 +/- 77.3** | #2/22 | 127-0-33 (79.4%) | 93.9 ms/t | wafflenn_im5:14-6 wafflenn:17-3 waffleopt:18-2 waffle:20-0 |
-| `search_26r_50k` | **2411.5 +/- 77.6** | #1/22 | 129-0-31 (80.6%) | 93.7 ms/t | wafflenn_im5:12-8 wafflenn:18-2 waffleopt:20-0 waffle:20-0 |
+| `pure_26r_40k` | **2437.3 +/- 78.3** | #1/22 | 132-0-28 (82.5%) | 20.0 ms/t | wafflenn_im5:15-5 wafflenn:16-4 waffleopt:20-0 waffle:20-0 |
+| `pure_26r_50k` | **2475.8 +/- 79.5** | #1/22 | 136-0-24 (85.0%) | 20.1 ms/t | wafflenn_im5:19-1 wafflenn:18-2 waffleopt:20-0 waffle:20-0 |
+| `pure_16r_40k` | **1872.7 +/- 49.8** | #1/34 | 94-14-20 (78.9%) | 18.4 ms/t | wafflenn_im5:11-3 wafflenn:14-2 waffleopt:14-0 waffle:14-0 hivemind:12-2 |
+| `search_26r_40k` | **2421.4 +/- 77.9** | #1/22 | 130-0-30 (81.2%) | 92.7 ms/t | wafflenn_im5:16-4 wafflenn:16-4 waffleopt:20-0 waffle:20-0 |
+| `search_26r_50k` | **2515.3 +/- 80.9** | #1/22 | 140-0-20 (87.5%) | 93.4 ms/t | wafflenn_im5:16-4 wafflenn:20-0 waffleopt:20-0 waffle:20-0 |
 
-### Wave `g86_b54` Automated Diagnostics & Self-Steering
+### Wave `g86_b55` Automated Diagnostics & Self-Steering
 
-- **Health flags:** `opening_hole=False` (`wn t40 prod_d=+37`, `wo t30=+114`), `midgame_passive=False` (`wn mid rdr/t=0.90`), `eval_overfit=False`, `s16_dip=False`, `seed_gap(pure/search)=0.0/0.0`, `stagnation=0`
+- **Health flags:** `opening_hole=False` (`wn t40 prod_d=+39`, `wo t30=+80`), `midgame_passive=False` (`wn mid rdr/t=1.07`), `eval_overfit=False`, `s16_dip=False`, `seed_gap(pure/search)=0.0/0.0`, `stagnation=0`
 
 | Probe Opp | Record (Len) | Open Tempo (`hold` / `snd/t` / `rdr/t`) | Mid Tempo (`hold` / `snd/t` / `rdr/t`) | `t=20` prod | `t=40` prod (`val`) | `t=80` prod |
 |---|---:|---|---|---:|---:|---:|
-| `arena:wafflenn` | 16-0-0 (231t) | 20%/0.93/0.65 (opp 12%/1.10/1.70) | 4%/1.16/0.90 (opp 19%/0.82/3.59) | +3 | +37 (`+0.18`) | +64 |
-| `arena:waffleopt` | 15-0-1 (203t) | 19%/0.94/0.62 (opp 9%/0.88/1.78) | 6%/1.05/0.71 (opp 17%/0.98/0.78) | +16 | +111 (`+0.70`) | +81 |
+| `arena:wafflenn` | 13-0-3 (225t) | 24%/1.06/0.48 (opp 12%/1.22/1.56) | 4%/1.32/1.07 (opp 25%/0.82/2.97) | -7 | +39 (`+0.45`) | +92 |
+| `arena:waffleopt` | 16-0-0 (190t) | 17%/1.17/0.61 (opp 8%/0.93/1.48) | 8%/1.52/0.67 (opp 23%/0.88/0.69) | +39 | +96 (`+0.75`) | +144 |
 
 ### Gen 8.5 Flight Recorder (`HEALTHY`)
-- **Opening:** deadlocks=`0/20` | t0_send=`100%` | t0_multi=`95%`
-- **Gate & Redir:** `P(HOLD)` open=`3.8%` / mid=`13.2%` | `fl_redir_p`=`9.9%`
-- **Value:** `val_mse`=`0.6305` | `sign_acc`=`75.8%` | `bias`=`-0.006`
+- **Opening:** deadlocks=`0/20` | t0_send=`100%` | t0_multi=`100%`
+- **Gate & Redir:** `P(HOLD)` open=`4.8%` / mid=`16.1%` | `fl_redir_p`=`11.3%`
+- **Value:** `val_mse`=`0.6006` | `sign_acc`=`75.8%` | `bias`=`+0.022`
 
 ## Progression
 
 | Block | Stage | Games | Pure 26 Avg (40k/50k) | Search 26 Avg | 16p | Status |
 |---|---|---:|---:|---:|---:|---|
-| `g8l_b30` | selfplay | 512,104 | 2267.1 (2253.6/2280.6) | 2416.2 | 1636.6 | CHECKPOINT |
 | `g8l_b31` | selfplay | 527,324 | 2211.2 (2147.2/2275.2) | 2308.8 | 1597.8 | CHECKPOINT |
 | `g8l_b32` | selfplay | 542,524 | 2183.3 (2120.0/2246.6) | 2332.8 | 1580.3 | CHECKPOINT |
 | `g8l_b33` | selfplay | 557,744 | 2216.9 (2083.6/2350.2) | 2332.1 | 1618.0 | CHECKPOINT |
@@ -55,3 +54,4 @@
 | `g86_b52` | selfplay | 447,480 | 2440.6 (2484.0/2397.2) | 2504.9 | 1888.0 | PR_OPEN |
 | `g86_b53` | selfplay | 461,520 | 2383.1 (2383.8/2382.4) | 2460.5 | 1887.0 | CHECKPOINT |
 | `g86_b54` | selfplay | 475,560 | 2421.3 (2430.7/2412.0) | 2402.1 | 1873.8 | CHECKPOINT |
+| `g86_b55` | selfplay | 489,600 | 2456.6 (2437.3/2475.8) | 2468.4 | 1872.7 | PR_OPEN |
