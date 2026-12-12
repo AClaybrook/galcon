@@ -1,22 +1,8 @@
 {
-  "updated_utc": "2026-12-11 23:56:11 UTC",
-  "tag": "g86_b45",
-  "status": "CHECKPOINT",
+  "updated_utc": "2026-12-12 01:06:42 UTC",
+  "tag": "g86_b46",
+  "status": "PR_OPEN",
   "history": [
-    {
-      "tag": "g8l_b6",
-      "stage": "selfplay",
-      "total_games": 55440,
-      "status": "PR_OPEN",
-      "pr": "https://github.com/AClaybrook/galcon/pull/68",
-      "pure_26r_40k": 1743.0,
-      "pure_26r_50k": 1855.7,
-      "pure_16r_40k": 1346.9,
-      "search_26r_40k": 1786.0,
-      "search_26r_50k": 1878.5,
-      "pure_26r_avg": 1799.35,
-      "search_26r_avg": 1832.25
-    },
     {
       "tag": "g8l_b7",
       "stage": "selfplay",
@@ -562,6 +548,20 @@
       "search_26r_50k": 2476.0,
       "pure_26r_avg": 2324.8,
       "search_26r_avg": 2496.5
+    },
+    {
+      "tag": "g86_b46",
+      "stage": "selfplay",
+      "total_games": 330560,
+      "status": "PR_OPEN",
+      "pr": "https://github.com/AClaybrook/galcon/pull/91",
+      "pure_26r_40k": 2387.6,
+      "pure_26r_50k": 2345.7,
+      "pure_16r_40k": 1773.6,
+      "search_26r_40k": 2424.3,
+      "search_26r_50k": 2386.4,
+      "pure_26r_avg": 2366.6499999999996,
+      "search_26r_avg": 2405.3500000000004
     }
   ]
 }
