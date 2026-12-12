@@ -8,6 +8,7 @@ weights, i.e. the importance ratio is exactly 1 before the first gradient step. 
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -96,10 +97,21 @@ def _max_abs_diffs(
     return diffs, n_orders
 
 
-@pytest.fixture(scope="module")
-def lean_model() -> torch.nn.Module:
+_ACTIVE_CKPT = Path(__file__).resolve().parents[1] / "checkpoints" / "galcon_gen8_pure.pt"
+
+
+@pytest.fixture(scope="module", params=["active_ckpt", "lean_random"])
+def lean_model(request) -> torch.nn.Module:
+    """The promoted checkpoint on main (currently Gen 8.6 g86_b44: 4L/D=128, per-layer pair bias,
+    K_mid=3), plus a random Gen 8.5 Lean-shaped net (2L/D=96, pair_dim=8, K_mid=2) for the legacy path."""
+    if request.param == "active_ckpt":
+        if not _ACTIVE_CKPT.is_file():
+            pytest.skip("promoted checkpoint not present")
+        from galcon.gen8_model import load_gen8_bundle
+
+        m, _ = load_gen8_bundle(_ACTIVE_CKPT, device="cpu")
+        return m.eval()
     torch.manual_seed(0)
-    # Gen 8.5 Lean shape (2L/D=96/H=4/ff=192); eval() matches rollout, dropout is 0 by default anyway.
     return build_galcon_gen8_transformer(d_model=96, n_heads=4, n_layers=2, dim_ff=192).eval()
 
 
