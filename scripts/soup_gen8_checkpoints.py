@@ -108,12 +108,14 @@ def soup_gen8_checkpoints(
     main_models: List[GalconGen8Transformer] = []
     open_models: List[Optional[GalconGen8Transformer]] = []
     swap_ts: List[float] = []
+    metas: List[Dict] = []
 
     for p in paths:
-        main_m, open_m, swap_t, _meta = load_gen8_full_bundle(p, device="cpu")
+        main_m, open_m, swap_t, meta_p = load_gen8_full_bundle(p, device="cpu")
         main_models.append(main_m)
         open_models.append(open_m)
         swap_ts.append(float(swap_t))
+        metas.append(dict(meta_p or {}))
 
     soup_main = _average_models(main_models, norm_w)
 
@@ -132,7 +134,12 @@ def soup_gen8_checkpoints(
         opening_model=soup_open,
         opening_swap_t=swap_ts[0],
         meta={
-            "soup_sources": [str(p) for p in paths],
+            "stage": "gen8_soup",
+            # Training progress of the newest source, so total_games-based reporting keeps working.
+            "total_games": max(int(m.get("total_games", 0)) for m in metas),
+            "iter": max(int(m.get("iter", 0)) for m in metas),
+            "soup_sources": [p.name for p in paths],
+            "soup_source_games": [int(m.get("total_games", 0)) for m in metas],
             "soup_weights": [round(w, 6) for w in norm_w],
         },
         fp16=fp16,
