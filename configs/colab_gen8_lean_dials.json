@@ -28,11 +28,11 @@
     "s16_frac": 0.25,
     "s20_frac": 0.25,
     "live_frac": 0.65,
-    "lr_ref": 5e-05,
-    "lr_end_ref": 1e-05,
+    "lr_ref": 3e-05,
+    "lr_end_ref": 8e-06,
     "lr_bs_exponent": 0.35,
-    "total_iters_sched": 1600,
-    "lr_iter_offset": 0,
+    "total_iters_sched": 800,
+    "lr_iter_offset": 1590,
     "clip_eps": 0.2,
     "target_kl": 0.035,
     "gamma": 0.995,
@@ -47,6 +47,7 @@
     "exit_margin": 0.032,
     "exit_pol_coef": 0.22,
     "exit_val_blend": 0.0,
+    "exit_soft_tau": 0.05,
     "val_mse_coef": 0.55,
     "val_wdl_coef": 0.45,
     "aux_own_coef": 0.15,
@@ -169,7 +170,8 @@
     "eval_search_every_n_blocks": 1,
     "pr_min_pure_elo": 1750.0,
     "pr_pure_margin": 10.0,
-    "probe_seeds": 8
+    "probe_seeds": 8,
+    "promo_h2h_games": 24
   },
   "persistence": {
     "push_state_branch": true,
