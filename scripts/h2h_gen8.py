@@ -9,7 +9,7 @@ latency for each side.
 
 Agent specs: ``pure`` (gen8_pure), ``search`` (Search v3), ``mcts`` (Search v4); add overrides as
 ``mcts:sims=32,c_puct=1.5``. ``--checkpoint`` defaults to checkpoints/galcon_gen8_pure.pt; ``ckpt=PATH``
-in a spec gives that side its own checkpoint (``pure:ckpt=a.pt`` vs ``pure:ckpt=b.pt``).
+in a spec, or ``--ckpt-a`` / ``--ckpt-b``, gives that side its own checkpoint.
 """
 
 from __future__ import annotations
@@ -167,8 +167,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--seed-base", type=int, default=60000)
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--checkpoint", default=str(REPO_ROOT / "checkpoints" / "galcon_gen8_pure.pt"))
+    ap.add_argument("--ckpt-a", default=None, help="Checkpoint for side A only (same as ckpt=PATH in --a).")
+    ap.add_argument("--ckpt-b", default=None, help="Checkpoint for side B only (same as ckpt=PATH in --b).")
     ap.add_argument("--out", default=None, help="Optional JSONL path for per-game rows; rerunning with it resumes.")
+    ap.add_argument("--summary-json", default=None, help="Optional path for the combined summary as JSON.")
     args = ap.parse_args(argv)
+    for side in ("a", "b"):
+        ck = getattr(args, f"ckpt_{side}")
+        if ck:
+            spec = getattr(args, side)
+            setattr(args, side, f"{spec}{',' if ':' in spec else ':'}ckpt={ck}")
 
     boards = [b.strip() for b in args.board.split(",") if b.strip()]
     tasks = [(b, args.seed_base + i, seat) for b in boards for i in range(args.seeds) for seat in (1, 2)]
@@ -206,6 +214,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(format_summary(f"{b}p", summarize([r for r in rows if r["board"] == b])))
     if len(boards) > 1:
         print(format_summary("all", summarize(rows)))
+    if args.summary_json:
+        summ = {"a": args.a, "b": args.b, "seed_base": args.seed_base, "all": summarize(rows),
+                "boards": {b: summarize([r for r in rows if r["board"] == b]) for b in boards}}
+        Path(args.summary_json).write_text(json.dumps(summ, indent=2))
     return 0
 
 
