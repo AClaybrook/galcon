@@ -8,6 +8,7 @@ weights, i.e. the importance ratio is exactly 1 before the first gradient step. 
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Dict, List, Tuple
 
 import numpy as np
@@ -96,10 +97,21 @@ def _max_abs_diffs(
     return diffs, n_orders
 
 
-@pytest.fixture(scope="module")
-def lean_model() -> torch.nn.Module:
+_ACTIVE_CKPT = Path(__file__).resolve().parents[1] / "checkpoints" / "galcon_gen8_pure.pt"
+
+
+@pytest.fixture(scope="module", params=["active_ckpt", "lean_random"])
+def lean_model(request) -> torch.nn.Module:
+    """The promoted checkpoint on main (currently Gen 8.6 g86_b44: 4L/D=128, per-layer pair bias,
+    K_mid=3), plus a random Gen 8.5 Lean-shaped net (2L/D=96, pair_dim=8, K_mid=2) for the legacy path."""
+    if request.param == "active_ckpt":
+        if not _ACTIVE_CKPT.is_file():
+            pytest.skip("promoted checkpoint not present")
+        from galcon.gen8_model import load_gen8_bundle
+
+        m, _ = load_gen8_bundle(_ACTIVE_CKPT, device="cpu")
+        return m.eval()
     torch.manual_seed(0)
-    # Gen 8.5 Lean shape (2L/D=96/H=4/ff=192); eval() matches rollout, dropout is 0 by default anyway.
     return build_galcon_gen8_transformer(d_model=96, n_heads=4, n_layers=2, dim_ff=192).eval()
 
 
@@ -119,3 +131,61 @@ def test_gen8_fp16_buffer_logprob_drift_is_small(lean_model) -> None:
     # Measured ~0.03 max on the secondary-source head (2026-12); 0.1 keeps per-row ratios within
     # ~10%, still inside clip_eps=0.2. If this trips, store observations in fp32 like the log-probs.
     assert max(diffs.values()) < 0.1, f"fp16 observation storage drifts replay log-probs too much: {diffs}"
+
+
+@pytest.mark.parametrize("raw_dtype", [np.float32, np.float16], ids=["selfplay_raw32", "opening_raw16"])
+def test_gen8_recorded_buffer_logprob_parity(lean_model, raw_dtype) -> None:
+    """Rollout -> _compact_learner_step -> _pack_episode_steps_to_buffer -> _slice_buffer_to_gpu -> replay.
+
+    Stored old log-probs must equal the rollout's exactly (no lossy dtype on the way in), and the
+    replay on stored (partly fp16) observations must stay within the fp16 drift bound.
+    """
+    from galcon.gen8_model import GEN8_AUX_HORIZONS, GEN8_MARGIN_HORIZONS
+    from galcon.gen8_train import _compact_learner_step, _pack_episode_steps_to_buffer, _slice_buffer_to_gpu
+
+    rollout = _collect_rollout(lean_model, n_envs=3, n_ticks=24, temperature=1.0, seed=8700)
+    n_h, n_mh = len(GEN8_AUX_HORIZONS), len(GEN8_MARGIN_HORIZONS)
+    steps, expect = [], []
+    for obs, rows, act in rollout:
+        max_p = int(obs["planet_mask"].shape[1])
+        for li, r in enumerate(rows):
+            if not act["has_policy"][li]:
+                continue
+            pc, fc = int(obs["p_cnts"][r]), int(obs["f_cnts"][r])
+            st = _compact_learner_step(
+                obs, int(r), li, pc, fc, max_p,
+                act["k_tgt"], act["k_pct"], act["k_prim"], act["k_sel"], act, raw_dtype=raw_dtype,
+                reward=0.0, has_policy=1, has_exit=0, exit_weight=0.0, has_exit_val=0, exit_val=0.0,
+                stream_group="live",
+            )
+            st.update(
+                adv=0.0, ret=0.0, wdl=1,
+                aux_own=np.full((pc, n_h), -1, dtype=np.int8), aux_prod=np.zeros(n_h, dtype=np.float32),
+                aux_valid=np.zeros(n_h, dtype=np.bool_), aux_margin=np.zeros((n_mh, 2), dtype=np.float32),
+                aux_margin_valid=np.zeros(n_mh, dtype=np.bool_),
+            )
+            steps.append(st)
+            expect.append({k: act[f"lp_{k}"][li] for k in _LP_KEYS})
+    max_p = int(rollout[0][0]["planet_mask"].shape[1])
+    buf = _pack_episode_steps_to_buffer(steps, max_p=max_p, k_max=rollout[0][2]["k_tgt"].shape[1])
+    mb, _ = _slice_buffer_to_gpu(buf, np.arange(len(buf)), torch.device("cpu"))
+
+    for i, exp in enumerate(expect):
+        for k in ("gate", "tgt", "prim", "pct"):
+            np.testing.assert_array_equal(mb[f"old_lp_{k}"][i].numpy(), exp[k], err_msg=f"old_lp_{k} row {i}")
+        got = np.sort(mb["old_lp_sec"][i].numpy().ravel())
+        want = np.sort(exp["sec"].ravel())
+        np.testing.assert_array_equal(got[got != 0], want[want != 0], err_msg=f"old_lp_sec row {i}")
+
+    with torch.no_grad():
+        tok8, glob8, pair = augment_gen8_batch(
+            mb["tok"], mb["coords"], mb["ftgt"], mb["glob"], mb["tok_mask"], mb["planet_mask"],
+            mb["raw_ships"], mb["raw_x"], mb["raw_y"], mb["raw_p_rad"], mb["raw_p_ships"],
+            mb["raw_p_own_sign"], mb["map_diag"], mb["fleet_speed"],
+        )
+        h_cls, h_ent = lean_model.encode(tok8, pair, glob8, mb["tok_mask"])
+        ev = _eval_gen8_ar_minibatch(
+            lean_model, h_cls, h_ent, tok8, mb, mb["k_tgt"], mb["k_pct"], mb["k_prim"], mb["k_sel"], max_p=max_p,
+        )
+    worst = {k: float((ev[f"new_lp_{k}"] - mb[f"old_lp_{k}"]).abs().max()) for k in _LP_KEYS}
+    assert max(worst.values()) < 0.1, f"stored-buffer replay drift too large: {worst}"
