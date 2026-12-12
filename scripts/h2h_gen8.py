@@ -165,12 +165,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--seed-base", type=int, default=60000)
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--checkpoint", default=str(REPO_ROOT / "checkpoints" / "galcon_gen8_pure.pt"))
-    ap.add_argument("--out", default=None, help="Optional JSONL path for per-game rows.")
+    ap.add_argument("--out", default=None, help="Optional JSONL path for per-game rows; rerunning with it resumes.")
     args = ap.parse_args(argv)
 
     boards = [b.strip() for b in args.board.split(",") if b.strip()]
     tasks = [(b, args.seed_base + i, seat) for b in boards for i in range(args.seeds) for seat in (1, 2)]
     rows: List[Dict[str, Any]] = []
+    if args.out and Path(args.out).is_file():
+        # Resume: keep finished games from an earlier (interrupted) run with the same --out.
+        want = set(tasks)
+        for line in Path(args.out).read_text().splitlines():
+            if line.strip():
+                r = json.loads(line)
+                if (r["board"], r["seed"], r["seat_a"]) in want:
+                    rows.append(r)
+        done = {(r["board"], r["seed"], r["seat_a"]) for r in rows}
+        tasks = [t for t in tasks if t not in done]
+        print(f"resuming: {len(rows)} games already in {args.out}, {len(tasks)} to play", flush=True)
     t0 = time.time()
     if args.workers <= 1:
         _init_worker(args.a, args.b, args.checkpoint)
