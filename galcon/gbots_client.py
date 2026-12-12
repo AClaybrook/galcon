@@ -252,6 +252,7 @@ BOT_ALIASES: Dict[str, tuple[str, Optional[str], str]] = {
     "gen8_pure": ("gen8", "checkpoints/galcon_gen8_pure.pt", "Gen 8 Autoregressive Multi-Target Edge-Bias Relational Transformer (~4-6ms/t)"),
     "gen8": ("gen8", None, "Alias for Gen 8 Autoregressive Edge-Bias Relational Transformer (gen8_pure)"),
     "gen8_search": ("gen8_search", "checkpoints/galcon_gen8_pure.pt", "Gen 8 opening-aware C++ batch lookahead + adaptive 2-ply tiebreak search"),
+    "gen8_mcts": ("gen8_mcts", "checkpoints/galcon_gen8_pure.pt", "Gen 8 Search v4: board-size-aware batched PUCT over macro actions (24 sims; Search v3 above 20 planets)"),
     "gen3_pure": ("transformer", "checkpoints/galcon_gen3_champion.pt", "Gen 3 Pure baseline (1513 Overall BT)"),
     "gen4_pure": ("transformer", "checkpoints/galcon_gen4_ppo_s2.pt", "Gen 4 Pure baseline (1493 Overall BT)"),
     # Classic heuristic / generic engine names
@@ -341,6 +342,13 @@ def _build_bot(
         if not ckpt_g8 or not Path(ckpt_g8).is_file():
             raise FileNotFoundError(f"Galcon Gen 8 checkpoint not found: {checkpoint or 'checkpoints/galcon_gen8_pure.pt'}")
         return GalconGen8SearchAgent(ckpt_g8).act
+    if bot_kind == "gen8_mcts":
+        from galcon.gen8_mcts import GalconGen8MCTSAgent
+
+        ckpt_g8 = _find_ckpt(str(checkpoint)) if checkpoint else _find_ckpt("checkpoints/galcon_gen8_pure.pt")
+        if not ckpt_g8 or not Path(ckpt_g8).is_file():
+            raise FileNotFoundError(f"Galcon Gen 8 checkpoint not found: {checkpoint or 'checkpoints/galcon_gen8_pure.pt'}")
+        return GalconGen8MCTSAgent(ckpt_g8).act
     if bot_kind in ("transformer", "search", "ensemble"):
         from galcon.transformer_bot import (
             EnsembleGalconSearchAgent,
