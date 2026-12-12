@@ -96,10 +96,10 @@ def test_tree_transition_matches_galcon_sim(small_model) -> None:
         assert got.fleets[fid].ships == pytest.approx(f.ships, abs=1e-6)
 
 
-@pytest.mark.parametrize("opp_mode", ["argmax", "decoupled"])
-def test_mcts_agent_plays_deterministically(small_model, opp_mode: str) -> None:
+@pytest.mark.parametrize("opp_mode,interior_hold", [("argmax", False), ("decoupled", True)])
+def test_mcts_agent_plays_deterministically(small_model, opp_mode: str, interior_hold: bool) -> None:
     def run() -> tuple[str, list]:
-        ag = _agent(small_model, opp_mode=opp_mode)
+        ag = _agent(small_model, opp_mode=opp_mode, interior_hold=interior_hold)
         opp = GalconGen8Agent(model=small_model, device="cpu", gate_bias=2.0)
         sim = _board_sim("16", 70002, max_ticks=40)
         h = hashlib.sha256()
@@ -123,6 +123,22 @@ def test_mcts_agent_plays_deterministically(small_model, opp_mode: str) -> None:
         assert st["sims"] <= max(12, len(st["n"]))  # the root batch covers every candidate
         assert sum(st["n"]) == st["sims"]
         assert st["step_ticks"] == 4
+
+
+def test_mcts_uses_v3_above_planet_cap(small_model) -> None:
+    """26p boards fall back to Search v3: identical moves, no v4 search stats."""
+    from galcon.gen8_model import GalconGen8SearchAgent
+
+    kw = dict(model=small_model, device="cpu", search_start_t=0.0, conf_skip_prob=1.0, gate_bias=2.0)
+    v4 = GalconGen8MCTSAgent(**kw)
+    v3 = GalconGen8SearchAgent(**kw)
+    sim = _board_sim("26", 70003, max_ticks=24)
+    while not sim.done:
+        v4.last_stats = {}
+        o4, o3 = v4.act(sim, 1), v3.act(sim, 1)
+        assert repr(o4) == repr(o3)
+        assert not v4.last_stats
+        sim.step({1: o4, 2: v3.act(sim, 2)})
 
 
 def test_mcts_rejects_unknown_opp_mode(small_model) -> None:
