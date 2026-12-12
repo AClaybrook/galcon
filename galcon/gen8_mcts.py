@@ -6,7 +6,8 @@ together and followed by ``step_ticks`` ticks in the C++ sim. Every node holds a
 
 - Root: our candidates are Search v3's deduplicated set (policy, HOLD, top-k alternatives,
   no-redirect, tactical redirect, tick-0 split), with priors from their relative log-probs.
-- Interior nodes: {greedy policy, HOLD}, prior from the gate probability.
+- Interior nodes: the greedy policy move (``interior_hold=True`` adds HOLD, prior from the gate
+  probability). Averaging exploratory HOLD lines into the root Q cost strength in head-to-heads.
 - Opponent: ``opp_mode="argmax"`` plays the greedy policy reply at every node;
   ``"decoupled"`` keeps {policy, HOLD} for the opponent with its own PUCT statistics
   (decoupled simultaneous-move UCT).
@@ -16,6 +17,8 @@ together and followed by ``step_ticks`` ticks in the C++ sim. Every node holds a
 - ``step_ticks`` defaults to the board's fleet crossing time: 4 ticks on 16p, 5 on 20p, 6 on 26p.
 
 The policy move is kept unless the searched alternative beats it by ``override_margin``.
+Boards with more than ``v3_above_planets`` planets (default 20) use Search v3 unchanged: v4 showed
+no lift over v3 on 26p in head-to-heads, and a lift on 16p and 20p.
 """
 
 from __future__ import annotations
@@ -141,7 +144,8 @@ class GalconGen8MCTSAgent(GalconGen8SearchAgent):
         decided_value: float = 0.92,
         virtual_loss: float = 0.5,
         prior_temp: float = 1.0,
-        interior_hold: bool = True,
+        interior_hold: bool = False,
+        v3_above_planets: int = 20,
         **kwargs: Any,
     ) -> None:
         super().__init__(checkpoint_path, **kwargs)
@@ -159,6 +163,7 @@ class GalconGen8MCTSAgent(GalconGen8SearchAgent):
         self.virtual_loss = float(virtual_loss)
         self.prior_temp = max(1e-3, float(prior_temp))
         self.interior_hold = bool(interior_hold)
+        self.v3_above_planets = int(v3_above_planets)
         self.last_stats: Dict[str, Any] = {}
         self._meta = (ctypes.c_int32 * 7)()
 
@@ -361,6 +366,8 @@ class GalconGen8MCTSAgent(GalconGen8SearchAgent):
 
     @torch.inference_mode()
     def act(self, sim: GalconSim, player: int) -> List[Order]:
+        if self.v3_above_planets > 0 and len(sim.planets) > self.v3_above_planets:
+            return GalconGen8SearchAgent.act(self, sim, player)
         early, ctx = self._search_root(sim, player)
         if ctx is None:
             return early if early is not None else []
