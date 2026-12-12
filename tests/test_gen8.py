@@ -618,13 +618,24 @@ def test_gen86_4l128_per_layer_pair_bias_and_20p_map() -> None:
         m_rel, _ = load_gen8_bundle(p, device="cpu")
         assert m_rel.per_layer_pair_bias is True and m_rel.pair_dim == 10 and m_rel.midgame_k_max == 3
 
-    # Existing Gen 8.5 Lean checkpoint on main (2L/D=96, pair_dim=8) still loads & runs cleanly!
-    ckpt_85 = Path("/home/austin/GithubOnWSL/galcon/checkpoints/galcon_gen8_pure.pt")
-    if ckpt_85.is_file():
-        ag85 = GalconGen8Agent(ckpt_85, device="cpu")
+        # Legacy Gen 8.5 Lean shape (2L/D=96, pair_dim=8) still saves, loads & acts cleanly!
+        m85 = build_galcon_gen8_transformer(
+            d_model=96, n_heads=4, n_layers=2, dim_ff=192,
+            pair_dim=8, per_layer_pair_bias=False, midgame_k_max=2,
+        )
+        p85 = Path(td) / "g85.pt"
+        save_gen8_checkpoint(p85, m85)
+        ag85 = GalconGen8Agent(p85, device="cpu")
         assert ag85.main_model.pair_dim == 8 and ag85.main_model.per_layer_pair_bias is False
         assert ag85.midgame_k_max == 2
         assert isinstance(ag85.act(sim, 1), list)
+
+    # Active promoted checkpoint on main loads & acts cleanly (supports Gen 8.5 or Gen 8.6)
+    ckpt_main = Path(__file__).resolve().parents[1] / "checkpoints" / "galcon_gen8_pure.pt"
+    if ckpt_main.is_file():
+        ag_main = GalconGen8Agent(ckpt_main, device="cpu")
+        assert ag_main.midgame_k_max == ag_main.main_model.midgame_k_max
+        assert isinstance(ag_main.act(sim, 1), list)
 
 
 
