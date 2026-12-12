@@ -141,6 +141,7 @@ class GalconGen8MCTSAgent(GalconGen8SearchAgent):
         decided_value: float = 0.92,
         virtual_loss: float = 0.5,
         prior_temp: float = 1.0,
+        interior_hold: bool = True,
         **kwargs: Any,
     ) -> None:
         super().__init__(checkpoint_path, **kwargs)
@@ -157,6 +158,7 @@ class GalconGen8MCTSAgent(GalconGen8SearchAgent):
         self.decided_value = float(decided_value)
         self.virtual_loss = float(virtual_loss)
         self.prior_temp = max(1e-3, float(prior_temp))
+        self.interior_hold = bool(interior_hold)
         self.last_stats: Dict[str, Any] = {}
         self._meta = (ctypes.c_int32 * 7)()
 
@@ -317,7 +319,7 @@ class GalconGen8MCTSAgent(GalconGen8SearchAgent):
             if nd.depth >= self.max_depth:
                 continue
             my_ar, g = acts[i], float(gate_p[i])
-            if my_ar.is_hold:
+            if my_ar.is_hold or not self.interior_hold:
                 my_acts, my_P = [my_ar], [1.0]
             else:
                 my_acts, my_P = [my_ar, self._hold(mp)], [g, 1.0 - g]
