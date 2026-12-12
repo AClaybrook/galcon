@@ -8,7 +8,8 @@ latency for each side.
     OMP_NUM_THREADS=1 python3 scripts/h2h_gen8.py --a mcts --b search --board 16 --seeds 50 --seed-base 60000
 
 Agent specs: ``pure`` (gen8_pure), ``search`` (Search v3), ``mcts`` (Search v4); add overrides as
-``mcts:sims=32,c_puct=1.5``. ``--checkpoint`` defaults to checkpoints/galcon_gen8_pure.pt.
+``mcts:sims=32,c_puct=1.5``. ``--checkpoint`` defaults to checkpoints/galcon_gen8_pure.pt; ``ckpt=PATH``
+in a spec gives that side its own checkpoint (``pure:ckpt=a.pt`` vs ``pure:ckpt=b.pt``).
 """
 
 from __future__ import annotations
@@ -55,6 +56,7 @@ def build_agent(spec: str, checkpoint: str) -> Any:
 
     torch.set_num_threads(1)
     kind, kw = _parse_spec(spec)
+    checkpoint = str(kw.pop("ckpt", checkpoint))
     if kind == "pure":
         from galcon.gen8_model import GalconGen8Agent
 
