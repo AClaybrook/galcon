@@ -709,6 +709,26 @@ def test_compact_gen8_features_match_training(max_p, max_f, monkeypatch):
         torch.testing.assert_close(summaries[0], training)
 
 
+def test_surplus_flag_preserves_five_ship_tie_on_replay():
+    """15 ships + 16 production + 15 friendly arrivals - 26 enemy - 15 diverted = 5."""
+    from galcon.gen7_model import GEN7_GLOB_DIM, GEN7_TOKEN_DIM
+
+    tok = torch.zeros(3, 2, GEN7_TOKEN_DIM)
+    tok[:, 0, [0, 2, 7]] = 1.0
+    tok[:, 0, 20], tok[:, 0, 24] = 0.15, 0.26
+    tok[:, 1, [1, 2]] = 1.0
+    tok[1:] = tok[1:].half().float()  # replay the tie, then a one-ship surplus
+    tok[2, 0, 24] = 0.25
+    ones = torch.ones(3, 1)
+    tok8, _, _ = augment_gen8_batch(
+        tok, torch.zeros(3, 2, 2), torch.tensor([[-1, 0]]).expand(3, -1),
+        torch.zeros(3, GEN7_GLOB_DIM), torch.ones(3, 2, dtype=torch.bool), ones.bool(),
+        torch.full((3, 2), 15.0), torch.zeros(3, 2), torch.zeros(3, 2),
+        ones, 15 * ones, ones, torch.full((3,), 600.0), torch.full((3,), 40.0),
+    )
+    assert tok8[:, 1, 41].tolist() == [0.0, 0.0, 1.0]
+
+
 @pytest.mark.parametrize("case", ["four_targets", "mixed_pct", "exact"])
 def test_search_filters_lossy_merged_orders(case, monkeypatch):
     """The v3/v4 root may only score merged moves it can execute unchanged."""

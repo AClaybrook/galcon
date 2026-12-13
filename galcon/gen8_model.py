@@ -208,7 +208,9 @@ def augment_gen8_batch(
         bal_without_me = f_sign * (tgt_bal - f_sign * f_sh)
 
         tok8[:, P:, 40] = _safe_norm(margin_without_me / 100.0) * f_ht_f
-        tok8[:, P:, 41] = (margin_without_me > 5.0).float() * f_ht_f  # safe surplus fleet!
+        # Compare at replay precision. FP16 arrival counts can turn a five-ship tie
+        # into 5.00146 and flip the binary surplus flag despite unchanged orders.
+        tok8[:, P:, 41] = (margin_without_me.half() > 5.0).float() * f_ht_f
         tok8[:, P:, 42] = _safe_norm(f_sh / my_tot_ships, 0.0, 2.0) * f_mask
         tok8[:, P:, 43] = _safe_norm(f_sh / (tgt_sh + 5.0), 0.0, 4.0) * f_ht_f
         tok8[:, P:, 44] = _safe_norm(bal_without_me / 100.0) * f_ht_f
