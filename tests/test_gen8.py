@@ -640,6 +640,132 @@ def test_gen86_4l128_per_layer_pair_bias_and_20p_map() -> None:
 
 
 
+@pytest.mark.parametrize("trainer", [train_selfplay_gen8, train_opening_gen8])
+@pytest.mark.parametrize("s16,s20,size", [(0, 1, 20), (1, 0, 16), (0, 0, 26)])
+def test_vector_training_map_mix(trainer, s16, s20, size, tmp_path, monkeypatch):
+    """Check the actual specs passed to both vector trainers before the first rollout."""
+    main = tmp_path / "main.pt"
+    model = build_galcon_gen8_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64)
+    save_gen8_checkpoint(main, model)
+    kwargs = {"main_ckpt": main} if trainer is train_opening_gen8 else {"init_ckpt": main}
+
+    class ResetChecked(Exception):
+        pass
+
+    def check_reset(env, specs):
+        assert len(specs) == env.n_envs
+        assert all(sp.num_planets == size and sp.max_ticks == 24 for sp in specs)
+        raise ResetChecked
+
+    monkeypatch.setattr(Gen8VecEnv, "reset_all", check_reset)
+    with pytest.raises(ResetChecked):
+        trainer(
+            **kwargs, save_path=tmp_path / "out.pt", pool_dir=tmp_path / "pool",
+            s16_frac=s16, s20_frac=s20, iters=1, n_envs=4, max_ticks=24,
+            anchor_episodes=0, cpp_threads=1, device_str="cpu", seed=70,
+        )
+
+
+@pytest.mark.parametrize("max_p,max_f", [(32, 64), (16, 4)])
+def test_compact_gen8_features_match_training(max_p, max_f, monkeypatch):
+    from galcon.gen8_model import _extract_gen8_cpp_one
+    from galcon.gen8_train import _make_ar_step_summary
+
+    with Gen8VecEnv(1, max_p=max_p, max_f=max_f, n_threads=1, use_cpp=False) as env:
+        env.reset_all([make_env_spec(70, is_s16=True)])
+        sim = env._py_sims[0]
+        enemy = next(p.id for p in sim.planets.values() if p.owner == 2)
+        target = next(p.id for p in sim.planets.values() if p.owner == 1)
+        sim.step({2: [SendOrder(enemy, target, 50)]})
+        obs = env.extract_both_seats()
+        mx, my = bool(env.mirror_x[0, 0]), bool(env.mirror_y[0, 0])
+        # Enable native extraction on the same state used by the Python vector fallback.
+        sim = sim.clone(use_cpp=True)
+        root = _extract_gen8_cpp_one(sim, 1, mx, my)
+        fallback = extract_gen7_state(sim, 1, mirror_x=mx, mirror_y=my)
+        assert root.glob[11] == 1 / 64
+        np.testing.assert_allclose(root.glob, fallback.glob, atol=1e-6)
+        np.testing.assert_allclose(root.glob, obs["glob"][0], atol=1e-6)
+
+        model = build_galcon_gen8_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64)
+        summaries = []
+        make_step_cls = model.make_step_cls
+
+        def capture(h_cls, k, step_sum):
+            summaries.append(step_sum)
+            return make_step_cls(h_cls, k, step_sum)
+
+        monkeypatch.setattr(model, "make_step_cls", capture)
+        GalconGen8Agent(model=model).act(sim, 1)
+        legal = torch.from_numpy(obs["legal_tgt"][:1])
+        ships = torch.from_numpy(obs["raw_ships"][:1])
+        owners = torch.from_numpy(obs["raw_p_own_sign"][:1])
+        init = (ships[:, :max_p] * (owners > 0.5)).sum(dim=1)
+        training = _make_ar_step_summary(
+            ships, owners, init, torch.zeros_like(owners), legal,
+            torch.exp(-torch.from_numpy(obs["glob"][:1, 0]) * 6.0), max_p,
+        )
+        assert summaries[0][0, 2].item() == 15 / 32
+        torch.testing.assert_close(summaries[0], training)
+
+
+def test_surplus_flag_preserves_five_ship_tie_on_replay():
+    """15 ships + 16 production + 15 friendly arrivals - 26 enemy - 15 diverted = 5."""
+    from galcon.gen7_model import GEN7_GLOB_DIM, GEN7_TOKEN_DIM
+
+    tok = torch.zeros(3, 2, GEN7_TOKEN_DIM)
+    tok[:, 0, [0, 2, 7]] = 1.0
+    tok[:, 0, 20], tok[:, 0, 24] = 0.15, 0.26
+    tok[:, 1, [1, 2]] = 1.0
+    tok[1:] = tok[1:].half().float()  # replay the tie, then a one-ship surplus
+    tok[2, 0, 24] = 0.25
+    ones = torch.ones(3, 1)
+    tok8, _, _ = augment_gen8_batch(
+        tok, torch.zeros(3, 2, 2), torch.tensor([[-1, 0]]).expand(3, -1),
+        torch.zeros(3, GEN7_GLOB_DIM), torch.ones(3, 2, dtype=torch.bool), ones.bool(),
+        torch.full((3, 2), 15.0), torch.zeros(3, 2), torch.zeros(3, 2),
+        ones, 15 * ones, ones, torch.full((3,), 600.0), torch.full((3,), 40.0),
+    )
+    assert tok8[:, 1, 41].tolist() == [0.0, 0.0, 1.0]
+
+
+@pytest.mark.parametrize("case", ["four_targets", "mixed_pct", "exact"])
+def test_search_filters_lossy_merged_orders(case, monkeypatch):
+    """The v3/v4 root may only score merged moves it can execute unchanged."""
+    sim = _make_sim()
+    sim.tick = 20
+    a = next(p for p in sim.planets.values() if p.owner == 1)
+    b, *targets = [p for p in sim.planets.values() if p.owner == 0]
+    b.owner, b.ships = 1, a.ships
+    x, y, z, w = [p.id for p in targets[:4]]
+    if case == "four_targets":
+        primary = [SendOrder(a.id, dst, 25) for dst in (x, y, z)]
+        other = [SendOrder(b.id, w, 100)]
+    else:
+        primary = [SendOrder(a.id, x, 50)]
+        other = [SendOrder(b.id, x if case == "mixed_pct" else y, 100)]
+
+    model = build_galcon_gen8_transformer(d_model=32, n_heads=4, n_layers=1, dim_ff=64)
+    agent = GalconGen8SearchAgent(model=model, conf_skip_prob=1.0, top_k=2, enable_opp_reply=False)
+
+    def decode(enc, *args, force_first_target=None, **kwargs):
+        ix, iy = enc.planet_ids.index(x), enc.planet_ids.index(y)
+        logits = torch.zeros(1, len(enc.planet_ids))
+        logits[0, ix], logits[0, iy] = 2, 1
+        orders = other if force_first_target == iy else primary
+        return orders_to_gen8_suborders(enc, orders), 0.0, torch.zeros(1), logits
+
+    monkeypatch.setattr(agent, "_decode_ar_suborders", decode)
+    _, ctx = agent._search_root(sim, 1)
+    candidates = [orders for orders, _ in ctx["ordered"]]
+    assert candidates[:2] == [primary, []]
+    assert other in candidates
+    assert (primary + other in candidates) == (case == "exact")
+    for orders in candidates:
+        subs = orders_to_gen8_suborders(ctx["enc"], orders)
+        assert decode_gen8_suborders_to_orders(sim, ctx["enc"], subs) == orders
+
+
 def test_s20_train_maps_match_standard20_eval_preset() -> None:
     """20p self-play maps must use the same generator params as eval_arena_elo's standard20 preset."""
     import importlib.util

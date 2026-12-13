@@ -208,7 +208,9 @@ def augment_gen8_batch(
         bal_without_me = f_sign * (tgt_bal - f_sign * f_sh)
 
         tok8[:, P:, 40] = _safe_norm(margin_without_me / 100.0) * f_ht_f
-        tok8[:, P:, 41] = (margin_without_me > 5.0).float() * f_ht_f  # safe surplus fleet!
+        # Compare at replay precision. FP16 arrival counts can turn a five-ship tie
+        # into 5.00146 and flip the binary surplus flag despite unchanged orders.
+        tok8[:, P:, 41] = (margin_without_me.half() > 5.0).float() * f_ht_f
         tok8[:, P:, 42] = _safe_norm(f_sh / my_tot_ships, 0.0, 2.0) * f_mask
         tok8[:, P:, 43] = _safe_norm(f_sh / (tgt_sh + 5.0), 0.0, 4.0) * f_ht_f
         tok8[:, P:, 44] = _safe_norm(bal_without_me / 100.0) * f_ht_f
@@ -222,7 +224,7 @@ def augment_gen8_batch(
     # Replace hard step glob[1] with smooth exp(-t / 10s) opening curve (t_frac * 60s / 10s = t_frac * 6.0)
     glob8[:, 1] = torch.exp(-glob[:, 0].float() * 6.0)
     n_pl = planet_mask.float().sum(dim=1)
-    glob8[:, 12] = n_pl / 32.0
+    glob8[:, 12] = n_pl / GEN8_MAX_PLANETS
     glob8[:, 13] = (map_diag.float() / 750.0).clamp(0.0, 2.0)
     my_pl_ships = (p_sh * p_mine * pm_f).sum(dim=1)
     en_pl_ships = (p_sh * p_enemy * pm_f).sum(dim=1)
@@ -385,6 +387,11 @@ def compute_gen8_sel_extra_batch(
         legal[:, max_p:] = legal[:, max_p:] & (~used_fleet[:, max_p:]) & (ftgt[:, max_p:] != safe_t.unsqueeze(1))
     legal = legal & valid_t.unsqueeze(1)
     return ex, legal
+
+
+def _legal_target_fraction(mask: torch.Tensor) -> torch.Tensor:
+    """Use the training width even when inference or replay omits padded planet slots."""
+    return mask.sum(dim=1, dtype=torch.float32) / GEN8_MAX_PLANETS
 
 
 def compute_dynamic_legal_targets(
@@ -1052,6 +1059,8 @@ def _extract_gen8_cpp_one(
         )
         pc = int(out_pc[0])
         fc = int(out_fc[0])
+        # The shared Gen 7 extractor divides by its buffer width (mf), which is compact here.
+        out_glob[0, 11] = fc / GEN8_MAX_FLEETS
         tn = pc + fc
         tok_c = np.concatenate([out_tok[0, :pc], out_tok[0, mp : mp + fc]], axis=0) if fc > 0 else out_tok[0, :pc].copy()
         crd_c = np.concatenate([out_coords[0, :pc], out_coords[0, mp : mp + fc]], axis=0) if fc > 0 else out_coords[0, :pc].copy()
@@ -1293,7 +1302,7 @@ class GalconGen8Agent:
                 [
                     (rem_my / init_my_ships).clamp(0.0, 1.0),
                     (committed.sum(dim=1) / 100.0).clamp(0.0, 5.0),
-                    lt_k.float().mean(dim=1),
+                    _legal_target_fraction(lt_k),
                     open_smooth,
                 ],
                 dim=-1,
@@ -2053,6 +2062,13 @@ class GalconGen8SearchAgent(GalconGen8Agent):
             if prev is None or rel_c > prev[1]:
                 cands_by_key[key] = (ords, rel_c)
 
+        def _add_synthetic(ords: List[Order], rel_lp: float) -> None:
+            # Unlike AR outputs, merged and tactical orders may exceed the slot budget
+            # or mix percentages at one target. Order matters for sequential sends.
+            subs = orders_to_gen8_suborders(enc, ords)
+            if decode_gen8_suborders_to_orders(sim, enc, subs) == ords:
+                _add(ords, rel_lp)
+
         _add(ar_orders, 0.0)
         hold_rel = 0.0 if not ar_orders else min(0.0, hold_lp - act0_lp)
         _add([], hold_rel)
@@ -2080,11 +2096,11 @@ class GalconGen8SearchAgent(GalconGen8Agent):
         if len(alt_orders_list) >= 2:
             comp = _combine_disjoint_orders(alt_orders_list[0][0], alt_orders_list[1][0])
             if len(comp) > len(alt_orders_list[0][0]):
-                _add(comp, max(alt_orders_list[0][1], alt_orders_list[1][1]) - 0.12)
+                _add_synthetic(comp, max(alt_orders_list[0][1], alt_orders_list[1][1]) - 0.12)
 
         t0_split = _make_tick0_split_candidate(sim, player)
         if t0_split:
-            _add(t0_split, -0.20)
+            _add_synthetic(t0_split, -0.20)
 
         # Redirect discipline candidates: c2 (redirect-stripped AR) + c6 (tactical fleet redirect)
         if any(isinstance(o, RedirOrder) for o in ar_orders):
@@ -2094,7 +2110,7 @@ class GalconGen8SearchAgent(GalconGen8Agent):
             sim, player, ar_orders, enc, tok8, int(batch["max_p"])
         )
         if c_tact_redir:
-            _add(c_tact_redir, -0.10)
+            _add_synthetic(c_tact_redir, -0.10)
 
         # Pin BOTH ar_orders (slot 0) and HOLD so multi-order policy moves are never evicted
         pinned_keys = [ar_key]

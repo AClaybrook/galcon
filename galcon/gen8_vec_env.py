@@ -141,6 +141,18 @@ class Gen8VecEnv(Gen7VecEnv):
         self._la_p_cnts = np.zeros(0, dtype=np.int32)
         self._la_f_cnts = np.zeros(0, dtype=np.int32)
 
+    def extract_both_seats(
+        self,
+        *,
+        trim_fleets: bool = True,
+        active_indices: Optional[Sequence[int] | np.ndarray] = None,
+    ) -> Dict[str, np.ndarray]:
+        obs = super().extract_both_seats(trim_fleets=trim_fleets, active_indices=active_indices)
+        # Gen 7 normalizes by the buffer width. Gen 8 always uses the training capacity.
+        if self.max_f != GEN7_MAX_FLEETS:
+            obs["glob"][:, 11] = obs["f_cnts"] / GEN7_MAX_FLEETS
+        return obs
+
     def _ensure_lookahead_buffers(self, m: int) -> None:
         if m <= self._la_cap:
             return
@@ -546,6 +558,8 @@ class Gen8VecEnv(Gen7VecEnv):
                         self._la_raw_y[i, mp : mp + fc] = enc.raw_y[pc : pc + fc]
                     self._la_glob[i] = enc.glob
 
+        if self.max_f != GEN7_MAX_FLEETS:
+            self._la_glob[:M, 11] = self._la_f_cnts[:M] / GEN7_MAX_FLEETS
         cur_max_f = int(self._la_f_cnts[:M].max()) if trim_fleets else self.max_f
         cur_t = self.max_p + cur_max_f
 

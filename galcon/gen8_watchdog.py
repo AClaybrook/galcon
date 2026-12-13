@@ -32,6 +32,7 @@ from galcon.gen8_model import (
     GEN8_MAX_PLANETS,
     GalconGen8Agent,
     GalconGen8Transformer,
+    _legal_target_fraction,
     augment_gen8_batch,
     compute_gen8_sel_extra_batch,
     load_gen8_bundle,
@@ -334,7 +335,7 @@ def evaluate_gen8_policy_and_value_health(
         [
             torch.ones(n, dtype=torch.float32, device=dev),
             torch.zeros(n, dtype=torch.float32, device=dev),
-            ltmask.float().mean(dim=1),
+            _legal_target_fraction(ltmask),
             open_smooth,
         ],
         dim=-1,
