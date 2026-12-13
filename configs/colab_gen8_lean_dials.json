@@ -34,6 +34,8 @@
     "lam": 0.95,
     "pbrs_coef": 0.05,
     "speed_bonus": 0.08,
+    "margin_reward_coef": 0.0,
+    "margin_reward_scale": 50.0,
     "exit_mid_prob": 0.0,
     "exit_horizon_open": 16,
     "exit_horizon_mid": 8,

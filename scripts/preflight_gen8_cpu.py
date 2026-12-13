@@ -82,6 +82,8 @@ def main() -> int:
     lean_dials = json.loads(lean_dials_p.read_text(encoding="utf-8"))
     assert lean_dials["arch"]["n_layers"] == 2 and lean_dials["arch"]["d_model"] == 96 and lean_dials["arch"]["n_heads"] == 4
     assert lean_dials["persistence"]["state_branch"] == "colab/gen8-lean-state"
+    # Opt-in score-margin reward: the dial must be present (so it is discoverable) and off by default.
+    assert float(lean_dials["selfplay"]["margin_reward_coef"]) == 0.0 and float(lean_dials["selfplay"]["margin_reward_scale"]) > 0.0
 
     from galcon.gen8_train import _resolve_gen8_anchors, select_gen8_machine_profile
 
@@ -262,8 +264,8 @@ def main() -> int:
         st1 = torch.load(str(state_p), map_location="cpu", weights_only=False)
         assert st1["iter"] == 1 and len(st1["league_pool"]["entries"]) >= 1
 
-        # Block 2: resume seamlessly from trainer_state.pt
-        _run_cli(base_sp, cli_env)
+        # Block 2: resume seamlessly from trainer_state.pt (with the opt-in score-margin reward on)
+        _run_cli(base_sp + ["--margin-reward-coef", "0.1", "--margin-reward-scale", "50"], cli_env)
         st2 = torch.load(str(state_p), map_location="cpu", weights_only=False)
         assert st2["iter"] == 2 and st2["total_games"] > st1["total_games"]
         print(f"  [5/7] Stage 1 Online ExIt + PPO Block 1 -> Block 2 resume OK (games={st2['total_games']})", flush=True)
