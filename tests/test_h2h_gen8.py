@@ -50,6 +50,20 @@ def test_promo_h2h_gate_defaults_off():
     assert gate(CKPT, "t", {"promo_h2h_games": 0}) is None
 
 
+def test_paired_confidence_interval_does_not_collapse():
+    import h2h_gen8
+
+    rows = [
+        {"board": "26", "seed": seed, "score_a": 1.0, "timeout": False, "ticks": 10,
+         "ms_a": 1.0, "ms_b": 1.0, "ms_a_max": 1.0, "ms_b_max": 1.0}
+        for seed in range(12)
+    ]
+    s = h2h_gen8.summarize(rows)
+    assert s["pairs"] == 12
+    assert 0.5 < s["score_lo"] < s["score"] == 1.0
+    assert s["elo_lo"] < s["elo"]
+
+
 @pytest.mark.skipif(not CKPT.is_file(), reason="promoted Gen 8 checkpoint not present")
 def test_promo_h2h_gate_runs(tmp_path, monkeypatch):
     gate = _load_champion_h2h()
