@@ -167,7 +167,7 @@
     "pr_min_pure_elo": 1750.0,
     "pr_pure_margin": 10.0,
     "probe_seeds": 8,
-    "promo_h2h_games": 100,
+    "promo_h2h_games": 400,
     "promo_h2h_min_score": 0.5,
     "promo_h2h_require_confidence": true
   },
