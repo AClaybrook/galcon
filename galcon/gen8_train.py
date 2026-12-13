@@ -626,6 +626,26 @@ def _margin_from_glob(glob_row: np.ndarray) -> np.ndarray:
     return np.array([max(-1.0, min(1.0, pm)), max(-1.0, min(1.0, sm))], dtype=np.float32)
 
 
+def _score_margin_reward(my_ships: float, en_ships: float, my_prod: float, en_prod: float, coef: float, scale: float) -> float:
+    """Opt-in terminal bonus ``coef * tanh(margin / scale)`` on the arena end-of-game score margin.
+
+    Score is ships plus 12 s of production (``ships + 12 * prod / 50``), the arena's 240-tick tiebreak, so
+    close games get a graded signal on top of the +/-1 win/loss reward. 0 when ``coef == 0``.
+    """
+    if coef == 0.0:
+        return 0.0
+    margin = (my_ships + 12.0 * my_prod / 50.0) - (en_ships + 12.0 * en_prod / 50.0)
+    return float(coef) * math.tanh(margin / max(1e-6, float(scale)))
+
+
+def _score_margin_reward_from_glob(glob_row: np.ndarray, coef: float, scale: float) -> float:
+    """``_score_margin_reward`` from a Gen 7 glob row (glob[3..6] = my/en ships, my/en prod, each / 500)."""
+    if coef == 0.0:
+        return 0.0
+    g = [float(glob_row[i]) * 500.0 for i in (3, 4, 5, 6)]
+    return _score_margin_reward(g[0], g[1], g[2], g[3], coef, scale)
+
+
 def _apply_sequential_deduction_batch(
     rem_ships: torch.Tensor,      # (B, T) float32 (mutated in-place)
     used_tgt: torch.Tensor,       # (B, P) bool (mutated in-place)
@@ -1947,6 +1967,8 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
     lam = float(payload["lam"])
     pbrs_coef = float(payload["pbrs_coef"])
     speed_bonus = float(payload["speed_bonus"])
+    margin_coef = float(payload.get("margin_reward_coef", 0.0))
+    margin_scale = float(payload.get("margin_reward_scale", 50.0))
     arena_root = Path(payload["arena_root"])
 
     model = GalconGen8Transformer(**model_cfg)
@@ -2210,6 +2232,10 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
             term_r, wdl_t, z_term = -1.0 - sp_fac, 0, -1.0
             stats["losses"] += 1
             bo[2] += 1
+        term_r += _score_margin_reward(
+            sim.total_ships(seat), sim.total_ships(3 - seat), sim.total_production(seat), sim.total_production(3 - seat),
+            margin_coef, margin_scale,
+        )
 
         if ep_steps:
             ep_len = len(ep_steps)
@@ -3763,6 +3789,8 @@ def train_selfplay_gen8(
     exploiter_every: int = 0,
     exploiter_iters: int = 4,
     exploiter_envs: int = 64,
+    margin_reward_coef: float = 0.0,
+    margin_reward_scale: float = 50.0,
 ) -> Dict[str, Any]:
     """Run Stage 1 Gen 8 online Playout-Cap ExIt + multi-step AR PPO + PFSP league training.
 
@@ -3773,6 +3801,8 @@ def train_selfplay_gen8(
       * ``exploiter_every = N > 0``: every N iterations, fork the current main, train it for
         ``exploiter_iters`` iterations purely against the frozen main (``exploiter_envs`` envs, no
         ExIt/anchors), and add it to the PFSP pool as a pinned ``exploiter_i*`` snapshot.
+      * ``margin_reward_coef = c > 0``: add ``c * tanh(score_margin / margin_reward_scale)`` to the terminal
+        reward (and so the value target), where score is the arena tiebreak ``ships + 12 s of production``.
     """
     _call_kwargs = dict(locals())
     t_start = time.time()
@@ -3911,6 +3941,8 @@ def train_selfplay_gen8(
                                     "lam": float(lam),
                                     "pbrs_coef": float(pbrs_coef),
                                     "speed_bonus": float(speed_bonus),
+                                    "margin_reward_coef": float(margin_reward_coef),
+                                    "margin_reward_scale": float(margin_reward_scale),
                                     "arena_root": str(arena_root),
                                 },
                             )
@@ -4103,6 +4135,10 @@ def train_selfplay_gen8(
                 # Finalize GAE, unshaped returns, WDL, aux targets, and PFSP WR stats
                 pfsp_wdl: Dict[int, List[int]] = {}
                 all_vec_steps: List[Dict[str, Any]] = []
+                fin_glob = (
+                    env.extract_both_seats(active_indices=np.arange(n_env_eff, dtype=np.int64))["glob"]
+                    if float(margin_reward_coef) != 0.0 else None
+                )
                 for e in range(n_env_eff):
                     w = int(env.winner[e])
                     t_end = int(env.tick[e])
@@ -4124,6 +4160,10 @@ def train_selfplay_gen8(
                         else:
                             term_r, wdl_t, z_term = -1.0 - sp_fac, 0, -1.0
                             pf_idx = 2
+                        if fin_glob is not None:
+                            term_r += _score_margin_reward_from_glob(
+                                fin_glob[acc_idx], float(margin_reward_coef), float(margin_reward_scale)
+                            )
                         if e >= n_live and env_opp_snap[e] is not None:
                             sid = int(env_opp_snap[e]["id"])
                             pfsp_wdl.setdefault(sid, [0, 0, 0])[pf_idx] += 1
@@ -5122,6 +5162,9 @@ def _build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--exploiter-every", type=int, default=0, help="Train a main exploiter every N iters (0 = off).")
     ps.add_argument("--exploiter-iters", type=int, default=4)
     ps.add_argument("--exploiter-envs", type=int, default=64)
+    ps.add_argument("--margin-reward-coef", type=float, default=0.0,
+                    help="Terminal bonus coef * tanh(score margin / scale); 0 = off (win/loss + speed bonus only).")
+    ps.add_argument("--margin-reward-scale", type=float, default=50.0, help="Score margin (ships) that maps to tanh(1).")
 
     po = sub.add_parser("train_opening", help="Stage 2 dedicated t < 10s opening specialist PPO against frozen main net")
     po.add_argument("--main-ckpt", type=str, required=True)
@@ -5289,6 +5332,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             exploiter_every=args.exploiter_every,
             exploiter_iters=args.exploiter_iters,
             exploiter_envs=args.exploiter_envs,
+            margin_reward_coef=args.margin_reward_coef,
+            margin_reward_scale=args.margin_reward_scale,
         )
         return 0
     if args.cmd == "train_opening":
