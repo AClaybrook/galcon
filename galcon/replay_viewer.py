@@ -189,7 +189,7 @@ function totals(fr) {
 }
 
 function pick(i) {
-  g = games[i]; if (!g.frames[0].T) buildTracks(g); t = 0; playing = false; $('play').textContent = 'Play';
+  g = games[i]; planetCache.clear(); if (!g.frames[0].T) buildTracks(g); t = 0; playing = false; $('play').textContent = 'Play';
   document.querySelectorAll('#games button').forEach((b, j) => b.setAttribute('aria-pressed', String(j === i)));
   $('seek').max = g.frames.length - 1;
   shares = g.frames.map((fr) => { const {s} = totals(fr); return s.us / Math.max(1, s.us + s.them); });
@@ -201,7 +201,72 @@ function pick(i) {
   drawStrip(); render();
 }
 
-const stars = Array.from({length: 160}, (_, i) => { const h = (n) => { const x = Math.sin(i * 127.1 + n * 311.7) * 43758.5453; return x - Math.floor(x); }; return [h(1), h(2), 0.4 + h(3) * 1.2, 0.25 + h(4) * 0.6]; });
+// Procedural art: seeded value noise for a dim nebula backdrop and per-planet surface textures.
+const hash = (x, y, sd) => { let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263) ^ Math.imul(sd, 1442695041); h = Math.imul(h ^ (h >>> 13), 1274126177); return ((h ^ (h >>> 16)) >>> 0) / 4294967296; };
+function vnoise(x, y, sd) {
+  const xi = Math.floor(x), yi = Math.floor(y), xf = x - xi, yf = y - yi, u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+  const a = hash(xi, yi, sd), b = hash(xi + 1, yi, sd), c = hash(xi, yi + 1, sd), d = hash(xi + 1, yi + 1, sd);
+  return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+function fbm(x, y, sd, oct) { let f = 0, amp = 0.5, fr = 1; for (let o = 0; o < oct; o++) { f += amp * vnoise(x * fr, y * fr, sd + o * 17); fr *= 2; amp *= 0.5; } return f / (1 - Math.pow(0.5, oct)); }
+const smooth = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t);
+const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+
+let backdrop = null;
+function buildBackdrop(W, H, sd) {
+  const c = document.createElement('canvas'); c.width = W; c.height = H; const x = c.getContext('2d');
+  const w = Math.ceil(W / 4), h = Math.ceil(H / 4), lo = document.createElement('canvas'); lo.width = w; lo.height = h;
+  const lx = lo.getContext('2d'), img = lx.createImageData(w, h), D = img.data;
+  const deep = [10, 8, 26], violet = [74, 28, 120], magenta = [150, 40, 140], blue = [30, 50, 130];
+  for (let yy = 0; yy < h; yy++) for (let xx = 0; xx < w; xx++) {
+    const q = fbm(xx * 0.03, yy * 0.03, sd + 5, 3);
+    const n = fbm(xx * 0.022 + 2.2 * q, yy * 0.022 - 1.6 * q, sd, 5), m = fbm(xx * 0.015, yy * 0.015, sd + 9, 3);
+    const dens = smooth(0.42, 0.85, n), hot = smooth(0.55, 0.9, n) * smooth(0.45, 0.7, m);
+    let col = mix(deep, mix(blue, violet, smooth(0.3, 0.7, m)), dens * 0.7);
+    col = mix(col, magenta, hot * 0.5);
+    const o = 4 * (yy * w + xx); D[o] = col[0]; D[o + 1] = col[1]; D[o + 2] = col[2]; D[o + 3] = 255;
+  }
+  lx.putImageData(img, 0, 0);
+  x.imageSmoothingEnabled = true; x.imageSmoothingQuality = 'high'; x.drawImage(lo, 0, 0, W, H);
+  for (let i = 0; i < 260; i++) {
+    const sx = hash(i, 1, sd) * W, sy = hash(i, 2, sd) * H, sr = 0.5 + hash(i, 3, sd) * 1.3, sa = 0.25 + hash(i, 4, sd) * 0.6;
+    x.fillStyle = `rgba(215,225,255,${sa})`; x.beginPath(); x.arc(sx, sy, sr, 0, Math.PI * 2); x.fill();
+  }
+  return c;
+}
+
+const planetCache = new Map();
+// A lit sphere: fBm surface, a few seeded craters, owner-tinted palette, soft terminator and limb.
+function planetSprite(j, sideKey, rp) {
+  const key = `${j}|${sideKey}|${Math.round(rp)}`;
+  if (planetCache.has(key)) return planetCache.get(key);
+  const S = Math.ceil(rp * 2) + 4, c = document.createElement('canvas'); c.width = c.height = S;
+  const x = c.getContext('2d'), img = x.createImageData(S, S), D = img.data, sd = 1000 + j * 31;
+  const craters = Array.from({length: 4 + Math.floor(hash(j, 7, 3) * 5)}, (_, i) => [hash(j, i, 11) * 1.4 - 0.7, hash(j, i, 12) * 1.4 - 0.7, 0.08 + hash(j, i, 13) * 0.18]);
+  const owned = sideKey !== 'neu', base = rgb(C[sideKey]);
+  const dark = owned ? base.map((v) => v * 0.22) : [26, 30, 42], light = owned ? mix(base, [255, 255, 255], 0.55) : [128, 136, 156];
+  const L = [-0.5, -0.55, 0.67];
+  for (let yy = 0; yy < S; yy++) for (let xx = 0; xx < S; xx++) {
+    const nx = (xx + 0.5 - S / 2) / rp, ny = (yy + 0.5 - S / 2) / rp, d2 = nx * nx + ny * ny;
+    if (d2 > 1.03) continue;
+    const z = Math.sqrt(Math.max(0, 1 - d2)), tx = nx / (0.45 + 0.55 * z), ty = ny / (0.45 + 0.55 * z);
+    let tv = fbm(tx * 1.8 + 3, ty * 1.8, sd, 5);
+    if (owned) { const rdg = 1 - Math.abs(2 * fbm(tx * 2.6, ty * 2.6, sd + 3, 4) - 1); tv = 0.55 * tv + 0.6 * Math.pow(rdg, 6); }
+    let cr = 0;
+    for (const [cx, cy, crr] of craters) {
+      const dd = Math.hypot(tx - cx, ty - cy) / crr;
+      if (dd < 1.25) cr += dd < 1 ? -0.22 * (1 - dd * dd) : 0.12 * (1 - (dd - 1) / 0.25);
+    }
+    const lam = Math.max(0, nx * L[0] + ny * L[1] + z * L[2]), shade = 0.22 + 0.95 * lam;
+    const col = mix(dark, light, Math.min(1, Math.max(0, tv + cr))).map((v) => Math.min(255, v * shade + (owned ? 18 * Math.pow(lam, 8) : 0)));
+    const o = 4 * (yy * S + xx); D[o] = col[0]; D[o + 1] = col[1]; D[o + 2] = col[2];
+    D[o + 3] = 255 * smooth(1.03, 0.97, d2);
+  }
+  x.putImageData(img, 0, 0);
+  planetCache.set(key, c);
+  return c;
+}
 const sprites = {};
 function shipSprite(col) {
   if (sprites[col]) return sprites[col];
@@ -264,18 +329,18 @@ function render() {
   const i = Math.floor(t), u = t - i, fr = g.frames[i];
   const W = cv.width, H = cv.height, k = Math.min(W / g.width, H / g.height), ox = (W - g.width * k) / 2, oy = (H - g.height * k) / 2;
   const X = (x) => ox + x * k, Y = (y) => oy + y * k;
-  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
-  for (const [sx, sy, sr, sa] of stars) { ctx.fillStyle = `rgba(200,215,255,${sa})`; ctx.fillRect(sx * W, sy * H, sr * k * 0.6, sr * k * 0.6); }
+  if (!backdrop) backdrop = buildBackdrop(W, H, 7);
+  ctx.drawImage(backdrop, 0, 0);
   g.planets.forEach((p, j) => {
     const [o, ships] = fr.p[j], col = C[side(o)], r = Math.max(6, p.r * k);
     const px = X(p.x), py = Y(p.y);
     const glow = ctx.createRadialGradient(px, py, r * 0.9, px, py, r * 1.45);
-    glow.addColorStop(0, col + (o === 0 ? '30' : '66')); glow.addColorStop(1, col + '00');
+    glow.addColorStop(0, col + (o === 0 ? '24' : '70')); glow.addColorStop(1, col + '00');
     ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(px, py, r * 1.45, 0, Math.PI * 2); ctx.fill();
-    const body = ctx.createRadialGradient(px - r * 0.3, py - r * 0.3, r * 0.15, px, py, r);
-    body.addColorStop(0, o === 0 ? '#8a93a8' : '#ffffff'); body.addColorStop(0.35, col); body.addColorStop(1, o === 0 ? '#2a303c' : col + 'aa');
-    ctx.fillStyle = body; ctx.beginPath(); ctx.arc(px, py, r, 0, Math.PI * 2); ctx.fill();
-    ctx.strokeStyle = o === 0 ? '#9aa3b6' : '#ffffff99'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.drawImage(planetSprite(j, side(o), r), px - (Math.ceil(r * 2) + 4) / 2, py - (Math.ceil(r * 2) + 4) / 2);
+    ctx.beginPath(); ctx.arc(px, py, r + 1, 0, Math.PI * 2);
+    if (o === 0) { ctx.strokeStyle = '#c4cce099'; ctx.lineWidth = 1.5; ctx.stroke(); }
+    else { ctx.save(); ctx.shadowColor = col; ctx.shadowBlur = 14; ctx.strokeStyle = col; ctx.lineWidth = 3; ctx.stroke(); ctx.restore(); }
     ctx.font = `700 ${Math.max(13, Math.min(24, r * 0.8))}px system-ui, sans-serif`;
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     ctx.lineWidth = 3; ctx.strokeStyle = '#000000aa'; ctx.strokeText(String(Math.floor(ships)), px, py);
@@ -287,6 +352,10 @@ function render() {
     ctx.save(); ctx.globalAlpha = alpha; ctx.translate(X(x), Y(y)); ctx.rotate(ang * Math.PI / 180);
     ctx.drawImage(sp, -size / 2, -size / 2, size, size); ctx.restore();
   }
+  const left = Math.max(0, (g.max_ticks - t) * 0.25), mm = Math.floor(left / 60), ss = Math.floor(left % 60);
+  ctx.font = `600 ${Math.round(18 + 4 * k)}px system-ui, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+  ctx.lineWidth = 4; ctx.strokeStyle = '#000000aa'; ctx.strokeText(`${mm}:${String(ss).padStart(2, '0')}`, W / 2, 10);
+  ctx.fillStyle = '#ffffffe6'; ctx.fillText(`${mm}:${String(ss).padStart(2, '0')}`, W / 2, 10);
   const {s, p, n} = totals(fr);
   $('sU').textContent = fmt(s.us); $('sT').textContent = fmt(s.them);
   $('pU').textContent = fmt(p.us); $('pT').textContent = fmt(p.them);
