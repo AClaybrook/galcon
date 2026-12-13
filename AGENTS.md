@@ -66,6 +66,14 @@ or value-target changes.
 seats, and it reports W-D-L, an Elo CI paired over seeds, timeouts and ms/tick. Use it for search
 A/Bs at zero GPU cost; tune on seed base 60000 and report on 80000 (guideline 7).
 
+## Replays
+
+`scripts/record_replays_gen8.py` records full games into a self-contained Galcon 2 style viewer
+(`galcon/replay_viewer.py`: glowing planets, triangle ship sprites, smoothed per-ship motion). It defaults
+to `gen8_search` on the champion checkpoint against `wafflenn_av1_s5` in the arena sim on standard26, both
+seats, writing to `outputs/replays/`. `--opponent gen8 --opp-checkpoint X --sim local` watches two of ours.
+The older `galcon/record_replays.py` / `docs/galcon_viewer.html` pipeline is kept for the Gen 2-5 showcases.
+
 ## Opt-in upgrades
 
 These are off by default, so a run with unchanged dials reproduces the previous behaviour exactly
