@@ -1,7 +1,7 @@
 {
-  "updated_utc": "2026-12-13 14:14:51 UTC",
-  "tag": "g87d_b3",
-  "status": "CHECKPOINT",
+  "updated_utc": "2026-12-13 15:55:59 UTC",
+  "tag": "g87d_b4",
+  "status": "NEW_BEST",
   "history": [
     {
       "tag": "g87d_b1",
@@ -48,6 +48,22 @@
       "search_26r_50k": 2488.9,
       "pure_26r_avg": 2404.5,
       "search_26r_avg": 2463.1000000000004
+    },
+    {
+      "tag": "g87d_b4",
+      "stage": "selfplay",
+      "total_games": 92960,
+      "status": "NEW_BEST",
+      "pr": "",
+      "pure_26r_40k": 2383.9,
+      "pure_26r_50k": 2497.7,
+      "pure_16r_40k": 1845.3,
+      "search_26r_40k": 2478.3,
+      "search_26r_50k": 2486.9,
+      "pure_26r_avg": 2440.8,
+      "search_26r_avg": 2482.6000000000004,
+      "promo_h2h_score": 0.5,
+      "promo_h2h_elo": -0.0
     }
   ]
 }
