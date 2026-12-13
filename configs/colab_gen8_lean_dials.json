@@ -166,13 +166,17 @@
     "eval_search_every_n_blocks": 1,
     "pr_min_pure_elo": 1750.0,
     "pr_pure_margin": 10.0,
-    "probe_seeds": 8
+    "probe_seeds": 8,
+    "promo_h2h_games": 400,
+    "promo_h2h_min_score": 0.5,
+    "promo_h2h_require_confidence": true
   },
   "persistence": {
     "push_state_branch": true,
     "state_branch": "colab/gen8-lean-state",
     "max_state_snaps": 16,
     "hist_state_snaps": 6,
-    "push_telemetry_branch": true
+    "push_telemetry_branch": true,
+    "stop_on_main_change": true
   }
 }

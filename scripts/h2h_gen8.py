@@ -131,16 +131,25 @@ def summarize(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     pair_means = [sum(v) / len(v) for v in by_seed.values()]
     m = sum(pair_means) / len(pair_means)
     k = len(pair_means)
-    var = sum((x - m) ** 2 for x in pair_means) / max(1, k - 1)
-    se = math.sqrt(var / max(1, k))
+    # Use the paired seed as the independent sample.  A normal interval based on
+    # empirical variance can collapse to zero when a small run happens to have
+    # identical outcomes, so use a Wilson interval with fractional successes.
+    # This is deliberately conservative for promotion gates.
+    z = 1.96
+    den = 1.0 + z * z / k
+    centre = (m + z * z / (2.0 * k)) / den
+    radius = z * math.sqrt((m * (1.0 - m) + z * z / (4.0 * k)) / k) / den
+    score_lo = max(0.0, centre - radius)
+    score_hi = min(1.0, centre + radius)
 
     def elo(s: float) -> float:
         s = min(max(s, 1e-3), 1 - 1e-3)
         return -400.0 * math.log10(1.0 / s - 1.0)
 
     return {
-        "n": n, "W": w, "D": d, "L": l_, "score": m,
-        "elo": elo(m), "elo_lo": elo(m - 1.96 * se), "elo_hi": elo(m + 1.96 * se),
+        "n": n, "pairs": k, "W": w, "D": d, "L": l_, "score": m,
+        "score_lo": score_lo, "score_hi": score_hi,
+        "elo": elo(m), "elo_lo": elo(score_lo), "elo_hi": elo(score_hi),
         "timeouts": sum(r["timeout"] for r in rows), "avg_ticks": sum(r["ticks"] for r in rows) / n,
         "ms_a": sum(r["ms_a"] for r in rows) / n, "ms_b": sum(r["ms_b"] for r in rows) / n,
         "ms_a_max": max(r["ms_a_max"] for r in rows), "ms_b_max": max(r["ms_b_max"] for r in rows),
