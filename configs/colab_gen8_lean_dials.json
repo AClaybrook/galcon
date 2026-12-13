@@ -54,13 +54,13 @@
     "aux_prod_coef": 0.1,
     "aux_margin_coef": 0.15,
     "aux_warmup_iters": 15,
-    "gate_ent_coef": 0.0008,
+    "gate_ent_coef": 0.0006,
     "tgt_ent_coef": 0.0004,
     "prim_ent_coef": 0.0005,
     "pct_ent_coef": 0.0005,
     "sec_planet_ent_coef": 0.002,
-    "sec_fleet_ent_coef": 0.0035,
-    "sec_fleet_prior_p": 0.075,
+    "sec_fleet_ent_coef": 0.004,
+    "sec_fleet_prior_p": 0.08,
     "logit_reg_coef": 0.0001,
     "temperature": 1.0,
     "snap_every": 30,
@@ -176,7 +176,9 @@
     "pr_min_pure_elo": 2450.0,
     "pr_pure_margin": 10.0,
     "probe_seeds": 8,
-    "promo_h2h_games": 24
+    "promo_h2h_games": 400,
+    "promo_h2h_min_score": 0.5,
+    "promo_h2h_require_confidence": true
   },
   "persistence": {
     "push_state_branch": true,
@@ -185,6 +187,7 @@
     "tag_prefix": "g87d",
     "push_telemetry_branch": true,
     "max_state_snaps": 16,
-    "hist_state_snaps": 6
+    "hist_state_snaps": 6,
+    "stop_on_main_change": true
   }
 }
