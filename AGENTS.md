@@ -31,7 +31,7 @@ Snapshot, Dec 13 2026. Overwrite it, don't append. Colab is reachable again.
      `val_mse`/`val_wdl` on a fixed tape.
   2. `exploiter_every` (e.g. 50, iters 4, envs 64) to measure exploitability. If an exploiter wins clearly, record
      replays with `scripts/record_replays_gen8.py --opponent gen8 --opp-checkpoint ...`.
-  3. Wave 2 already gates promotion with `promo_h2h_games: 24`. 40, the maximum, halves the chance of a missed regression.
+  3. Wave 2 already gates promotion with `promo_h2h_games: 24`. 40, the maximum, tightens the check from about ±140 to ±110 Elo.
 - **Known gaps:**
   - The Colab notebook clones galcon-bot-arena unpinned (`--depth 1`). Pin it to 223202b before comparing new
     ladder numbers.
