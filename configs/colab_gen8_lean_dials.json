@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "stage": "selfplay",
-  "pause_after_block": false,
+  "pause_after_block": true,
   "max_hours": 2.9,
   "max_blocks": 20,
   "arch": {
@@ -176,7 +176,9 @@
     "pr_min_pure_elo": 2450.0,
     "pr_pure_margin": 10.0,
     "probe_seeds": 8,
-    "promo_h2h_games": 24
+    "promo_h2h_games": 400,
+    "promo_h2h_min_score": 0.5,
+    "promo_h2h_require_confidence": true
   },
   "persistence": {
     "push_state_branch": true,
@@ -185,6 +187,7 @@
     "tag_prefix": "g87d",
     "push_telemetry_branch": true,
     "max_state_snaps": 16,
-    "hist_state_snaps": 6
+    "hist_state_snaps": 6,
+    "stop_on_main_change": true
   }
 }
