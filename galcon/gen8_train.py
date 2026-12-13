@@ -78,6 +78,7 @@ from galcon.gen8_model import (
     GEN8_TOKEN_DIM,
     GalconGen8Transformer,
     _extract_gen8_cpp_one,
+    _legal_target_fraction,
     augment_gen8_batch,
     build_galcon_gen8_transformer,
     compute_dynamic_legal_targets,
@@ -234,6 +235,11 @@ def _sample_gen8_env_spec(
         allow_redirect=True,
         max_ticks=int(max_ticks),
     )
+
+
+def _gen8_map_counts(specs: Sequence[EnvSpec]) -> str:
+    sizes = [sp.num_planets for sp in specs]
+    return f"maps(16/20/26)={sizes.count(16)}/{sizes.count(20)}/{sizes.count(26)}"
 
 
 def _pack_anchor_chunks(episodes: Sequence[Dict[str, Any]], num_workers: int) -> List[List[Dict[str, Any]]]:
@@ -699,7 +705,7 @@ def _make_ar_step_summary(
         [
             (rem_my / init_my_ships).clamp(0.0, 1.0),
             (committed.sum(dim=1) / 100.0).clamp(0.0, 5.0),
-            lt_k.float().mean(dim=1),
+            _legal_target_fraction(lt_k),
             open_smooth,
         ],
         dim=-1,
@@ -3950,12 +3956,7 @@ def train_selfplay_gen8(
 
                 # Reset lockstep vectorized envs
                 specs = [
-                    make_env_spec(
-                        rng.randint(1, 2_000_000_000),
-                        is_s16=(rng.random() < float(s16_frac)),
-                        allow_redirect=True,
-                        max_ticks=int(max_ticks),
-                    )
+                    _sample_gen8_env_spec(rng, s16_frac=s16_frac, s20_frac=s20_frac, max_ticks=max_ticks)
                     for _ in range(n_env_eff)
                 ]
                 env.reset_all(specs)
@@ -4302,7 +4303,7 @@ def train_selfplay_gen8(
                     f"wdl={upd.get('val_wdl',0):.3f} mse={upd.get('val_mse',0):.3f} aux={upd.get('aux_loss',0):.3f} "
                     f"kl={upd.get('approx_kl',0):.4f} hold={hold_pct:.1f}% (P0={ph_open:.0f}%/{ph_mid:.0f}%) "
                     f"k2={k2_pct:.1f}% s/r={s_pt:.2f}/{r_pt:.2f} exOvr={roll_exit_overrides}/{roll_exit_checks}({ex_ovr_pct:.0f}%) "
-                    f"{pool.summary_str()}{anc_str} ({dt_it:.1f}s)",
+                    f"{_gen8_map_counts(specs)} {pool.summary_str()}{anc_str} ({dt_it:.1f}s)",
                     flush=True,
                 )
 
@@ -4624,12 +4625,7 @@ def train_opening_gen8(
                         )
 
                 specs = [
-                    make_env_spec(
-                        rng.randint(1, 2_000_000_000),
-                        is_s16=(rng.random() < float(s16_frac)),
-                        allow_redirect=True,
-                        max_ticks=int(max_ticks),
-                    )
+                    _sample_gen8_env_spec(rng, s16_frac=s16_frac, s20_frac=s20_frac, max_ticks=max_ticks)
                     for _ in range(n_env_eff)
                 ]
                 env.reset_all(specs)
@@ -4978,7 +4974,7 @@ def train_opening_gen8(
                     f"loss={upd.get('loss',0):.3f} ppo={upd.get('ppo_loss',0):.3f} exit={upd.get('exit_pol',0):.3f} "
                     f"wdl={upd.get('val_wdl',0):.3f} mse={upd.get('val_mse',0):.3f} kl={upd.get('approx_kl',0):.4f} "
                     f"hold={hold_pct:.1f}% (P0={ph_open:.0f}%) k2={k2_pct:.1f}% s/r={s_pt:.2f}/{r_pt:.2f}{ex_str} "
-                    f"{pool.summary_str()}{anc_str} ({dt_it:.1f}s)",
+                    f"{_gen8_map_counts(specs)} {pool.summary_str()}{anc_str} ({dt_it:.1f}s)",
                     flush=True,
                 )
                 if tb_writer is not None:
