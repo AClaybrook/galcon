@@ -5,6 +5,40 @@ Galcon 2 self-play RL. C++ sim (`galcon/sim_core.cpp`), Gen 8 autoregressive tra
 `notebooks/`, run dials in `configs/`. Elo comes from `scripts/eval_arena_elo.py` against
 esparano's frozen `galcon-bot-arena` ladders (clone into `external/galcon-bot-arena`).
 
+## Current Handoff
+
+Snapshot, Dec 13 2026. Overwrite it, don't append. Colab is reachable again.
+
+- **Champion:** soup4, the average of g86 b47+b50+b52+b54, in `checkpoints/galcon_gen8_pure.pt` (sha256 70ea7bd7bc73…, #100).
+  - #1 on all six arena suites (seed base 80000, arena 223202b).
+  - The file has **no aux heads**, so a run warm-started from it retrains them from scratch. A CPU exploiter from it
+    collapsed at lr 4e-5 with aux on. Prefer resuming the trainer state, or use a lower lr.
+- **vs wafflenn_av1_s5** (arena sim, 200 games per board, seeds 90000+, not seat-paired):
+  - Search: +56/+63/+51 Elo on 26/20/16p, every CI above 0.
+  - Pure: +31/−16/+33, all within noise.
+- **Open PR #102:** opt-in `margin_reward_coef` (see Opt-in upgrades). Merge before the first run that uses it.
+- **Findings, all preliminary:**
+  - The value-head "drop" at b51 was a probe artifact. On a fixed 24-seed tape, every checkpoint scores about 0.69 MSE,
+    flat but not falling. #102 is the attempt to improve it.
+  - Taking "safe" far-side neutrals costs soup4 108–147 Elo, with the planet flipped at full cost and the bot's
+    orders untouched (`scripts/expand_probe.py`). A free flip wins +255. The army is only 10–15 s of production, so
+    spending 20–40% of it loses the front. Don't add expansion heuristics.
+  - CPU exploiter vs frozen soup4 (32 envs/iter, lr 1.5e-5, aux off): +108 on selection seeds shrank to +31 [−16, +80]
+    on 80000. No hole is confirmed. It is far too small a run to clear soup4, so use the Colab `exploiter_every` instead.
+- **Next Colab runs, one change each (guideline 1):**
+  1. After #102 merges, add `margin_reward_coef: 0.1` (scale 50) to the `colab/dials-gen86` self-play dials. Run the
+     20-iteration sanity check, a Lean proxy and a head-to-head of at least 400 games against soup4. Compare
+     `val_mse`/`val_wdl` on a fixed tape.
+  2. `exploiter_every` (e.g. 50, iters 4, envs 64) to measure exploitability. If an exploiter wins clearly, record
+     replays with `scripts/record_replays_gen8.py --opponent gen8 --opp-checkpoint ...`.
+  3. Wave 2 already gates promotion with `promo_h2h_games: 24`. 40, the maximum, halves the chance of a missed regression.
+- **Known gaps:**
+  - The Colab notebook clones galcon-bot-arena unpinned (`--depth 1`). Pin it to 223202b before comparing new
+    ladder numbers.
+  - Search v4 is not yet confirmed over v3 (+17 [−9, +44], 600 games on b47).
+- **Tools:** `scripts/h2h_gen8.py` (`--ckpt-a`/`--ckpt-b`), `scripts/record_replays_gen8.py` (Galcon 2 style
+  replays, #101), `scripts/expand_probe.py`, `scripts/soup_gen8_checkpoints.py`.
+
 ## Experiment guidelines
 
 Goal: don't spend a full Colab run learning something a cheap check could have told us. The GPU
