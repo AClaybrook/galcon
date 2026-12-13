@@ -1,6 +1,6 @@
 {
-  "updated_utc": "2026-12-13 17:43:51 UTC",
-  "tag": "g87d_b5",
+  "updated_utc": "2026-12-13 19:23:03 UTC",
+  "tag": "g87d_b6",
   "status": "PR_OPEN",
   "history": [
     {
@@ -80,6 +80,22 @@
       "search_26r_avg": 2556.1,
       "promo_h2h_score": 0.7916666666666666,
       "promo_h2h_elo": 231.91343864672396
+    },
+    {
+      "tag": "g87d_b6",
+      "stage": "selfplay",
+      "total_games": 139440,
+      "status": "PR_OPEN",
+      "pr": "https://github.com/AClaybrook/galcon/pull/106",
+      "pure_26r_40k": 2529.4,
+      "pure_26r_50k": 2569.4,
+      "pure_16r_40k": 1860.7,
+      "search_26r_40k": 2556.7,
+      "search_26r_50k": 2568.5,
+      "pure_26r_avg": 2549.4,
+      "search_26r_avg": 2562.6,
+      "promo_h2h_score": 0.5833333333333334,
+      "promo_h2h_elo": 58.45121427129523
     }
   ]
 }
