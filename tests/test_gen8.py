@@ -760,3 +760,65 @@ def test_maybe_compile_gen8_matches_eager() -> None:
     with torch.no_grad():
         for a, b in zip(m.encode(*x), ref.encode(*x)):
             assert torch.allclose(a, b, atol=1e-4)
+
+
+def test_expand_gen8_depth_parity_and_gradients(tmp_path: Path) -> None:
+    from scripts.expand_gen8_depth import (
+        expand_gen8_checkpoint,
+        expand_gen8_depth,
+        verify_depth_expansion_parity,
+    )
+
+    torch.manual_seed(7)
+    src = build_galcon_gen8_transformer(
+        d_model=64,
+        n_heads=4,
+        n_layers=4,
+        dim_ff=128,
+        pair_dim=10,
+        per_layer_pair_bias=True,
+        midgame_k_max=3,
+    ).eval()
+
+    for mode in ("copy_tail", "fresh"):
+        dst = expand_gen8_depth(src, target_layers=6, init_mode=mode).eval()
+        assert dst.n_layers == 6
+        assert dst.d_model == 64
+        diffs = verify_depth_expansion_parity(src, dst, atol=1e-6)
+        assert diffs["max"] <= 1e-6
+
+    # Verify non-zero, symmetry-broken gradients reach both appended layers on Step 1
+    dst_g = expand_gen8_depth(src, target_layers=6, init_mode="copy_tail").train()
+    B, T = 2, 26
+    tok8 = torch.randn(B, T, 48)
+    pair_feat = torch.randn(B, T, T, 10)
+    glob8 = torch.randn(B, 16)
+    tok_mask = torch.ones(B, T, dtype=torch.bool)
+    h_cls, h_ent = dst_g.encode(tok8, pair_feat, glob8, tok_mask)
+    val = dst_g.decode_value_only(h_cls, h_ent, tok_mask)
+    (val.pow(2).mean()).backward()
+
+    g4_attn = dst_g.layers[4].out_proj.weight.grad
+    g5_attn = dst_g.layers[5].out_proj.weight.grad
+    g4_ffn = dst_g.layers[4].ffn.w_down.weight.grad
+    g5_ffn = dst_g.layers[5].ffn.w_down.weight.grad
+    assert g4_attn is not None and g4_attn.abs().max().item() > 0.0
+    assert g5_attn is not None and g5_attn.abs().max().item() > 0.0
+    assert g4_ffn is not None and g4_ffn.abs().max().item() > 0.0
+    assert g5_ffn is not None and g5_ffn.abs().max().item() > 0.0
+    assert not torch.allclose(g4_attn, g5_attn)
+    assert not torch.allclose(g4_ffn, g5_ffn)
+
+    # Round-trip checkpoint expansion on disk
+    src_p = tmp_path / "src_4l.pt"
+    dst_p = tmp_path / "dst_6l.pt"
+    save_gen8_checkpoint(src_p, src, meta={"total_games": 475560, "iter": 1410}, include_aux=False)
+    out_p, diffs_rt = expand_gen8_checkpoint(src_p, dst_p, target_layers=6, reset_games=True)
+    assert out_p == dst_p and dst_p.is_file()
+    assert diffs_rt["max"] <= 1e-6
+    loaded, meta = load_gen8_bundle(dst_p, device="cpu")
+    assert loaded.n_layers == 6
+    assert meta["total_games"] == 0
+    assert meta["warm_start_source_games"] == 475560
+    assert verify_depth_expansion_parity(src, loaded, atol=1e-6)["max"] <= 1e-6
+
