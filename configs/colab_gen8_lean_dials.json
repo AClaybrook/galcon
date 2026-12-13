@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "stage": "selfplay",
-  "pause_after_block": false,
+  "pause_after_block": true,
   "max_hours": 2.9,
   "max_blocks": 20,
   "arch": {
