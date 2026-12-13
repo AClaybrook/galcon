@@ -1,0 +1,23 @@
+{
+  "updated_utc": "2026-12-13 10:58:29 UTC",
+  "tag": "g87d_b1",
+  "status": "H2H_BLOCKED",
+  "history": [
+    {
+      "tag": "g87d_b1",
+      "stage": "selfplay",
+      "total_games": 23240,
+      "status": "H2H_BLOCKED",
+      "pr": "",
+      "pure_26r_40k": 2403.0,
+      "pure_26r_50k": 2415.7,
+      "pure_16r_40k": 1829.4,
+      "search_26r_40k": 2450.0,
+      "search_26r_50k": 2487.4,
+      "pure_26r_avg": 2409.35,
+      "search_26r_avg": 2468.7,
+      "promo_h2h_score": 0.4583333333333333,
+      "promo_h2h_elo": -29.02026685944473
+    }
+  ]
+}
