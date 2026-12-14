@@ -2125,19 +2125,28 @@ class GalconGen8SearchAgent(GalconGen8Agent):
 
         opp_orders: List[Order] = []
         opp_gate0_l: Optional[torch.Tensor] = None
+        opp_tgt0_l: Optional[torch.Tensor] = None
+        opp_h_cls: Optional[torch.Tensor] = None
+        opp_h_ent: Optional[torch.Tensor] = None
+        opp_tok8: Optional[torch.Tensor] = None
+        opp_batch: Optional[Dict[str, Any]] = None
         if use_opp and opp_enc is not None:
             opp_batch = {k: (v[1:2] if isinstance(v, torch.Tensor) else v) for k, v in root_batch.items()}
-            opp_subs, _, opp_gate0_l, _ = self._decode_ar_suborders(
-                opp_enc, h_cls_all[1:2], h_ent_all[1:2], tok8_all[1:2], opp_batch, k_max=k_max, model=net
+            opp_h_cls = h_cls_all[1:2]
+            opp_h_ent = h_ent_all[1:2]
+            opp_tok8 = tok8_all[1:2]
+            opp_subs, _, opp_gate0_l, opp_tgt0_l = self._decode_ar_suborders(
+                opp_enc, opp_h_cls, opp_h_ent, opp_tok8, opp_batch, k_max=k_max, model=net
             )
             if opp_subs:
                 opp_orders = decode_gen8_suborders_to_orders(sim, opp_enc, opp_subs)
 
         return None, {
             "match_t": match_t, "enc": enc, "mx": mx, "my": my, "net": net, "k_max": k_max,
-            "ar_orders": ar_orders, "ordered": ordered, "opp_orders": opp_orders,
+            "ar_orders": ar_orders, "ar_subs": ar_subs, "ordered": ordered, "opp_orders": opp_orders,
             "use_opp": use_opp, "opp_enc": opp_enc, "opp_player": opp_player,
-            "gate0_l": gate0_l, "opp_gate0_l": opp_gate0_l,
+            "gate0_l": gate0_l, "opp_gate0_l": opp_gate0_l, "opp_tgt0_l": opp_tgt0_l,
+            "opp_h_cls": opp_h_cls, "opp_h_ent": opp_h_ent, "opp_tok8": opp_tok8, "opp_batch": opp_batch,
         }
 
     @torch.inference_mode()

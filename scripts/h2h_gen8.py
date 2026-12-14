@@ -7,7 +7,7 @@ latency for each side.
 
     OMP_NUM_THREADS=1 python3 scripts/h2h_gen8.py --a mcts --b search --board 16 --seeds 50 --seed-base 60000
 
-Agent specs: ``pure`` (gen8_pure), ``search`` (Search v3), ``mcts`` (Search v4); add overrides as
+Agent specs: ``pure`` (gen8_pure), ``search`` (Search v3), ``mcts`` (Search v4/v5), ``beam`` (Reactive Beam Search); add overrides as
 ``mcts:sims=32,c_puct=1.5``. ``--checkpoint`` defaults to checkpoints/galcon_gen8_pure.pt; ``ckpt=PATH``
 in a spec, or ``--ckpt-a`` / ``--ckpt-b``, gives that side its own checkpoint.
 """
@@ -69,6 +69,10 @@ def build_agent(spec: str, checkpoint: str) -> Any:
         from galcon.gen8_mcts import GalconGen8MCTSAgent
 
         return GalconGen8MCTSAgent(checkpoint, **kw)
+    if kind == "beam":
+        from galcon.gen8_mcts import GalconGen8BeamSearchAgent
+
+        return GalconGen8BeamSearchAgent(checkpoint, **kw)
     raise ValueError(f"unknown agent spec {spec!r}")
 
 
