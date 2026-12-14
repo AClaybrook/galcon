@@ -324,9 +324,13 @@ def test_gen8_selfplay_exit_ppo_resume_watchdog_and_gbots(tmp_path: Path) -> Non
     # gbots_client registration
     bots = list_bots()
     assert "gen8" in bots and "gen8_pure" in bots and "gen8_search" in bots
+    for alias in ("hydra", "hydra_pure", "hydra_search", "hydra_mcts"):
+        assert alias in bots
     sim = _make_sim(seed=8020, num_planets=16)
     assert isinstance(load_bot("gen8", checkpoint=str(save_p))(sim, 1), list)
     assert isinstance(load_bot("gen8_search", checkpoint=str(save_p))(sim, 1), list)
+    assert isinstance(load_bot("hydra_pure", checkpoint=str(save_p))(sim, 1), list)
+    assert isinstance(load_bot("hydra_mcts", checkpoint=str(save_p))(sim, 1), list)
 
 
 def test_gen85_dual_net_opening_specialist_and_fast_search(tmp_path: Path) -> None:
