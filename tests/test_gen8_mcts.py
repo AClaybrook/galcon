@@ -17,7 +17,7 @@ import torch
 from galcon.fast_sim_cpp import HAS_FAST_SIM_CPP, FastGalconCppSim
 from galcon.gbots_client import list_bots
 from galcon.gen7_vec_env import make_env_spec
-from galcon.gen8_mcts import GalconGen8MCTSAgent, _Node, board_step_ticks
+from galcon.gen8_mcts import GalconGen8BeamSearchAgent, GalconGen8MCTSAgent, _Node, board_step_ticks
 from galcon.gen8_model import GalconGen8Agent, _extract_gen8_cpp_one, build_galcon_gen8_transformer
 from galcon.sim import GalconSim, RedirOrder, SendOrder, generate_galcon_map
 
@@ -148,6 +148,117 @@ def test_mcts_rejects_unknown_opp_mode(small_model) -> None:
 
 def test_gen8_mcts_alias_registered_without_touching_existing() -> None:
     bots = list_bots()
-    assert "gen8_mcts" in bots
-    for k in ("gen8", "gen8_pure", "gen8_search"):
+    for k in ("gen8", "gen8_pure", "gen8_search", "gen8_mcts", "gen8_beam",
+              "hydra", "hydra_pure", "hydra_search", "hydra_mcts", "hydra_beam"):
         assert k in bots
+
+
+def test_mcts_v5_state_key_parity_and_interior_branching(small_model) -> None:
+    from galcon.gen8_mcts import _cpp_state_key, _sim_state_key
+
+    sim = _board_sim("20", 70010, max_ticks=60)
+    pure = GalconGen8Agent(model=small_model, device="cpu", gate_bias=2.0)
+    for _ in range(12):
+        sim.step({1: pure.act(sim, 1), 2: pure.act(sim, 2)})
+
+    h = FastGalconCppSim.from_sim(sim)
+    try:
+        assert _sim_state_key(sim, 1) == _cpp_state_key(h, 1)
+        assert _sim_state_key(sim, 2) == _cpp_state_key(h, 2)
+    finally:
+        h.close()
+
+    # Interior branching must expand >1 action when policy spreads mass across targets
+    ag = _agent(
+        small_model,
+        sims=24,
+        leaf_batch=6,
+        interior_my_k=3,
+        interior_op_k=2,
+        min_branch_prob=0.01,
+        min_opp_branch_prob=0.01,
+        v3_above_planets=0,
+    )
+    leaf = _Node(FastGalconCppSim.from_sim(sim), 1, float(sim.tick) * float(sim.tick_dt))
+    try:
+        mp = len(sim.planets)
+        mirrors = (ag._get_mirror(sim, 1), ag._get_mirror(sim, 2))
+        ag._expand_leaves([leaf], 1, mirrors, mp, float(np.hypot(sim.width, sim.height)), float(sim.fleet_speed), small_model)
+        assert len(leaf.my_acts) >= 2
+        assert len(leaf.op_acts) >= 2
+        assert float(leaf.my_P.sum()) == pytest.approx(1.0, abs=1e-6)
+        assert float(leaf.op_P.sum()) == pytest.approx(1.0, abs=1e-6)
+    finally:
+        leaf.close()
+
+
+def test_mcts_v5_branching_determinism_and_subtree_reuse(small_model) -> None:
+    def run_once(reuse: bool) -> tuple[str, list]:
+        ag = _agent(
+            small_model,
+            sims=24,
+            leaf_batch=6,
+            step_ticks=1,
+            interior_my_k=3,
+            interior_op_k=2,
+            min_branch_prob=0.02,
+            min_opp_branch_prob=0.05,
+            reuse_subtree=reuse,
+            v3_above_planets=0,
+        )
+        opp = GalconGen8Agent(model=small_model, device="cpu", gate_bias=2.0)
+        sim = _board_sim("16", 70011, max_ticks=25)
+        h = hashlib.sha256()
+        stats = []
+        while not sim.done:
+            ag.last_stats = {}
+            oa = ag.act(sim, 1)
+            if ag.last_stats:
+                stats.append(dict(ag.last_stats))
+            ob = opp.act(sim, 2)
+            h.update(repr(oa).encode())
+            sim.step({1: oa, 2: ob})
+        ag.reset()
+        assert len(ag._tree_cache) == 0
+        return h.hexdigest(), stats
+
+    d1, s1 = run_once(reuse=True)
+    d2, _ = run_once(reuse=True)
+    assert d1 == d2
+    assert s1, "v5 search never ran"
+    assert any(st.get("reused", 0) > 0 for st in s1), f"expected exact-state subtree reuse with step_ticks=1, got {s1}"
+    assert any(st.get("root_op_acts", 1) >= 2 for st in s1), f"expected root opponent branching, got {s1}"
+
+
+@pytest.mark.parametrize("board,exp_horizon", [("16", 14), ("20", 15), ("26", 16)])
+def test_beam_search_progressive_4ply_determinism_and_horizon(small_model, board: str, exp_horizon: int) -> None:
+    def run_once() -> tuple[str, list]:
+        ag = GalconGen8BeamSearchAgent(
+            model=small_model, device="cpu", search_start_t=0.0, conf_skip_prob=1.0, gate_bias=2.0,
+            min_opp_branch_prob=0.02,
+        )
+        opp = GalconGen8Agent(model=small_model, device="cpu", gate_bias=2.0)
+        sim = _board_sim(board, 70020, max_ticks=16)
+        h = hashlib.sha256()
+        stats = []
+        while not sim.done:
+            ag.last_stats = {}
+            oa = ag.act(sim, 1)
+            if ag.last_stats:
+                stats.append(dict(ag.last_stats))
+            ob = opp.act(sim, 2)
+            assert isinstance(oa, list)
+            h.update(repr(oa).encode())
+            sim.step({1: oa, 2: ob})
+        ag.reset()
+        return h.hexdigest(), stats
+
+    d1, s1 = run_once()
+    d2, _ = run_once()
+    assert d1 == d2
+    st2 = [st for st in s1 if st.get("stage2")]
+    assert st2, f"beam stage2 never ran on {board}p"
+    assert all(st["horizon_ticks"] == exp_horizon for st in st2)
+    assert all(st["finalists"] <= 2 for st in st2)
+    assert any(st["root_op_acts"] >= 2 for st in st2)
+
