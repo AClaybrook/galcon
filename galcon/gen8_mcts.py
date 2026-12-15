@@ -410,7 +410,7 @@ class GalconGen8MCTSAgent(GalconGen8SearchAgent):
         obs["cur_t"] = np.int32(cur_t)
         return obs
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def _leaf_values(self, obs: Dict[str, Any], rows: np.ndarray) -> np.ndarray:
         from galcon.gen8_train import _obs_slice_to_tensors
 
@@ -491,42 +491,61 @@ class GalconGen8MCTSAgent(GalconGen8SearchAgent):
         for k in range(eff_km):
             if k == 0:
                 a_pos = torch.arange(B, dtype=torch.long, device=dev)
-                h_cls_k = b_h_cls0
+                h_cls_a = b_h_cls0
                 tslot_a = forced_t0
             else:
-                eff_ltgt = compute_dynamic_legal_targets(
-                    b_pmask, b_smask, rem_ships, used_tgt, used_fleet, b_ftgt, mp
-                )
-                can_k = alive & eff_ltgt.any(dim=-1) & (k < seat_k_max)
-                if not bool(can_k.any()):
+                alive_k = alive & (k < seat_k_max)
+                if not bool(alive_k.any()):
                     break
-                step_sum = _make_ar_step_summary(
-                    rem_ships, b_raw_own, init_my_ships, committed, eff_ltgt, open_smooth, mp
+                alive_idx = alive_k.nonzero(as_tuple=False).squeeze(-1)
+                eff_ltgt = compute_dynamic_legal_targets(
+                    b_pmask[alive_idx], b_smask[alive_idx], rem_ships[alive_idx],
+                    used_tgt[alive_idx], used_fleet[alive_idx], b_ftgt[alive_idx], mp,
                 )
-                h_cls_k = net.make_step_cls(b_h_cls, k, step_sum)
+                has_lt = eff_ltgt.any(dim=-1)
+                if not bool(has_lt.any()):
+                    break
+                can_sub = has_lt.nonzero(as_tuple=False).squeeze(-1)
+                can_idx = alive_idx[can_sub]
+                lt_c = eff_ltgt[can_sub]
+                step_sum = _make_ar_step_summary(
+                    rem_ships[can_idx], b_raw_own[can_idx], init_my_ships[can_idx],
+                    committed[can_idx], lt_c, open_smooth[can_idx], mp,
+                )
+                h_cls_c = net.make_step_cls(b_h_cls[can_idx], k, step_sum)
                 g_logit, tgt_l_all = net.decode_gate_and_target(
-                    h_cls_k, b_h_ent, b_pmask, eff_ltgt, k,
-                    committed_to_tgt=committed, used_tgt=used_tgt,
+                    h_cls_c, b_h_ent[can_idx], b_pmask[can_idx], lt_c, k,
+                    committed_to_tgt=committed[can_idx], used_tgt=used_tgt[can_idx],
                 )
                 # Note: gate_bias applies ONLY at k == 0 (matching GalconGen8Agent._decode_ar_suborders)
                 g_prob = torch.sigmoid(g_logit.float())
-                act_k = can_k & (g_prob >= self.gate_threshold)
-                alive = act_k
-                if not bool(act_k.any()):
+                act_sub = (g_prob >= self.gate_threshold).nonzero(as_tuple=False).squeeze(-1)
+                alive.zero_()
+                if act_sub.numel() == 0:
                     break
-                a_pos = act_k.nonzero(as_tuple=False).squeeze(-1)
-                tslot_a = tgt_l_all[a_pos].float().argmax(dim=-1)
+                a_pos = can_idx[act_sub]
+                alive[a_pos] = True
+                h_cls_a = h_cls_c[act_sub]
+                tslot_a = tgt_l_all[act_sub].float().argmax(dim=-1)
 
-            ex_a, leg_a = compute_gen8_sel_extra_batch(
-                tslot_a,
-                rem_ships[a_pos], b_raw_sh[a_pos], b_raw_x[a_pos], b_raw_y[a_pos],
-                b_raw_rad[a_pos], b_raw_psh[a_pos], b_raw_own[a_pos],
-                b_ftgt[a_pos], b_smask[a_pos], used_fleet[a_pos], b_tok8[a_pos],
-                committed[a_pos], b_mdiag[a_pos], b_fspd[a_pos], mp,
-            )
+            if a_pos.numel() == B:
+                ex_a, leg_a = compute_gen8_sel_extra_batch(
+                    tslot_a, rem_ships, b_raw_sh, b_raw_x, b_raw_y, b_raw_rad, b_raw_psh, b_raw_own,
+                    b_ftgt, b_smask, used_fleet, b_tok8, committed, b_mdiag, b_fspd, mp,
+                )
+                h_ent_a, h_own_a = b_h_ent, b_h_own
+            else:
+                ex_a, leg_a = compute_gen8_sel_extra_batch(
+                    tslot_a,
+                    rem_ships[a_pos], b_raw_sh[a_pos], b_raw_x[a_pos], b_raw_y[a_pos],
+                    b_raw_rad[a_pos], b_raw_psh[a_pos], b_raw_own[a_pos],
+                    b_ftgt[a_pos], b_smask[a_pos], used_fleet[a_pos], b_tok8[a_pos],
+                    committed[a_pos], b_mdiag[a_pos], b_fspd[a_pos], mp,
+                )
+                h_ent_a, h_own_a = b_h_ent[a_pos], b_h_own[a_pos]
             has_leg = leg_a.any(dim=-1)
             prim_l_a, sec_l_a = net.decode_sources(
-                h_cls_k[a_pos], b_h_ent[a_pos], tslot_a, ex_a, leg_a, mp, h_own=b_h_own[a_pos]
+                h_cls_a, h_ent_a, tslot_a, ex_a, leg_a, mp, h_own=h_own_a
             )
             prim_a = prim_l_a.float().argmax(dim=-1)
             row_a = torch.arange(a_pos.numel(), device=dev)
@@ -539,7 +558,7 @@ class GalconGen8MCTSAgent(GalconGen8SearchAgent):
                 sb_a[:, mp:] = sec_mask[:, mp:] & (sec_p[:, mp:] >= self.redir_threshold)
             sb_a[row_a, prim_a] = has_leg
 
-            pct_l_a = net.decode_pct(h_cls_k[a_pos], b_h_ent[a_pos], tslot_a, prim_a, ex_a).float()
+            pct_l_a = net.decode_pct(h_cls_a, h_ent_a, tslot_a, prim_a, ex_a).float()
             pb_a = pct_l_a.argmax(dim=-1)
 
             k_tgt[a_pos, k] = torch.where(has_leg, tslot_a, torch.full_like(tslot_a, -1))
@@ -576,7 +595,7 @@ class GalconGen8MCTSAgent(GalconGen8SearchAgent):
         pad = torch.full(pad_shape, fill_value, dtype=t.dtype, device=t.device)
         return torch.cat([t, pad], dim=1)
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def _eval_and_expand_batch(
         self,
         new_leaves: List[_Node],
@@ -821,7 +840,7 @@ class GalconGen8MCTSAgent(GalconGen8SearchAgent):
             nd.set_actions(my_acts, my_P, op_acts, op_P)
             nd._my_cache = None
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def _expand_leaves(
         self,
         leaves: List[_Node],
@@ -1032,7 +1051,7 @@ class GalconGen8MCTSAgent(GalconGen8SearchAgent):
 
     # ------------------------------------------------------------------ act
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def act(self, sim: GalconSim, player: int) -> List[Order]:
         if self.v3_above_planets > 0 and len(sim.planets) > self.v3_above_planets:
             return GalconGen8SearchAgent.act(self, sim, player)
@@ -1393,7 +1412,7 @@ class GalconGen8BeamSearchAgent(GalconGen8MCTSAgent):
             for h in hs:
                 h.step_n_ticks(step - 1)
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def act(self, sim: GalconSim, player: int) -> List[Order]:
         early, ctx = self._search_root(sim, player)
         if ctx is None:
@@ -1413,15 +1432,17 @@ class GalconGen8BeamSearchAgent(GalconGen8MCTSAgent):
 
         # Stage 1: exact Search v3 1-ply screen over all root candidates
         horizon1 = self.rollout_horizon_open if match_t < self.opening_swap_t else self.rollout_horizon_mid
-        v1_by_ci = self._eval_candidates_batch(sim, player, enc, mx, my, ordered, opp_orders, horizon1)
+        v1_by_ci = self._eval_candidates_batch(
+            sim, player, enc, mx, my, ordered, opp_orders, horizon1, opp_enc=ctx.get("opp_enc")
+        )
         s1_by_ci = {ci: v1_by_ci[ci] + self.prior_weight * ordered[ci][1] for ci in range(len(ordered))}
         ranked = sorted(range(len(ordered)), key=lambda ci: -s1_by_ci[ci])
         v1_vals = [v1_by_ci[ci] for ci in range(len(ordered))]
         if min(v1_vals) > self.decided_value or max(v1_vals) < -self.decided_value:
-            self.last_stats = {"mode": "beam", "stage2": False, "pick": 0}
+            self.last_stats = {"mode": "beam", "stage2": False, "pick": 0, "best_val": float(v1_by_ci[0])}
             return ar_orders
         if ranked[0] == 0 and len(ranked) >= 2 and (s1_by_ci[0] - s1_by_ci[ranked[1]]) >= self.early_stop_margin:
-            self.last_stats = {"mode": "beam", "stage2": False, "pick": 0}
+            self.last_stats = {"mode": "beam", "stage2": False, "pick": 0, "best_val": float(v1_by_ci[0])}
             return ar_orders
 
         # Select top-K beam candidates (always retaining slot 0 = ar_orders)
@@ -1462,9 +1483,10 @@ class GalconGen8BeamSearchAgent(GalconGen8MCTSAgent):
             def _cand_agg(ci_idx: int) -> float:
                 opp_vs: List[float] = []
                 for b_idx in range(O):
-                    tr = traj_vals[ci_idx * O + b_idx]
+                    idx_b = ci_idx * O + b_idx
+                    tr = traj_vals[idx_b]
                     v_fin = tr[-1]
-                    if len(tr) > 1 and self.mid_weight > 0.0:
+                    if (not done_flags[idx_b]) and len(tr) > 1 and self.mid_weight > 0.0:
                         v_mid = float(sum(tr[:-1]) / len(tr[:-1]))
                         v_path = (1.0 - self.mid_weight) * v_fin + self.mid_weight * v_mid
                     else:
@@ -1530,12 +1552,12 @@ class GalconGen8BeamSearchAgent(GalconGen8MCTSAgent):
             # Aggregate matched-horizon trajectory + symmetric opponent reply distribution over finalists
             scores_map = {c_i: _cand_agg(c_i) for c_i in active_cands}
             best_c = max(active_cands, key=lambda c_i: scores_map[c_i])
-            pick_ci = 0
-            if best_c != 0 and (scores_map[best_c] - scores_map[0]) >= self.override_margin:
-                pick_ci = beam_cis[best_c]
+            pick_c = best_c if (best_c != 0 and (scores_map[best_c] - scores_map[0]) >= self.override_margin) else 0
+            pick_ci = beam_cis[pick_c] if pick_c != 0 else 0
             self.last_stats = {
                 "mode": "beam", "stage2": True, "beam_k": K, "finalists": len(active_cands),
                 "root_op_acts": O, "horizon_ticks": sum(schedule), "pick": pick_ci,
+                "best_val": float(scores_map[pick_c]),
                 "scores": [scores_map.get(i, float("-inf")) for i in range(K)],
             }
             return ordered[pick_ci][0] if pick_ci != 0 else ar_orders
