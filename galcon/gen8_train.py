@@ -2312,6 +2312,13 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
 # ---------------------------------------------------------------------------
 
 
+def _bce_with_logits_none(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """DirectML-safe elementwise BCE-with-logits avoiding ``aten::log_sigmoid_forward`` CPU fallback."""
+    if logits.device.type == "privateuseone":
+        return F.relu(logits) - logits * target + torch.log1p(torch.exp(-logits.abs()))
+    return F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+
+
 def _eval_gen8_ar_minibatch(
     model: GalconGen8Transformer,
     h_cls: torch.Tensor,          # (B, D)
@@ -2400,7 +2407,7 @@ def _eval_gen8_ar_minibatch(
         acted_k = can_k & (tgt_k_col >= 0) & tgt_legal_k
 
         g_logit_s = g_logit * inv_t
-        g_lp = -F.binary_cross_entropy_with_logits(g_logit_s, acted_k.float(), reduction="none")
+        g_lp = -_bce_with_logits_none(g_logit_s, acted_k.float())
         g_p = torch.sigmoid(g_logit_s).clamp(1e-6, 1.0 - 1e-6)
         g_ent = -(g_p * torch.log(g_p) + (1.0 - g_p) * torch.log(1.0 - g_p))
 
@@ -2474,7 +2481,7 @@ def _eval_gen8_ar_minibatch(
         sec_mask[row_a, prim_a] = False
         sec_mask = sec_mask & valid_a.unsqueeze(1)
         sec_l_s = sec_l_a * inv_t
-        sec_lp_all = -F.binary_cross_entropy_with_logits(sec_l_s, sb_a.float(), reduction="none")
+        sec_lp_all = -_bce_with_logits_none(sec_l_s, sb_a.float())
         new_lp_sec[a_pos, k] = torch.where(sec_mask, sec_lp_all, torch.zeros_like(sec_lp_all))
         s_p = torch.sigmoid(sec_l_s).clamp(1e-6, 1.0 - 1e-6)
         s_ent = -(s_p * torch.log(s_p) + (1.0 - s_p) * torch.log(1.0 - s_p))
