@@ -245,6 +245,7 @@ def main() -> int:
     ap.add_argument("--val-kl-coef", type=float, default=0.15, help="Frozen-parent WDL value KL anchor (prevents forgetting rare off-policy positions)")
     ap.add_argument("--ovr-nll-coef", type=float, default=1.0, help="Surgical k=0 beam-override NLL weight")
     ap.add_argument("--trunk-tether", type=float, default=0.10, help="Gentle latent MSE tether keeping k>=1 heads aligned")
+    ap.add_argument("--value-head-only", action="store_true", help="Freeze trunk & all policy heads; train ONLY the 124k-param val_* head (0.0 policy drift)")
     ap.add_argument("--exit-val-blend", type=float, default=0.45)
     ap.add_argument("--max-shards-per-dir", type=int, default=0, help="Optional cap on shards loaded from each --shards-dir (0 = all)")
     ap.add_argument("--max-steps", type=int, default=0, help="Optional max steps per epoch (0 = full epoch)")
@@ -292,6 +293,15 @@ def main() -> int:
         p.requires_grad_(False)
 
     # Freeze parent parameter copies on device for L2-SP anchor regularization
+    if args.value_head_only:
+        n_train = 0
+        for name, p in model.named_parameters():
+            is_val = name.startswith("val_")
+            p.requires_grad_(is_val)
+            if is_val:
+                n_train += p.numel()
+        print(f"Value-head-only mode: frozen trunk & policy, training {n_train:,} val_* params (0.0 policy drift)", flush=True)
+
     anchor_params: List[Tuple[torch.nn.Parameter, torch.Tensor]] = []
     if args.anchor_l2 > 0.0:
         for p in model.parameters():
@@ -299,12 +309,13 @@ def main() -> int:
                 anchor_params.append((p, p.detach().clone()))
 
     # CRITICAL for DirectML: build DMLAdamW AFTER model.to(dev)!
+    train_params = [p for p in model.parameters() if p.requires_grad]
     if is_dml:
         from galcon.train import DMLAdamW
 
-        opt: torch.optim.Optimizer = DMLAdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+        opt: torch.optim.Optimizer = DMLAdamW(train_params, lr=args.lr, weight_decay=args.weight_decay)
     else:
-        opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+        opt = torch.optim.AdamW(train_params, lr=args.lr, weight_decay=args.weight_decay)
 
     # Estimate total steps across all shards for cosine schedule
     total_rows = 0
@@ -364,179 +375,205 @@ def main() -> int:
                 bt, tok8, glob8, pair, max_p = _slice_shard_minibatch(sh, mb_i, dev)
                 opt.zero_grad(set_to_none=True)
 
-                h_cls, h_ent = model.encode(tok8, pair, glob8, bt["tok_mask"])
-                wdl_logits = model.decode_wdl_logits(h_cls, h_ent, bt["tok_mask"]).float()
-                aux_own_l, aux_prod_p, aux_margin_p = model.decode_aux(h_cls, h_ent, max_p, detach_trunk=False)
-                g0_stu, t0_stu, lt0, h_cls0_stu, used_fl0, comm0, rem0 = _decode_k0_step(model, h_cls, h_ent, bt, max_p)
-
-                with torch.no_grad():
-                    hp_cls, hp_ent = parent_model.encode(tok8, pair, glob8, bt["tok_mask"])
-                    g0_ref, t0_ref, _, h_cls0_ref, _, _, _ = _decode_k0_step(parent_model, hp_cls, hp_ent, bt, max_p)
-                    wdl_ref = parent_model.decode_wdl_logits(hp_cls, hp_ent, bt["tok_mask"]).float()
-
                 zero = torch.zeros((), dtype=torch.float32, device=dev)
-                B_now = int(h_cls.shape[0])
-                ar_b = torch.arange(B_now, device=dev)
-                hp = bt["has_policy"]
-                has_kl = lt0.any(dim=-1)
-                has_g0 = has_kl & hp
-                is_ovr = bt["exit_weight"] > 1.5
-                ovr_g0 = has_g0 & is_ovr
-
-                # 1. Surgical k=0 Beam-ExIt Override NLL (ONLY on ticks where 4-ply beam beat Hydra v1!)
-                # Zero corrupted _choose_primary / orders_to_gen8_suborders hard NLL on sub-heads!
-                pol_loss = zero
-                if float(args.ovr_nll_coef) > 0.0 and bool(ovr_g0.any()):
-                    tgt_k0 = bt["k_tgt"][:, 0]
-                    tgt_cl = tgt_k0.clamp(0, max_p - 1)
-                    acted_k0 = (tgt_k0 >= 0) & lt0[ar_b, tgt_cl]
-                    nll_g0 = _bce_with_logits_none(g0_stu, acted_k0.float())
-                    l_g0 = nll_g0[ovr_g0].mean()
-                    ovr_act = ovr_g0 & acted_k0
-                    if bool(ovr_act.any()):
-                        lp_t0 = F.log_softmax(t0_stu[ovr_act], dim=-1)
-                        ar_oa = torch.arange(int(ovr_act.sum().item()), device=dev)
-                        l_t0 = -lp_t0[ar_oa, tgt_cl[ovr_act]].mean()
+                if args.value_head_only:
+                    with torch.no_grad():
+                        h_cls, h_ent = model.encode(tok8, pair, glob8, bt["tok_mask"])
+                        wdl_ref = parent_model.decode_wdl_logits(h_cls, h_ent, bt["tok_mask"]).float()
+                    wdl_logits = model.decode_wdl_logits(h_cls, h_ent, bt["tok_mask"]).float()
+                    pol_loss = kl_loss = tether_loss = aux_loss = zero
+                    logit_reg = F.relu(wdl_logits.abs() - 12.0).pow(2).mean()
+                    wdl_p = F.softmax(wdl_logits, dim=-1)
+                    v_pred = (wdl_p[:, 2] - wdl_p[:, 0]).clamp(-1.0, 1.0)
+                    has_ev = bt["has_exit_val"]
+                    bw = float(args.exit_val_blend)
+                    if bool(bt["has_wdl"].any()):
+                        hm = bt["has_wdl"]
+                        ret_tgt = torch.where(has_ev[hm], (1.0 - bw) * bt["ret"][hm] + bw * bt["exit_val"][hm], bt["ret"][hm]).clamp(-1.0, 1.0)
+                        val_mse = F.mse_loss(v_pred[hm], ret_tgt)
+                        wdl_i = bt["wdl"][hm].clamp(0, 2).unsqueeze(1)
+                        z_oh = (wdl_i == torch.arange(3, device=dev, dtype=wdl_i.dtype).unsqueeze(0)).float()
+                        ev_soft = _v_to_soft_wdl(bt["exit_val"][hm])
+                        w_tgt = torch.where(has_ev[hm].unsqueeze(1), (1.0 - bw) * z_oh + bw * ev_soft, z_oh)
+                        val_wdl = -(w_tgt * F.log_softmax(wdl_logits[hm], dim=-1)).sum(dim=-1).mean()
                     else:
-                        l_t0 = zero
-                    pol_loss = float(args.ovr_nll_coef) * (l_g0 + l_t0)
-
-                # 1b. Exact Full-Head Parent KL(parent || student) Preservation across ALL heads:
-                #     k=0 gate + k=0 target + prim + sec_p + sec_f (redirects!) + pct (send %!)
-                kl_loss = zero
-                if float(args.kl_coef) > 0.0 and bool(has_kl.any()):
-                    w_kl = torch.where(ovr_g0, torch.full_like(bt["exit_weight"], 0.15), torch.ones_like(bt["exit_weight"]))
-                    wk0 = w_kl[has_kl]
-                    wk0_s = wk0.sum().clamp_min(1e-6)
-                    kl_g0 = _dml_binary_kl(g0_ref, g0_stu)
-                    kl_t0 = _dml_cat_kl(t0_ref, t0_stu, lt0)
-                    kl_k0 = (kl_g0[has_kl] * wk0).sum() / wk0_s + (kl_t0[has_kl] * wk0).sum() / wk0_s
-
-                    # Evaluate prim, sec_p, sec_f, pct on ALL valid board states (including diverse league opponent states!)
-                    # This keeps every policy head cleanly anchored to Hydra v1 even on off-distribution board geometries!
-                    a_pos = has_kl.nonzero(as_tuple=False).squeeze(-1)
-                    tgt_ref_sel = t0_ref[a_pos].argmax(dim=-1)
-                    ex_a, leg_a = compute_gen8_sel_extra_batch(
-                        tgt_ref_sel,
-                        rem0[a_pos],
-                        bt["raw_ships"][a_pos],
-                        bt["raw_x"][a_pos],
-                        bt["raw_y"][a_pos],
-                        bt["raw_p_rad"][a_pos],
-                        bt["raw_p_ships"][a_pos],
-                        bt["raw_p_own_sign"][a_pos],
-                        bt["ftgt"][a_pos],
-                        bt["sel_mask"][a_pos],
-                        used_fl0[a_pos],
-                        tok8[a_pos],
-                        comm0[a_pos],
-                        bt["map_diag"][a_pos],
-                        bt["fleet_speed"][a_pos],
-                        max_p,
-                    )
-                    valid_a = leg_a.any(dim=-1)
-                    kl_sub = zero
-                    if bool(valid_a.any()):
-                        vp = a_pos[valid_a]
-                        ts_v = tgt_ref_sel[valid_a]
-                        ex_v = ex_a[valid_a]
-                        lg_v = leg_a[valid_a]
-                        row_v = torch.arange(int(vp.numel()), device=dev)
-                        with torch.no_grad():
-                            hp_own = parent_model.sel_own_proj(hp_ent[vp])
-                            pr_ref, sc_ref = parent_model.decode_sources(
-                                h_cls0_ref[vp], hp_ent[vp], ts_v, ex_v, lg_v, max_p, h_own=hp_own
-                            )
-                            pr_ref, sc_ref = pr_ref.float(), sc_ref.float()
-                            prim_sel = pr_ref.argmax(dim=-1)
-                            pc_ref = parent_model.decode_pct(h_cls0_ref[vp], hp_ent[vp], ts_v, prim_sel, ex_v).float()
-
-                        h_own_v = model.sel_own_proj(h_ent[vp])
-                        pr_stu, sc_stu = model.decode_sources(
-                            h_cls0_stu[vp], h_ent[vp], ts_v, ex_v, lg_v, max_p, h_own=h_own_v
-                        )
-                        pr_stu, sc_stu = pr_stu.float(), sc_stu.float()
-                        pc_stu = model.decode_pct(h_cls0_stu[vp], h_ent[vp], ts_v, prim_sel, ex_v).float()
-
-                        kl_prim = _dml_cat_kl(pr_ref, pr_stu, lg_v).mean()
-                        kl_pct = _dml_cat_kl(pc_ref, pc_stu).mean()
-                        sec_m = lg_v.clone()
-                        sec_m[row_v, prim_sel] = False
-                        kl_sec_all = _dml_binary_kl(sc_ref, sc_stu)
-                        smp = sec_m[:, :max_p]
-                        kl_sp = (kl_sec_all[:, :max_p] * smp.float()).sum() / smp.float().sum().clamp_min(1.0)
-                        if sc_stu.shape[1] > max_p:
-                            smf = sec_m[:, max_p:]
-                            kl_sf = (kl_sec_all[:, max_p:] * smf.float()).sum() / smf.float().sum().clamp_min(1.0)
-                        else:
-                            kl_sf = zero
-                        kl_sub = 0.80 * kl_prim + 0.80 * kl_pct + 1.00 * kl_sp + 1.50 * kl_sf
-
-                    kl_loss = float(args.kl_coef) * (kl_k0 + kl_sub)
-
-                # Gentle latent trunk tether keeps k=1/k=2 multi-order heads seamlessly aligned with Hydra v1
-                tether_loss = zero
-                if float(args.trunk_tether) > 0.0:
-                    tm_f = bt["tok_mask"].unsqueeze(-1).float()
-                    ent_mse = ((h_ent.float() - hp_ent.float()).pow(2) * tm_f).sum() / (tm_f.sum() * h_ent.shape[-1]).clamp_min(1.0)
-                    cls_mse = F.mse_loss(h_cls.float(), hp_cls.float())
-                    tether_loss = float(args.trunk_tether) * (cls_mse + ent_mse)
-
-                logit_reg = (
-                    (F.relu(g0_stu.abs() - 12.0).pow(2) * has_g0.float()).mean()
-                    + F.relu(torch.where(lt0, t0_stu, torch.zeros_like(t0_stu)).abs() - 12.0).pow(2).mean()
-                    + F.relu(wdl_logits.abs() - 12.0).pow(2).mean()
-                )
-
-                # 2. Unbiased Bellman-Blended Value Head Loss + Gentle Parent WDL KL Anchor
-                wdl_p = F.softmax(wdl_logits, dim=-1)
-                v_pred = (wdl_p[:, 2] - wdl_p[:, 0]).clamp(-1.0, 1.0)
-                has_ev = bt["has_exit_val"]
-                bw = float(args.exit_val_blend)
-                if bool(bt["has_wdl"].any()):
-                    hm = bt["has_wdl"]
-                    ret_tgt = torch.where(has_ev[hm], (1.0 - bw) * bt["ret"][hm] + bw * bt["exit_val"][hm], bt["ret"][hm]).clamp(-1.0, 1.0)
-                    val_mse = F.mse_loss(v_pred[hm], ret_tgt)
-                    wdl_i = bt["wdl"][hm].clamp(0, 2).unsqueeze(1)
-                    z_oh = (wdl_i == torch.arange(3, device=dev, dtype=wdl_i.dtype).unsqueeze(0)).float()
-                    ev_soft = _v_to_soft_wdl(bt["exit_val"][hm])
-                    w_tgt = torch.where(has_ev[hm].unsqueeze(1), (1.0 - bw) * z_oh + bw * ev_soft, z_oh)
-                    val_wdl = -(w_tgt * F.log_softmax(wdl_logits[hm], dim=-1)).sum(dim=-1).mean()
+                        val_mse = zero
+                        val_wdl = zero
+                    val_kl = float(args.val_kl_coef) * _dml_cat_kl(wdl_ref, wdl_logits).mean() if float(args.val_kl_coef) > 0.0 else zero
+                    loss = 0.60 * val_mse + 0.50 * val_wdl + val_kl + 1.0e-4 * logit_reg
                 else:
-                    val_mse = zero
-                    val_wdl = zero
-                val_kl = float(args.val_kl_coef) * _dml_cat_kl(wdl_ref, wdl_logits).mean() if float(args.val_kl_coef) > 0.0 else zero
+                    h_cls, h_ent = model.encode(tok8, pair, glob8, bt["tok_mask"])
+                    wdl_logits = model.decode_wdl_logits(h_cls, h_ent, bt["tok_mask"]).float()
+                    aux_own_l, aux_prod_p, aux_margin_p = model.decode_aux(h_cls, h_ent, max_p, detach_trunk=False)
+                    g0_stu, t0_stu, lt0, h_cls0_stu, used_fl0, comm0, rem0 = _decode_k0_step(model, h_cls, h_ent, bt, max_p)
 
-                # 3. KataGo Aux Foresight Losses
-                aux_loss = zero
-                av = bt["aux_valid"]
-                if bool(av.any()):
-                    own_t = bt["aux_own"]
-                    own_valid = (own_t >= 0) & av.unsqueeze(1)
-                    if bool(own_valid.any()):
-                        aux_loss = aux_loss + 0.15 * F.cross_entropy(aux_own_l.float()[own_valid], own_t[own_valid])
-                    aux_loss = aux_loss + 0.10 * F.mse_loss(torch.sigmoid(aux_prod_p.float())[av], bt["aux_prod"][av])
-                amv = bt["aux_margin_valid"]
-                if bool(amv.any()):
-                    aux_loss = aux_loss + 0.15 * F.smooth_l1_loss(aux_margin_p.float()[amv], bt["aux_margin"][amv], beta=0.25)
+                    with torch.no_grad():
+                        hp_cls, hp_ent = parent_model.encode(tok8, pair, glob8, bt["tok_mask"])
+                        g0_ref, t0_ref, _, h_cls0_ref, _, _, _ = _decode_k0_step(parent_model, hp_cls, hp_ent, bt, max_p)
+                        wdl_ref = parent_model.decode_wdl_logits(hp_cls, hp_ent, bt["tok_mask"]).float()
 
-                loss = (
-                    pol_loss
-                    + kl_loss
-                    + val_kl
-                    + tether_loss
-                    + 0.60 * val_mse
-                    + 0.50 * val_wdl
-                    + aux_loss
-                    + 1.0e-4 * logit_reg
-                )
+                    B_now = int(h_cls.shape[0])
+                    ar_b = torch.arange(B_now, device=dev)
+                    hp = bt["has_policy"]
+                    has_kl = lt0.any(dim=-1)
+                    has_g0 = has_kl & hp
+                    is_ovr = bt["exit_weight"] > 1.5
+                    ovr_g0 = has_g0 & is_ovr
+
+                    # 1. Surgical k=0 Beam-ExIt Override NLL (ONLY on ticks where 4-ply beam beat Hydra v1!)
+                    # Zero corrupted _choose_primary / orders_to_gen8_suborders hard NLL on sub-heads!
+                    pol_loss = zero
+                    if float(args.ovr_nll_coef) > 0.0 and bool(ovr_g0.any()):
+                        tgt_k0 = bt["k_tgt"][:, 0]
+                        tgt_cl = tgt_k0.clamp(0, max_p - 1)
+                        acted_k0 = (tgt_k0 >= 0) & lt0[ar_b, tgt_cl]
+                        nll_g0 = _bce_with_logits_none(g0_stu, acted_k0.float())
+                        l_g0 = nll_g0[ovr_g0].mean()
+                        ovr_act = ovr_g0 & acted_k0
+                        if bool(ovr_act.any()):
+                            lp_t0 = F.log_softmax(t0_stu[ovr_act], dim=-1)
+                            ar_oa = torch.arange(int(ovr_act.sum().item()), device=dev)
+                            l_t0 = -lp_t0[ar_oa, tgt_cl[ovr_act]].mean()
+                        else:
+                            l_t0 = zero
+                        pol_loss = float(args.ovr_nll_coef) * (l_g0 + l_t0)
+
+                    # 1b. Exact Full-Head Parent KL(parent || student) Preservation across ALL heads:
+                    #     k=0 gate + k=0 target + prim + sec_p + sec_f (redirects!) + pct (send %!)
+                    kl_loss = zero
+                    if float(args.kl_coef) > 0.0 and bool(has_kl.any()):
+                        w_kl = torch.where(ovr_g0, torch.full_like(bt["exit_weight"], 0.15), torch.ones_like(bt["exit_weight"]))
+                        wk0 = w_kl[has_kl]
+                        wk0_s = wk0.sum().clamp_min(1e-6)
+                        kl_g0 = _dml_binary_kl(g0_ref, g0_stu)
+                        kl_t0 = _dml_cat_kl(t0_ref, t0_stu, lt0)
+                        kl_k0 = (kl_g0[has_kl] * wk0).sum() / wk0_s + (kl_t0[has_kl] * wk0).sum() / wk0_s
+
+                        # Evaluate prim, sec_p, sec_f, pct on ALL valid board states (including diverse league opponent states!)
+                        # This keeps every policy head cleanly anchored to Hydra v1 even on off-distribution board geometries!
+                        a_pos = has_kl.nonzero(as_tuple=False).squeeze(-1)
+                        tgt_ref_sel = t0_ref[a_pos].argmax(dim=-1)
+                        ex_a, leg_a = compute_gen8_sel_extra_batch(
+                            tgt_ref_sel,
+                            rem0[a_pos],
+                            bt["raw_ships"][a_pos],
+                            bt["raw_x"][a_pos],
+                            bt["raw_y"][a_pos],
+                            bt["raw_p_rad"][a_pos],
+                            bt["raw_p_ships"][a_pos],
+                            bt["raw_p_own_sign"][a_pos],
+                            bt["ftgt"][a_pos],
+                            bt["sel_mask"][a_pos],
+                            used_fl0[a_pos],
+                            tok8[a_pos],
+                            comm0[a_pos],
+                            bt["map_diag"][a_pos],
+                            bt["fleet_speed"][a_pos],
+                            max_p,
+                        )
+                        valid_a = leg_a.any(dim=-1)
+                        kl_sub = zero
+                        if bool(valid_a.any()):
+                            vp = a_pos[valid_a]
+                            ts_v = tgt_ref_sel[valid_a]
+                            ex_v = ex_a[valid_a]
+                            lg_v = leg_a[valid_a]
+                            row_v = torch.arange(int(vp.numel()), device=dev)
+                            with torch.no_grad():
+                                hp_own = parent_model.sel_own_proj(hp_ent[vp])
+                                pr_ref, sc_ref = parent_model.decode_sources(
+                                    h_cls0_ref[vp], hp_ent[vp], ts_v, ex_v, lg_v, max_p, h_own=hp_own
+                                )
+                                pr_ref, sc_ref = pr_ref.float(), sc_ref.float()
+                                prim_sel = pr_ref.argmax(dim=-1)
+                                pc_ref = parent_model.decode_pct(h_cls0_ref[vp], hp_ent[vp], ts_v, prim_sel, ex_v).float()
+
+                            h_own_v = model.sel_own_proj(h_ent[vp])
+                            pr_stu, sc_stu = model.decode_sources(
+                                h_cls0_stu[vp], h_ent[vp], ts_v, ex_v, lg_v, max_p, h_own=h_own_v
+                            )
+                            pr_stu, sc_stu = pr_stu.float(), sc_stu.float()
+                            pc_stu = model.decode_pct(h_cls0_stu[vp], h_ent[vp], ts_v, prim_sel, ex_v).float()
+
+                            kl_prim = _dml_cat_kl(pr_ref, pr_stu, lg_v).mean()
+                            kl_pct = _dml_cat_kl(pc_ref, pc_stu).mean()
+                            sec_m = lg_v.clone()
+                            sec_m[row_v, prim_sel] = False
+                            kl_sec_all = _dml_binary_kl(sc_ref, sc_stu)
+                            smp = sec_m[:, :max_p]
+                            kl_sp = (kl_sec_all[:, :max_p] * smp.float()).sum() / smp.float().sum().clamp_min(1.0)
+                            if sc_stu.shape[1] > max_p:
+                                smf = sec_m[:, max_p:]
+                                kl_sf = (kl_sec_all[:, max_p:] * smf.float()).sum() / smf.float().sum().clamp_min(1.0)
+                            else:
+                                kl_sf = zero
+                            kl_sub = 0.80 * kl_prim + 0.80 * kl_pct + 1.00 * kl_sp + 1.50 * kl_sf
+
+                        kl_loss = float(args.kl_coef) * (kl_k0 + kl_sub)
+
+                    # Gentle latent trunk tether keeps k=1/k=2 multi-order heads seamlessly aligned with Hydra v1
+                    tether_loss = zero
+                    if float(args.trunk_tether) > 0.0:
+                        tm_f = bt["tok_mask"].unsqueeze(-1).float()
+                        ent_mse = ((h_ent.float() - hp_ent.float()).pow(2) * tm_f).sum() / (tm_f.sum() * h_ent.shape[-1]).clamp_min(1.0)
+                        cls_mse = F.mse_loss(h_cls.float(), hp_cls.float())
+                        tether_loss = float(args.trunk_tether) * (cls_mse + ent_mse)
+
+                    logit_reg = (
+                        (F.relu(g0_stu.abs() - 12.0).pow(2) * has_g0.float()).mean()
+                        + F.relu(torch.where(lt0, t0_stu, torch.zeros_like(t0_stu)).abs() - 12.0).pow(2).mean()
+                        + F.relu(wdl_logits.abs() - 12.0).pow(2).mean()
+                    )
+
+                    # 2. Unbiased Bellman-Blended Value Head Loss + Gentle Parent WDL KL Anchor
+                    wdl_p = F.softmax(wdl_logits, dim=-1)
+                    v_pred = (wdl_p[:, 2] - wdl_p[:, 0]).clamp(-1.0, 1.0)
+                    has_ev = bt["has_exit_val"]
+                    bw = float(args.exit_val_blend)
+                    if bool(bt["has_wdl"].any()):
+                        hm = bt["has_wdl"]
+                        ret_tgt = torch.where(has_ev[hm], (1.0 - bw) * bt["ret"][hm] + bw * bt["exit_val"][hm], bt["ret"][hm]).clamp(-1.0, 1.0)
+                        val_mse = F.mse_loss(v_pred[hm], ret_tgt)
+                        wdl_i = bt["wdl"][hm].clamp(0, 2).unsqueeze(1)
+                        z_oh = (wdl_i == torch.arange(3, device=dev, dtype=wdl_i.dtype).unsqueeze(0)).float()
+                        ev_soft = _v_to_soft_wdl(bt["exit_val"][hm])
+                        w_tgt = torch.where(has_ev[hm].unsqueeze(1), (1.0 - bw) * z_oh + bw * ev_soft, z_oh)
+                        val_wdl = -(w_tgt * F.log_softmax(wdl_logits[hm], dim=-1)).sum(dim=-1).mean()
+                    else:
+                        val_mse = zero
+                        val_wdl = zero
+                    val_kl = float(args.val_kl_coef) * _dml_cat_kl(wdl_ref, wdl_logits).mean() if float(args.val_kl_coef) > 0.0 else zero
+
+                    # 3. KataGo Aux Foresight Losses
+                    aux_loss = zero
+                    av = bt["aux_valid"]
+                    if bool(av.any()):
+                        own_t = bt["aux_own"]
+                        own_valid = (own_t >= 0) & av.unsqueeze(1)
+                        if bool(own_valid.any()):
+                            aux_loss = aux_loss + 0.15 * F.cross_entropy(aux_own_l.float()[own_valid], own_t[own_valid])
+                        aux_loss = aux_loss + 0.10 * F.mse_loss(torch.sigmoid(aux_prod_p.float())[av], bt["aux_prod"][av])
+                    amv = bt["aux_margin_valid"]
+                    if bool(amv.any()):
+                        aux_loss = aux_loss + 0.15 * F.smooth_l1_loss(aux_margin_p.float()[amv], bt["aux_margin"][amv], beta=0.25)
+
+                    loss = (
+                        pol_loss
+                        + kl_loss
+                        + val_kl
+                        + tether_loss
+                        + 0.60 * val_mse
+                        + 0.50 * val_wdl
+                        + aux_loss
+                        + 1.0e-4 * logit_reg
+                    )
 
                 if not bool(torch.isfinite(loss).item()):
                     nonfinite += 1
                     continue
 
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(train_params, 1.0)
                 opt.step()
 
                 # 4. Decoupled L2-SP anchor pull toward frozen parent (zero autograd overhead on DirectML)
