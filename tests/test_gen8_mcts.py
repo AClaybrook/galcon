@@ -261,4 +261,85 @@ def test_beam_search_progressive_4ply_determinism_and_horizon(small_model, board
     assert all(st["horizon_ticks"] == exp_horizon for st in st2)
     assert all(st["finalists"] <= 2 for st in st2)
     assert any(st["root_op_acts"] >= 2 for st in st2)
+    assert all("best_val" in st for st in st2)
+
+
+def test_cpp_augment_gen8_batch_parity() -> None:
+    from galcon.gen8_model import augment_gen8_batch
+
+    torch.manual_seed(17)
+    B, P, F = 4, 16, 12
+    T = P + F
+    tok = torch.rand(B, T, 40)
+    tok[:, :P, 0], tok[:, :P, 1] = 1.0, 0.0
+    tok[:, P:, 0], tok[:, P:, 1] = 0.0, 1.0
+    own = torch.randint(0, 3, (B, P))
+    tok[:, :P, 2] = (own == 1).float()
+    tok[:, :P, 3] = (own == 2).float()
+    tok[:, :P, 4] = (own == 0).float()
+    fown = torch.randint(0, 2, (B, F))
+    tok[:, P:, 2] = (fown == 0).float()
+    tok[:, P:, 3] = (fown == 1).float()
+    coords = torch.rand(B, T, 2)
+    ftgt = torch.full((B, T), -1, dtype=torch.long)
+    ftgt[:, P:] = torch.randint(0, P, (B, F))
+    ftgt[:, -1] = -1
+    glob = torch.rand(B, 12)
+    tok_mask = torch.ones(B, T, dtype=torch.bool)
+    tok_mask[:, -2:] = False
+    planet_mask = torch.ones(B, P, dtype=torch.bool)
+    planet_mask[:, -1] = False
+    raw_ships = torch.rand(B, T) * 60.0
+    raw_x = torch.rand(B, T) * 500.0
+    raw_y = torch.rand(B, T) * 350.0
+    raw_p_rad = 10.0 + torch.rand(B, P) * 14.0
+    raw_p_ships = raw_ships[:, :P].clone()
+    raw_p_own_sign = tok[:, :P, 2] - tok[:, :P, 3]
+    map_diag = torch.full((B,), 650.0)
+    fleet_speed = torch.full((B,), 40.0)
+    args = (
+        tok, coords, ftgt, glob, tok_mask, planet_mask,
+        raw_ships, raw_x, raw_y, raw_p_rad, raw_p_ships, raw_p_own_sign, map_diag, fleet_speed,
+    )
+    with torch.enable_grad():
+        ref_t, ref_g, ref_p = augment_gen8_batch(*args)
+    with torch.no_grad():
+        cpp_t, cpp_g, cpp_p = augment_gen8_batch(*args)
+    assert (ref_t - cpp_t).abs().max().item() < 1e-5
+    assert (ref_g - cpp_g).abs().max().item() < 1e-6
+    assert (ref_p - cpp_p).abs().max().item() < 1e-5
+
+
+def test_batched_search_root_and_chunked_attn_bias_parity(small_model) -> None:
+    sim = _board_sim("16", 70025, max_ticks=30)
+    opp = GalconGen8Agent(model=small_model, device="cpu", gate_bias=1.5)
+    for _ in range(6):
+        sim.step({1: opp.act(sim, 1), 2: opp.act(sim, 2)})
+
+    ag_fast = GalconGen8BeamSearchAgent(model=small_model, device="cpu", search_start_t=0.0, conf_skip_prob=1.0, gate_bias=1.5)
+    ag_seq = GalconGen8BeamSearchAgent(model=small_model, device="cpu", search_start_t=0.0, conf_skip_prob=1.0, gate_bias=1.5)
+    # Trigger sequential fallback via instance attribute wrap
+    orig_dec = ag_seq._decode_ar_suborders
+    ag_seq._decode_ar_suborders = lambda *a, **kw: orig_dec(*a, **kw)  # type: ignore[method-assign]
+
+    e_fast, c_fast = ag_fast._search_root(sim, 1)
+    e_seq, c_seq = ag_seq._search_root(sim, 1)
+    assert e_fast == e_seq
+    assert (c_fast is None) == (c_seq is None)
+    if c_fast is not None and c_seq is not None:
+        assert [o for o, _ in c_fast["ordered"]] == [o for o, _ in c_seq["ordered"]]
+        assert c_fast["opp_orders"] == c_seq["opp_orders"]
+
+    # Verify L2-cache chunked _build_attn_bias matches unchunked path bit-for-bit
+    torch.manual_seed(3)
+    B, T = 16, 32  # B*T*T = 16384 > 12000
+    pf = torch.randn(B, T, T, small_model.pair_dim)
+    tm = torch.ones(B, T, dtype=torch.bool)
+    tm[:, -3:] = False
+    with torch.enable_grad():
+        ref_ab = small_model._build_attn_bias(pf, tm).detach()
+    with torch.no_grad():
+        fast_ab = small_model._build_attn_bias(pf, tm)
+    assert (ref_ab - fast_ab).abs().max().item() == 0.0
+
 

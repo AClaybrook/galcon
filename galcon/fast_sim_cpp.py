@@ -337,6 +337,16 @@ def _load_or_build_lib() -> Optional[ctypes.CDLL]:
         ]
         lib.sim_batch_lookahead_gen8.restype = None
 
+        lib.sim_augment_gen8_batch.argtypes = [
+            _C_I32, _C_I32, _C_I32,
+            _C_VP, _C_VP, _C_VP, _C_VP, _C_VP,
+            _C_VP, _C_VP, _C_VP, _C_VP, _C_VP, _C_VP,
+            _C_VP, _C_VP,
+            ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            _C_VP, _C_VP, _C_VP,
+        ]
+        lib.sim_augment_gen8_batch.restype = None
+
         return lib
     except Exception:
         return None

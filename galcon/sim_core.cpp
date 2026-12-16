@@ -4805,3 +4805,288 @@ extern "C" void sim_batch_lookahead_gen8(
         batch_lookahead_gen8_worker(0, n_items, &ctx);
     }
 }
+
+static inline float clampf_aug(float x, float lo, float hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+extern "C" void sim_augment_gen8_batch(
+    int32_t B,
+    int32_t T,
+    int32_t P,
+    const float* tok,             // (B, T, 40)
+    const int64_t* ftgt,          // (B, T)
+    const float* glob,            // (B, 12)
+    const uint8_t* tok_mask,      // (B, T)
+    const uint8_t* planet_mask,   // (B, P)
+    const float* raw_ships,       // (B, T)
+    const float* raw_x,           // (B, T)
+    const float* raw_y,           // (B, T)
+    const float* raw_p_rad,       // (B, P)
+    const float* raw_p_ships,     // (B, P)
+    const float* raw_p_own_sign,  // (B, P)
+    const float* map_diag,        // (B,)
+    const float* fleet_speed,     // (B,)
+    float max_planets_norm,
+    float prod_divisor,
+    float ship_radius,
+    float* out_tok8,              // (B, T, 48)
+    float* out_glob8,             // (B, 16)
+    float* out_pair               // (B, T, T, 10)
+) {
+    if (B <= 0 || T <= 0 || P <= 0) return;
+    constexpr int32_t K_TOK7 = 40;
+    constexpr int32_t K_TOK8 = 48;
+    constexpr int32_t K_GLOB7 = 12;
+    constexpr int32_t K_GLOB8 = 16;
+    constexpr int32_t K_PAIR = 10;
+    const float horizons[4] = {1.0f, 3.0f, 8.0f, 15.0f};
+    const float inv_prod_div = 1.0f / prod_divisor;
+
+    std::vector<float> proj_net8(static_cast<size_t>(P));
+    std::vector<float> rad_all(static_cast<size_t>(T));
+    std::vector<float> min_en_eta(static_cast<size_t>(T));
+
+    for (int32_t b = 0; b < B; ++b) {
+        const float* b_tok = tok + static_cast<size_t>(b) * T * K_TOK7;
+        const int64_t* b_ftgt = ftgt + static_cast<size_t>(b) * T;
+        const float* b_glob = glob + static_cast<size_t>(b) * K_GLOB7;
+        const uint8_t* b_tmask = tok_mask + static_cast<size_t>(b) * T;
+        const uint8_t* b_pmask = planet_mask + static_cast<size_t>(b) * P;
+        const float* b_rsh = raw_ships + static_cast<size_t>(b) * T;
+        const float* b_rx = raw_x + static_cast<size_t>(b) * T;
+        const float* b_ry = raw_y + static_cast<size_t>(b) * T;
+        const float* b_prad = raw_p_rad + static_cast<size_t>(b) * P;
+        const float* b_psh = raw_p_ships + static_cast<size_t>(b) * P;
+        const float* b_pown = raw_p_own_sign + static_cast<size_t>(b) * P;
+
+        float* o_tok8 = out_tok8 + static_cast<size_t>(b) * T * K_TOK8;
+        float* o_glob8 = out_glob8 + static_cast<size_t>(b) * K_GLOB8;
+        float* o_pair = out_pair + static_cast<size_t>(b) * T * T * K_PAIR;
+
+        float tot_map_prod = 0.0f;
+        float n_pl = 0.0f;
+        float my_pl_ships = 0.0f;
+        float neut_prod = 0.0f;
+        for (int32_t j = 0; j < P; ++j) {
+            const float pm = b_pmask[j] ? 1.0f : 0.0f;
+            const float* pt = b_tok + static_cast<size_t>(j) * K_TOK7;
+            const float p_prod = pt[7] * 100.0f;
+            tot_map_prod += p_prod * pm;
+            n_pl += pm;
+            my_pl_ships += b_psh[j] * pt[2] * pm;
+            neut_prod += p_prod * pt[4] * pm;
+        }
+        if (tot_map_prod < 1.0f) tot_map_prod = 1.0f;
+        const float my_tot_ships = b_glob[3] * 500.0f > 1.0f ? (b_glob[3] * 500.0f) : 1.0f;
+
+        // 1. Planets (0..P-1)
+        for (int32_t j = 0; j < P; ++j) {
+            const float* pt = b_tok + static_cast<size_t>(j) * K_TOK7;
+            float* ot = o_tok8 + static_cast<size_t>(j) * K_TOK8;
+            std::memcpy(ot, pt, static_cast<size_t>(K_TOK7) * sizeof(float));
+
+            const float pm = b_pmask[j] ? 1.0f : 0.0f;
+            const float p_mine = pt[2];
+            const float p_enemy = pt[3];
+            const float p_neut = pt[4];
+            const float p_prod = pt[7] * 100.0f;
+            const float p_sh = b_psh[j];
+            const float p_own = b_pown[j];
+            const float inc0 = pt[11] * 100.0f;
+            const float inc1 = pt[12] * 100.0f;
+            const float eta0 = pt[13] * 20.0f;
+            const float eta1 = pt[14] * 20.0f;
+            const float dmy = pt[16];
+            const float den = pt[17];
+            const float prod_rate = p_prod * inv_prod_div;
+            const float min_eta = eta0 < eta1 ? eta0 : eta1;
+
+            float pn[4];
+            for (int hi = 0; hi < 4; ++hi) {
+                const float arr_my = pt[18 + hi] * 100.0f;
+                const float arr_en = pt[22 + hi] * 100.0f;
+                float val;
+                if (p_neut > 0.5f) {
+                    const float rem_t = horizons[hi] > min_eta ? (horizons[hi] - min_eta) : 0.0f;
+                    if (arr_my > (p_sh + arr_en)) {
+                        val = (arr_my - p_sh - arr_en) + prod_rate * rem_t;
+                    } else if (arr_en > (p_sh + arr_my)) {
+                        val = -(arr_en - p_sh - arr_my) - prod_rate * rem_t;
+                    } else {
+                        val = (arr_my - arr_en) * 0.25f;
+                    }
+                } else {
+                    val = p_own * p_sh + p_own * prod_rate * horizons[hi] + arr_my - arr_en;
+                }
+                pn[hi] = val;
+                ot[26 + hi] = clampf_aug(val * 0.01f, -5.0f, 5.0f) * pm;
+                ot[30 + hi] = std::tanh(val / 12.0f) * pm;
+            }
+            proj_net8[j] = pn[2];
+
+            float need_enemy = p_sh + inc1 + prod_rate * 4.0f - inc0;
+            if (need_enemy < 0.0f) need_enemy = 0.0f;
+            float need_neut = p_sh + 0.5f * inc1 - inc0;
+            if (need_neut < 0.0f) need_neut = 0.0f;
+            float need_mine = inc1 - (p_sh + inc0);
+            if (need_mine < 0.0f) need_mine = 0.0f;
+            const float t_need = p_enemy * need_enemy + p_neut * need_neut + p_mine * need_mine;
+            float surplus = p_sh + inc0 - inc1;
+            if (surplus < 0.0f) surplus = 0.0f;
+            const float src_surplus = p_mine * surplus;
+            const float neutral_roi = p_neut * ((p_prod + 10.0f) / (p_sh + 10.0f));
+            const float contested = (inc0 > 0.5f && inc1 > 0.5f) ? 1.0f : 0.0f;
+            const float my_first = ((eta0 + 0.1f) < eta1 && inc0 > 0.5f) ? 1.0f : 0.0f;
+
+            ot[34] = clampf_aug(t_need * 0.01f, 0.0f, 5.0f) * pm;
+            ot[35] = clampf_aug(src_surplus * 0.01f, 0.0f, 5.0f) * pm;
+            ot[36] = clampf_aug(neutral_roi * 0.2f, 0.0f, 4.0f) * pm;
+            ot[37] = contested * pm;
+            ot[38] = my_first * pm;
+            ot[39] = (p_prod / tot_map_prod) * pm;
+            ot[40] = clampf_aug(p_sh / my_tot_ships, 0.0f, 2.0f) * pm;
+            ot[41] = clampf_aug(pn[1] * 0.02f, -5.0f, 5.0f) * pm;
+            ot[42] = clampf_aug(pn[2] * 0.02f, -5.0f, 5.0f) * pm;
+            ot[43] = clampf_aug(inc1 / (p_sh + inc0 + 5.0f), 0.0f, 4.0f) * pm;
+            ot[44] = clampf_aug(inc0 / (p_sh + inc1 + 5.0f), 0.0f, 4.0f) * pm;
+            ot[45] = clampf_aug(den - dmy, -1.0f, 1.0f) * pm;
+            ot[46] = clampf_aug(neutral_roi / (dmy * 4.0f + 0.5f), 0.0f, 5.0f) * pm;
+            ot[47] = (p_prod >= 95.0f ? 1.0f : 0.0f) * pm;
+        }
+
+        // 2. Fleets (P..T-1)
+        for (int32_t i = P; i < T; ++i) {
+            const float* ft_ptr = b_tok + static_cast<size_t>(i) * K_TOK7;
+            float* ot = o_tok8 + static_cast<size_t>(i) * K_TOK8;
+            std::memcpy(ot, ft_ptr, static_cast<size_t>(K_TOK7) * sizeof(float));
+
+            const float fm = b_tmask[i] ? 1.0f : 0.0f;
+            const float f_mine = ft_ptr[2];
+            const float f_sign = 2.0f * f_mine - 1.0f;
+            const float f_sh = b_rsh[i];
+            const int64_t ft_val = b_ftgt[i];
+            const float f_ht_f = (ft_val >= 0 && b_tmask[i]) ? 1.0f : 0.0f;
+            int32_t ft_safe = static_cast<int32_t>(ft_val);
+            if (ft_safe < 0) ft_safe = 0;
+            else if (ft_safe >= P) ft_safe = P - 1;
+
+            const float tgt_proj8 = proj_net8[ft_safe];
+            const float tgt_bal = b_tok[static_cast<size_t>(ft_safe) * K_TOK7 + 15] * 100.0f;
+            const float tgt_sh = b_psh[ft_safe];
+            const float margin_wo = f_sign * (tgt_proj8 - f_sign * f_sh);
+            const float bal_wo = f_sign * (tgt_bal - f_sign * f_sh);
+
+            ot[40] = clampf_aug(margin_wo * 0.01f, -5.0f, 5.0f) * f_ht_f;
+            // IEEE-754 float16 round-to-nearest-even: 5.0 has ulp 1/128, even LSB -> > 5.00390625f
+            ot[41] = (margin_wo > 5.00390625f ? 1.0f : 0.0f) * f_ht_f;
+            ot[42] = clampf_aug(f_sh / my_tot_ships, 0.0f, 2.0f) * fm;
+            ot[43] = clampf_aug(f_sh / (tgt_sh + 5.0f), 0.0f, 4.0f) * f_ht_f;
+            ot[44] = clampf_aug(bal_wo * 0.01f, -5.0f, 5.0f) * f_ht_f;
+            ot[45] = ((margin_wo < 0.0f && (f_sign * tgt_proj8) > 0.0f) ? 1.0f : 0.0f) * f_ht_f;
+            ot[46] = (margin_wo > 15.0f ? 1.0f : 0.0f) * f_ht_f;
+            ot[47] = std::tanh(f_sh / (tgt_sh + 10.0f)) * f_ht_f;
+        }
+
+        // 3. Global vector (16 dims)
+        std::memcpy(o_glob8, b_glob, static_cast<size_t>(K_GLOB7) * sizeof(float));
+        o_glob8[1] = std::exp(-b_glob[0] * 6.0f);
+        o_glob8[12] = n_pl / max_planets_norm;
+        o_glob8[13] = clampf_aug(map_diag[b] / 750.0f, 0.0f, 2.0f);
+        o_glob8[14] = clampf_aug((my_tot_ships - my_pl_ships) / my_tot_ships, 0.0f, 1.0f);
+        o_glob8[15] = clampf_aug(neut_prod / tot_map_prod, 0.0f, 1.0f);
+
+        // 4. Pairwise edge tensor (T, T, 10)
+        for (int32_t j = 0; j < T; ++j) {
+            rad_all[j] = (j < P) ? b_prad[j] : ship_radius;
+            min_en_eta[j] = 99.0f;
+        }
+        for (int32_t i = 0; i < T; ++i) {
+            const float* ti = b_tok + static_cast<size_t>(i) * K_TOK7;
+            const int64_t ft_i = b_ftgt[i];
+            if (b_tmask[i] && ti[1] > 0.5f && ti[3] > 0.5f && ft_i >= 0 && ft_i < T) {
+                const float ce = ti[28] * 20.0f;
+                if (ce < min_en_eta[ft_i]) min_en_eta[ft_i] = ce;
+            }
+        }
+
+        const float spd = fleet_speed[b] > 1e-3f ? fleet_speed[b] : 1e-3f;
+        const float inv_spd = 1.0f / spd;
+        // Precompute symmetric upper-triangle surf_eta + log1p(surf_eta)/3 once (cuts sqrt & log1p in half)
+        std::vector<float> eta_mat(static_cast<size_t>(T) * T);
+        std::vector<float> log_eta_mat(static_cast<size_t>(T) * T);
+        for (int32_t i = 0; i < T; ++i) {
+            const float xi = b_rx[i], yi = b_ry[i], ri = rad_all[i];
+            const size_t row_i = static_cast<size_t>(i) * T;
+            eta_mat[row_i + i] = 0.0f;
+            log_eta_mat[row_i + i] = 0.0f;
+            for (int32_t j = i + 1; j < T; ++j) {
+                const float dx = xi - b_rx[j];
+                const float dy = yi - b_ry[j];
+                float d2 = dx * dx + dy * dy;
+                if (d2 < 1e-12f) d2 = 1e-12f;
+                float surf_d = std::sqrt(d2) - ri - rad_all[j];
+                if (surf_d < 0.0f) surf_d = 0.0f;
+                const float se = surf_d * inv_spd;
+                const float le = clampf_aug(std::log1p(se) / 3.0f, 0.0f, 2.0f);
+                eta_mat[row_i + j] = se;
+                eta_mat[static_cast<size_t>(j) * T + i] = se;
+                log_eta_mat[row_i + j] = le;
+                log_eta_mat[static_cast<size_t>(j) * T + i] = le;
+            }
+        }
+
+        for (int32_t i = 0; i < T; ++i) {
+            const float* ti = b_tok + static_cast<size_t>(i) * K_TOK7;
+            const int64_t ft_i = b_ftgt[i];
+            const float mine_i = ti[2], enemy_i = ti[3];
+            const float is_fl_i = ti[1];
+            const float cur_eta_i = ti[28] * 20.0f;
+            const float my_fl_i = is_fl_i * mine_i;
+            const float* eta_row = eta_mat.data() + static_cast<size_t>(i) * T;
+            const float* leta_row = log_eta_mat.data() + static_cast<size_t>(i) * T;
+            float* row_p = o_pair + static_cast<size_t>(i) * T * K_PAIR;
+
+            for (int32_t j = 0; j < T; ++j) {
+                const float* tj = b_tok + static_cast<size_t>(j) * K_TOK7;
+                const float surf_eta = eta_row[j];
+                const int64_t ft_j = b_ftgt[j];
+                const float is_ft = (ft_i == j && ft_i >= 0) ? 1.0f : 0.0f;
+                const float is_tf = (ft_j == i && ft_j >= 0) ? 1.0f : 0.0f;
+                const float same_tgt = (ft_i >= 0 && ft_i == ft_j && i != j) ? 1.0f : 0.0f;
+                const float mine_j = tj[2], enemy_j = tj[3];
+                const float same_own = mine_i * mine_j + enemy_i * enemy_j;
+                const float opp_own = mine_i * enemy_j + enemy_i * mine_j;
+                const float is_pl_j = tj[0];
+                const float redir_delta = (is_fl_i != 0.0f && is_pl_j != 0.0f)
+                    ? (is_fl_i * is_pl_j * clampf_aug((cur_eta_i - surf_eta) * 0.1f, -2.0f, 2.0f))
+                    : 0.0f;
+
+                const float men_j = min_en_eta[j];
+                const bool has_thr = (men_j < 90.0f);
+                const float rel_arr = (has_thr && is_pl_j != 0.0f)
+                    ? (is_pl_j * std::tanh((men_j - surf_eta) * 0.2f))
+                    : 0.0f;
+                const float div_race = (my_fl_i != 0.0f && is_pl_j != 0.0f)
+                    ? (my_fl_i * is_pl_j * (
+                        has_thr
+                            ? (surf_eta < men_j ? 1.0f : 0.0f)
+                            : ((surf_eta <= 6.0f ? 1.0f : 0.0f) * (1.0f - mine_j))
+                    ))
+                    : 0.0f;
+
+                float* dst = row_p + static_cast<size_t>(j) * K_PAIR;
+                dst[0] = clampf_aug(surf_eta * 0.05f, 0.0f, 2.0f);
+                dst[1] = leta_row[j];
+                dst[2] = is_ft;
+                dst[3] = is_tf;
+                dst[4] = same_tgt;
+                dst[5] = same_own;
+                dst[6] = opp_own;
+                dst[7] = redir_delta;
+                dst[8] = rel_arr;
+                dst[9] = div_race;
+            }
+        }
+    }
+}
