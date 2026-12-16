@@ -65,6 +65,12 @@ DEFAULT_ARENA_ROOT = REPO_ROOT / "external" / "galcon-bot-arena"
 def _resolve_device(device: str | torch.device = "auto") -> torch.device:
     if isinstance(device, torch.device):
         dev = device
+    elif str(device).lower() in ("dml", "directml"):
+        import torch_directml
+
+        if torch_directml.device_count() <= 0:
+            raise RuntimeError("Requested device='dml', but no DirectML GPU found.")
+        dev = torch_directml.device()
     elif str(device).lower() == "auto":
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     else:

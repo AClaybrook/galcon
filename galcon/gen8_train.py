@@ -215,6 +215,11 @@ def _build_gen8_optimizer(model: GalconGen8Transformer, lr: float) -> torch.opti
         groups.append(
             {"params": fleet_bias_params, "lr": float(lr) * 0.1, "lr_mult": 0.1, "weight_decay": 1e-3}
         )
+    first_p = main_params[0] if main_params else (fleet_bias_params[0] if fleet_bias_params else None)
+    if first_p is not None and first_p.device.type == "privateuseone":
+        from galcon.train import DMLAdamW
+
+        return DMLAdamW(groups, lr=float(lr), weight_decay=1e-4)
     return torch.optim.AdamW(groups)
 
 
@@ -744,7 +749,7 @@ def _obs_slice_to_tensors(
     }
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def _batched_gen8_act(
     model: GalconGen8Transformer,
     obs: Dict[str, np.ndarray],
@@ -862,24 +867,26 @@ def _batched_gen8_act(
         if greedy:
             act_k = can_k & (torch.sigmoid(g_logit) >= 0.50)
         else:
-            g_dist = torch.distributions.Bernoulli(logits=g_logit * inv_t)
-            g_samp = g_dist.sample()
+            g_ls = g_logit * inv_t
+            g_samp = torch.bernoulli(torch.sigmoid(g_ls))
             act_k = can_k & (g_samp > 0.5)
-            lp_gate[:, k] = torch.where(can_k, g_dist.log_prob(act_k.float()), torch.zeros_like(g_logit))
+            lp_gate[:, k] = torch.where(can_k, -_bce_with_logits_none(g_ls, act_k.float()), torch.zeros_like(g_logit))
 
         alive = act_k
         if not bool(act_k.any()):
             break
 
         a_pos = act_k.nonzero(as_tuple=False).squeeze(-1)
+        row_a = torch.arange(a_pos.numel(), device=device)
         tgt_l_a = tgt_l_all[a_pos]
 
         if greedy:
             tslot_a = tgt_l_a.argmax(dim=-1)
         else:
-            t_dist = torch.distributions.Categorical(logits=tgt_l_a * inv_t)
+            t_ls = tgt_l_a * inv_t
+            t_dist = torch.distributions.Categorical(logits=t_ls)
             tslot_a = t_dist.sample()
-            lp_tgt[a_pos, k] = t_dist.log_prob(tslot_a)
+            lp_tgt[a_pos, k] = F.log_softmax(t_ls, dim=-1)[row_a, tslot_a]
 
         ex_a, leg_a = compute_gen8_sel_extra_batch(
             tslot_a,
@@ -906,7 +913,6 @@ def _batched_gen8_act(
             )
         prim_l_a = prim_l_a.float()
         sec_l_a = sec_l_a.float()
-        row_a = torch.arange(a_pos.numel(), device=device)
 
         if greedy:
             prim_a = prim_l_a.argmax(dim=-1)
@@ -915,16 +921,18 @@ def _batched_gen8_act(
             sb_a = sec_mask & (torch.sigmoid(sec_l_a) >= 0.50)
             sb_a[row_a, prim_a] = has_leg
         else:
-            p_dist = torch.distributions.Categorical(logits=prim_l_a * inv_t)
+            p_ls = prim_l_a * inv_t
+            p_dist = torch.distributions.Categorical(logits=p_ls)
             prim_a = p_dist.sample()
-            lp_prim[a_pos, k] = torch.where(has_leg, p_dist.log_prob(prim_a), torch.zeros_like(prim_a, dtype=torch.float32))
+            p_lp = F.log_softmax(p_ls, dim=-1)[row_a, prim_a]
+            lp_prim[a_pos, k] = torch.where(has_leg, p_lp, torch.zeros_like(p_lp))
             sec_mask = leg_a.clone()
             sec_mask[row_a, prim_a] = False
-            s_dist = torch.distributions.Bernoulli(logits=sec_l_a * inv_t)
-            s_samp = s_dist.sample()
+            s_ls = sec_l_a * inv_t
+            s_samp = torch.bernoulli(torch.sigmoid(s_ls))
             sb_a = sec_mask & (s_samp > 0.5)
             sb_a[row_a, prim_a] = has_leg
-            lp_sec[a_pos, k] = torch.where(sec_mask, s_dist.log_prob(s_samp), torch.zeros_like(sec_l_a))
+            lp_sec[a_pos, k] = torch.where(sec_mask, -_bce_with_logits_none(s_ls, s_samp), torch.zeros_like(sec_l_a))
 
         with _amp_ctx(device):
             pct_l_a = model.decode_pct(h_cls_k[a_pos], h_ent[a_pos], tslot_a, prim_a, ex_a).float()
@@ -933,9 +941,11 @@ def _batched_gen8_act(
         if greedy:
             pb_a = pct_l_a.argmax(dim=-1)
         else:
-            pct_dist = torch.distributions.Categorical(logits=pct_l_a * inv_t)
+            pc_ls = pct_l_a * inv_t
+            pct_dist = torch.distributions.Categorical(logits=pc_ls)
             pb_a = pct_dist.sample()
-            lp_pct[a_pos, k] = torch.where(hs_a, pct_dist.log_prob(pb_a), torch.zeros_like(pb_a, dtype=torch.float32))
+            pc_lp = F.log_softmax(pc_ls, dim=-1)[row_a, pb_a]
+            lp_pct[a_pos, k] = torch.where(hs_a, pc_lp, torch.zeros_like(pc_lp))
 
         k_tgt[a_pos, k] = torch.where(has_leg, tslot_a, torch.full_like(tslot_a, -1))
         k_pct[a_pos, k] = pb_a
@@ -980,7 +990,7 @@ def _batched_gen8_act(
 # ---------------------------------------------------------------------------
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def _build_exit_candidates_for_seats(
     model: GalconGen8Transformer,
     cache: Dict[str, Any],
@@ -1348,7 +1358,7 @@ def _build_exit_candidates_for_seats(
     return cand_tgt, cand_pct, cand_prim, cand_sel
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def _run_online_exit_step(
     env: Gen8VecEnv,
     model: GalconGen8Transformer,
@@ -2038,7 +2048,7 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
         phi_prev = _pbrs_opening_weight(0) * gen7_potential(sim, seat) if pbrs_coef != 0.0 else 0.0
         v_swap_anchor: Optional[float] = None
 
-        with torch.inference_mode():
+        with torch.no_grad():
             while not sim.done and sim.tick < sim.max_ticks:
                 tick_now = int(sim.tick)
                 enc = _extract_gen8_cpp_one(sim, seat, mx, my)
@@ -2312,6 +2322,13 @@ def _anchor_worker_gen8(payload: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], 
 # ---------------------------------------------------------------------------
 
 
+def _bce_with_logits_none(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """DirectML-safe elementwise BCE-with-logits avoiding ``aten::log_sigmoid_forward`` CPU fallback."""
+    if logits.device.type == "privateuseone":
+        return F.relu(logits) - logits * target + torch.log1p(torch.exp(-logits.abs()))
+    return F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+
+
 def _eval_gen8_ar_minibatch(
     model: GalconGen8Transformer,
     h_cls: torch.Tensor,          # (B, D)
@@ -2400,7 +2417,7 @@ def _eval_gen8_ar_minibatch(
         acted_k = can_k & (tgt_k_col >= 0) & tgt_legal_k
 
         g_logit_s = g_logit * inv_t
-        g_lp = -F.binary_cross_entropy_with_logits(g_logit_s, acted_k.float(), reduction="none")
+        g_lp = -_bce_with_logits_none(g_logit_s, acted_k.float())
         g_p = torch.sigmoid(g_logit_s).clamp(1e-6, 1.0 - 1e-6)
         g_ent = -(g_p * torch.log(g_p) + (1.0 - g_p) * torch.log(1.0 - g_p))
 
@@ -2474,7 +2491,7 @@ def _eval_gen8_ar_minibatch(
         sec_mask[row_a, prim_a] = False
         sec_mask = sec_mask & valid_a.unsqueeze(1)
         sec_l_s = sec_l_a * inv_t
-        sec_lp_all = -F.binary_cross_entropy_with_logits(sec_l_s, sb_a.float(), reduction="none")
+        sec_lp_all = -_bce_with_logits_none(sec_l_s, sb_a.float())
         new_lp_sec[a_pos, k] = torch.where(sec_mask, sec_lp_all, torch.zeros_like(sec_lp_all))
         s_p = torch.sigmoid(sec_l_s).clamp(1e-6, 1.0 - 1e-6)
         s_ent = -(s_p * torch.log(s_p) + (1.0 - s_p) * torch.log(1.0 - s_p))
@@ -2748,7 +2765,8 @@ def gen8_ppo_exit_update(
 
                 if bool(mb["has_wdl"].any()):
                     hm = mb["has_wdl"]
-                    z_oh = F.one_hot(mb["wdl"][hm].clamp(0, 2), num_classes=3).float()
+                    wdl_i = mb["wdl"][hm].clamp(0, 2).unsqueeze(1)
+                    z_oh = (wdl_i == torch.arange(3, device=device, dtype=wdl_i.dtype).unsqueeze(0)).float()
                     ev_soft = _v_to_soft_wdl(mb["exit_val"][hm])
                     w_tgt = torch.where(has_ev[hm].unsqueeze(1), (1.0 - b_w) * z_oh + b_w * ev_soft, z_oh)
                     val_wdl = -(w_tgt * F.log_softmax(wdl_logits[hm], dim=-1)).sum(dim=-1).mean()
@@ -3281,7 +3299,7 @@ def bootstrap_from_gen7(
                     lv = np.flatnonzero(~dm)
                     if lv.size > 0:
                         nb = device.type == "cuda"
-                        with torch.inference_mode(), _amp_ctx(device):
+                        with torch.no_grad(), _amp_ctx(device):
                             if teacher_is_gen8:
                                 assert g8_t_main is not None
                                 l_bt = _obs_slice_to_tensors(la, lv, device)
@@ -4525,7 +4543,10 @@ def train_opening_gen8(
         optimizer = _build_gen8_optimizer(opening_model, lr=float(lr))
         print(f"[gen8 opening] Warm-started opening net from bundled opening in {main_p.name}", flush=True)
     else:
-        opening_model = copy.deepcopy(main_model).to(device)
+        mcfg = {k: v for k, v in dict(main_model.config).items() if k != "model_class"}
+        opening_model = GalconGen8Transformer(**mcfg)
+        opening_model.load_state_dict({k: v.detach().cpu().clone() for k, v in main_model.state_dict().items()})
+        opening_model = opening_model.to(device)
         for p in opening_model.parameters():
             p.requires_grad_(True)
         optimizer = _build_gen8_optimizer(opening_model, lr=float(lr))
