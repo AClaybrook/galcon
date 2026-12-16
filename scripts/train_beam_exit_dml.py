@@ -242,9 +242,11 @@ def main() -> int:
     ap.add_argument("--weight-decay", type=float, default=0.0)
     ap.add_argument("--anchor-l2", type=float, default=0.25, help="Decoupled L2-SP pull toward frozen parent (AdamW-style)")
     ap.add_argument("--kl-coef", type=float, default=1.0, help="Frozen-parent full-head KL(parent||student) anchor weight")
+    ap.add_argument("--val-kl-coef", type=float, default=0.15, help="Frozen-parent WDL value KL anchor (prevents forgetting rare off-policy positions)")
     ap.add_argument("--ovr-nll-coef", type=float, default=1.0, help="Surgical k=0 beam-override NLL weight")
     ap.add_argument("--trunk-tether", type=float, default=0.10, help="Gentle latent MSE tether keeping k>=1 heads aligned")
     ap.add_argument("--exit-val-blend", type=float, default=0.45)
+    ap.add_argument("--max-shards-per-dir", type=int, default=0, help="Optional cap on shards loaded from each --shards-dir (0 = all)")
     ap.add_argument("--max-steps", type=int, default=0, help="Optional max steps per epoch (0 = full epoch)")
     ap.add_argument("--gpu-duty", type=float, default=0.50, help="Target GPU duty cycle (0.50 = 50% active, 50% cool sleep)")
     ap.add_argument("--seed", type=int, default=42)
@@ -260,7 +262,10 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     shard_paths: List[Path] = []
     for sd in args.shards_dir:
-        shard_paths.extend(sorted(Path(sd).glob("shard_*.npz")))
+        found = sorted(Path(sd).glob("shard_*.npz"))
+        if int(args.max_shards_per_dir) > 0:
+            found = found[: int(args.max_shards_per_dir)]
+        shard_paths.extend(found)
     if not shard_paths:
         raise SystemExit(f"No shard_*.npz found in {args.shards_dir}")
 
@@ -367,12 +372,14 @@ def main() -> int:
                 with torch.no_grad():
                     hp_cls, hp_ent = parent_model.encode(tok8, pair, glob8, bt["tok_mask"])
                     g0_ref, t0_ref, _, h_cls0_ref, _, _, _ = _decode_k0_step(parent_model, hp_cls, hp_ent, bt, max_p)
+                    wdl_ref = parent_model.decode_wdl_logits(hp_cls, hp_ent, bt["tok_mask"]).float()
 
                 zero = torch.zeros((), dtype=torch.float32, device=dev)
                 B_now = int(h_cls.shape[0])
                 ar_b = torch.arange(B_now, device=dev)
                 hp = bt["has_policy"]
-                has_g0 = lt0.any(dim=-1) & hp
+                has_kl = lt0.any(dim=-1)
+                has_g0 = has_kl & hp
                 is_ovr = bt["exit_weight"] > 1.5
                 ovr_g0 = has_g0 & is_ovr
 
@@ -397,17 +404,17 @@ def main() -> int:
                 # 1b. Exact Full-Head Parent KL(parent || student) Preservation across ALL heads:
                 #     k=0 gate + k=0 target + prim + sec_p + sec_f (redirects!) + pct (send %!)
                 kl_loss = zero
-                if float(args.kl_coef) > 0.0 and bool(has_g0.any()):
-                    w_kl = torch.where(is_ovr, torch.full_like(bt["exit_weight"], 0.15), torch.ones_like(bt["exit_weight"]))
-                    wk0 = w_kl[has_g0]
+                if float(args.kl_coef) > 0.0 and bool(has_kl.any()):
+                    w_kl = torch.where(ovr_g0, torch.full_like(bt["exit_weight"], 0.15), torch.ones_like(bt["exit_weight"]))
+                    wk0 = w_kl[has_kl]
                     wk0_s = wk0.sum().clamp_min(1e-6)
                     kl_g0 = _dml_binary_kl(g0_ref, g0_stu)
                     kl_t0 = _dml_cat_kl(t0_ref, t0_stu, lt0)
-                    kl_k0 = (kl_g0[has_g0] * wk0).sum() / wk0_s + (kl_t0[has_g0] * wk0).sum() / wk0_s
+                    kl_k0 = (kl_g0[has_kl] * wk0).sum() / wk0_s + (kl_t0[has_kl] * wk0).sum() / wk0_s
 
-                    # Evaluate prim, sec_p, sec_f, pct on ALL valid k=0 rows (using parent's greedy k=0 target!)
-                    # This re-aligns every sub-head cleanly to Hydra v1's exact 32% pct & 9.5% fleet redirect policy!
-                    a_pos = has_g0.nonzero(as_tuple=False).squeeze(-1)
+                    # Evaluate prim, sec_p, sec_f, pct on ALL valid board states (including diverse league opponent states!)
+                    # This keeps every policy head cleanly anchored to Hydra v1 even on off-distribution board geometries!
+                    a_pos = has_kl.nonzero(as_tuple=False).squeeze(-1)
                     tgt_ref_sel = t0_ref[a_pos].argmax(dim=-1)
                     ex_a, leg_a = compute_gen8_sel_extra_batch(
                         tgt_ref_sel,
@@ -481,7 +488,7 @@ def main() -> int:
                     + F.relu(wdl_logits.abs() - 12.0).pow(2).mean()
                 )
 
-                # 2. Unbiased Bellman-Blended Value Head Loss (strictly on balanced mirror rows where has_wdl == True)
+                # 2. Unbiased Bellman-Blended Value Head Loss + Gentle Parent WDL KL Anchor
                 wdl_p = F.softmax(wdl_logits, dim=-1)
                 v_pred = (wdl_p[:, 2] - wdl_p[:, 0]).clamp(-1.0, 1.0)
                 has_ev = bt["has_exit_val"]
@@ -498,6 +505,7 @@ def main() -> int:
                 else:
                     val_mse = zero
                     val_wdl = zero
+                val_kl = float(args.val_kl_coef) * _dml_cat_kl(wdl_ref, wdl_logits).mean() if float(args.val_kl_coef) > 0.0 else zero
 
                 # 3. KataGo Aux Foresight Losses
                 aux_loss = zero
@@ -515,6 +523,7 @@ def main() -> int:
                 loss = (
                     pol_loss
                     + kl_loss
+                    + val_kl
                     + tether_loss
                     + 0.60 * val_mse
                     + 0.50 * val_wdl

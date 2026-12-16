@@ -35,13 +35,15 @@ if str(REPO_ROOT) not in sys.path:
 _WORKER_STATE: Dict[str, Any] = {}
 
 
-def _get_worker_agents(ckpt_path: str) -> Dict[str, Any]:
-    if _WORKER_STATE.get("ckpt") != ckpt_path:
+def _get_worker_agents(ckpt_path: str, league_dir: str = "") -> Dict[str, Any]:
+    key = (ckpt_path, league_dir)
+    if _WORKER_STATE.get("key") != key:
         import torch
 
         torch.set_num_threads(1)
         from galcon.gen8_mcts import GalconGen8BeamSearchAgent
         from galcon.gen8_model import GalconGen8Agent, GalconGen8SearchAgent
+        from galcon.heuristic_bot import GalconMacroBot, GalconRusherBot, GalconTacticalBot
 
         beam_a = GalconGen8BeamSearchAgent(ckpt_path, device="cpu")
         model = beam_a.main_model
@@ -49,14 +51,37 @@ def _get_worker_agents(ckpt_path: str) -> Dict[str, Any]:
         beam_b = GalconGen8BeamSearchAgent(model=model, device="cpu")
         search_opp = GalconGen8SearchAgent(model=model, device="cpu")
         pure_opp = GalconGen8Agent(model=model, device="cpu")
+
+        league_agents: Dict[str, Any] = {
+            "tactical": GalconTacticalBot(),
+            "rusher": GalconRusherBot(),
+            "macro": GalconMacroBot(),
+        }
+        if league_dir:
+            ld = Path(league_dir)
+            specs = [
+                ("g86_soup4_beam", ld / "g86_soup4.pt", "beam"),
+                ("g86_b44_search", ld / "g86_b44.pt", "search"),
+                ("g85_b29_search", ld / "g85_b29.pt", "search"),
+                ("val_ep1_beam", ld / "val_ep1.pt", "beam"),
+            ]
+            for name, pth, mode in specs:
+                if pth.is_file():
+                    if mode == "beam":
+                        league_agents[name] = GalconGen8BeamSearchAgent(str(pth), device="cpu")
+                    else:
+                        league_agents[name] = GalconGen8SearchAgent(str(pth), device="cpu")
+
         _WORKER_STATE.clear()
         _WORKER_STATE.update(
+            key=key,
             ckpt=ckpt_path,
             model=model,
             beam_a=beam_a,
             beam_b=beam_b,
             search_opp=search_opp,
             pure_opp=pure_opp,
+            league_agents=league_agents,
         )
     return _WORKER_STATE
 
@@ -146,8 +171,8 @@ def _choose_primary(sel_bits: np.ndarray, raw_ships: np.ndarray) -> int:
     return int(sel_idx[int(np.argmax(raw_ships[sel_idx]))])
 
 
-def _play_one_game(job: Tuple[str, int, str, str, int, float]) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
-    ckpt_path, seed, board, opp_kind, beam_seat, override_weight = job
+def _play_one_game(job: Tuple[str, str, int, str, str, int, float, bool]) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    ckpt_path, league_dir, seed, board, opp_kind, beam_seat, override_weight, record_both_val = job
     from galcon.gen7_vec_env import make_env_spec
     from galcon.gen8_model import (
         GEN8_AUX_HORIZONS,
@@ -162,16 +187,18 @@ def _play_one_game(job: Tuple[str, int, str, str, int, float]) -> Tuple[List[Dic
     from galcon.gen8_train import _margin_from_glob
     from galcon.sim import GalconSim, generate_galcon_map
 
-    ws = _get_worker_agents(ckpt_path)
+    ws = _get_worker_agents(ckpt_path, league_dir)
     beam_a = ws["beam_a"]
     beam_b = ws["beam_b"]
     search_opp = ws["search_opp"]
     pure_opp = ws["pure_opp"]
+    league_agents = ws["league_agents"]
     rng = random.Random(seed * 1315423911 + 17)
 
+    is_mirror = opp_kind in ("beam", "div_beam")
     # Mild opening gate diversity on 25% of mirror games across ALL board sizes so lines stay varied
     beam_a.gate_bias = 0.0
-    beam_b.gate_bias = rng.choice((-0.08, 0.08)) if (opp_kind == "beam" and rng.random() < 0.25) else 0.0
+    beam_b.gate_bias = rng.choice((-0.08, 0.08)) if (is_mirror and rng.random() < 0.25) else 0.0
 
     bkw = {"16p": {"is_s16": True}, "20p": {"is_s20": True}, "26p": {}}[board]
     spec = make_env_spec(seed, **bkw)
@@ -187,8 +214,14 @@ def _play_one_game(job: Tuple[str, int, str, str, int, float]) -> Tuple[List[Dic
     beam_b.reset()
     search_opp.reset()
     pure_opp.reset()
+    opp_agent = league_agents.get(opp_kind)
+    if opp_agent is not None and hasattr(opp_agent, "reset"):
+        opp_agent.reset()
 
-    record_seats = (1, 2) if opp_kind == "beam" else (beam_seat,)
+    # In diverse-league mode (record_both_val=True), record BOTH seats for exact 50/50 unbiased value & aux,
+    # while strictly masking has_policy=0 on non-Hydra opponent seats so we NEVER imitate weaker bots!
+    record_seats = (1, 2) if (is_mirror or record_both_val) else (beam_seat,)
+    policy_seats = (1, 2) if is_mirror else (beam_seat,)
     mirrors: Dict[int, Tuple[bool, bool]] = {}
     for s in (1, 2):
         best_p, bx, by = -1.0, 0.0, 0.0
@@ -217,27 +250,35 @@ def _play_one_game(job: Tuple[str, int, str, str, int, float]) -> Tuple[List[Dic
         orders_by_seat: Dict[int, list] = {}
         stats_by_seat: Dict[int, Dict[str, Any]] = {}
         encs_by_seat: Dict[int, Any] = {}
+        rand_open_tick = (opp_kind == "div_beam" and sim.tick < 2)
 
         for s in record_seats:
             mx, my = mirrors[s]
             encs_by_seat[s] = _extract_gen8_cpp_one(sim, s, mx, my)
 
-        if opp_kind == "beam":
-            beam_a.last_stats = {}
-            orders_by_seat[1] = beam_a.act(sim, 1)
-            stats_by_seat[1] = dict(beam_a.last_stats)
-            beam_b.last_stats = {}
-            orders_by_seat[2] = beam_b.act(sim, 2)
-            stats_by_seat[2] = dict(beam_b.last_stats)
+        if is_mirror:
+            if rand_open_tick:
+                # 2-tick stochastic opening exploration so beam mirrors cover diverse opening lines
+                orders_by_seat[1] = _sampled_pure_act(pure_opp, sim, 1, 1.05, rng)
+                orders_by_seat[2] = _sampled_pure_act(pure_opp, sim, 2, 1.05, rng)
+            else:
+                beam_a.last_stats = {}
+                orders_by_seat[1] = beam_a.act(sim, 1)
+                stats_by_seat[1] = dict(beam_a.last_stats)
+                beam_b.last_stats = {}
+                orders_by_seat[2] = beam_b.act(sim, 2)
+                stats_by_seat[2] = dict(beam_b.last_stats)
         else:
             opp_seat = 3 - beam_seat
             beam_a.last_stats = {}
             orders_by_seat[beam_seat] = beam_a.act(sim, beam_seat)
             stats_by_seat[beam_seat] = dict(beam_a.last_stats)
-            if opp_kind == "search":
+            if opp_agent is not None:
+                orders_by_seat[opp_seat] = opp_agent.act(sim, opp_seat)
+            elif opp_kind == "search":
                 orders_by_seat[opp_seat] = search_opp.act(sim, opp_seat)
             else:
-                orders_by_seat[opp_seat] = _sampled_pure_act(pure_opp, sim, opp_seat, 0.75, rng)
+                orders_by_seat[opp_seat] = _sampled_pure_act(pure_opp, sim, opp_seat, 0.85, rng)
 
         for s in record_seats:
             enc = encs_by_seat[s]
@@ -249,30 +290,32 @@ def _play_one_game(job: Tuple[str, int, str, str, int, float]) -> Tuple[List[Dic
             ep_prod_share[s].append(float(enc.glob[10]))
             ep_margin[s].append(_margin_from_glob(enc.glob))
 
+            is_pol_seat = (s in policy_seats) and (not rand_open_tick)
             kt = np.full(km, -1, dtype=np.int16)
             kp = np.full(km, 9, dtype=np.int8)
             kpr = np.full(km, -1, dtype=np.int16)
             ksel = np.zeros((km, tn), dtype=np.uint8)
-            subs = orders_to_gen8_suborders(enc, orders_by_seat[s], k_max=seat_km)
-            for k_i, (ts, pb, sb) in enumerate(subs[:km]):
-                kt[k_i] = int(ts)
-                kp[k_i] = int(pb)
-                kpr[k_i] = _choose_primary(sb, enc.raw_ships)
-                ksel[k_i, :tn] = sb[:tn].astype(np.uint8)
+            if is_pol_seat:
+                subs = orders_to_gen8_suborders(enc, orders_by_seat[s], k_max=seat_km)
+                for k_i, (ts, pb, sb) in enumerate(subs[:km]):
+                    kt[k_i] = int(ts)
+                    kp[k_i] = int(pb)
+                    kpr[k_i] = _choose_primary(sb, enc.raw_ships)
+                    ksel[k_i, :tn] = sb[:tn].astype(np.uint8)
 
             st_b = stats_by_seat.get(s, {})
             is_s2 = bool(st_b.get("stage2", False))
-            was_ovr = int(st_b.get("pick", 0) != 0)
-            # Only train value head on balanced 50/50 beam-vs-beam mirror games (zero optimism bias!).
-            # Policy head still learns from ALL games (mirror + search + stochastic pure).
-            is_mirror = opp_kind == "beam"
-            has_ev = (1 if (is_mirror and "best_val" in st_b and np.isfinite(float(st_b["best_val"]))) else 0)
+            was_ovr = int(is_pol_seat and st_b.get("pick", 0) != 0)
+            # Use backed-up 4-ply beam value ONLY on Hydra's beam seat; opponent seat uses pure exact game outcome!
+            allow_ev = is_pol_seat and (is_mirror or record_both_val)
+            has_ev = (1 if (allow_ev and "best_val" in st_b and np.isfinite(float(st_b["best_val"]))) else 0)
             ev_val = float(np.clip(float(st_b["best_val"]), -1.0, 1.0)) if has_ev else 0.0
-            if is_s2:
-                stage2_ticks += 1
-            if was_ovr:
-                overrides += 1
-            total_rec_ticks += 1
+            if is_pol_seat:
+                if is_s2:
+                    stage2_ticks += 1
+                if was_ovr:
+                    overrides += 1
+                total_rec_ticks += 1
 
             ep_steps[s].append(
                 {
@@ -301,8 +344,8 @@ def _play_one_game(job: Tuple[str, int, str, str, int, float]) -> Tuple[List[Dic
                     "old_lp_prim": np.zeros(km, dtype=np.float32),
                     "old_lp_pct": np.zeros(km, dtype=np.float32),
                     "old_lp_sec": np.zeros((km, tn), dtype=np.float16),
-                    "has_policy": 1 if np.any(enc.legal_targets) else 0,
-                    "has_exit": 1,
+                    "has_policy": 1 if (is_pol_seat and np.any(enc.legal_targets)) else 0,
+                    "has_exit": 1 if is_pol_seat else 0,
                     "exit_weight": float(override_weight if was_ovr else 1.0),
                     "has_exit_val": has_ev,
                     "exit_val": ev_val,
@@ -327,11 +370,12 @@ def _play_one_game(job: Tuple[str, int, str, str, int, float]) -> Tuple[List[Dic
             wdl_t, z_term = 0, -1.0
 
         aux_len = len(ep_own_cls[s])
-        is_mirror = opp_kind == "beam"
+        # Value head trains on balanced 50/50 pairs (either mirror games OR both-seat diverse league games!)
+        val_ok = 1 if (is_mirror or record_both_val) else 0
         for idx_s, st in enumerate(steps_s):
             st["ret"] = float(z_term)
             st["wdl"] = int(wdl_t)
-            st["has_wdl"] = 1 if is_mirror else 0
+            st["has_wdl"] = val_ok
             pc_s = int(st["p_cnt"])
             a_own = np.full((pc_s, n_h), -1, dtype=np.int8)
             a_prod = np.zeros(n_h, dtype=np.float32)
@@ -357,8 +401,8 @@ def _play_one_game(job: Tuple[str, int, str, str, int, float]) -> Tuple[List[Dic
             st["aux_margin_valid"] = a_mv
             out_steps.append(st)
 
-    beam_won = 1 if (opp_kind != "beam" and win == beam_seat) else 0
-    beam_lost = 1 if (opp_kind != "beam" and win == 3 - beam_seat) else 0
+    beam_won = 1 if ((not is_mirror) and win == beam_seat) else 0
+    beam_lost = 1 if ((not is_mirror) and win == 3 - beam_seat) else 0
     return out_steps, {
         "games": 1,
         "ticks": total_rec_ticks,
@@ -366,7 +410,7 @@ def _play_one_game(job: Tuple[str, int, str, str, int, float]) -> Tuple[List[Dic
         "overrides": overrides,
         "asym_w": beam_won,
         "asym_l": beam_lost,
-        "asym_g": 0 if opp_kind == "beam" else 1,
+        "asym_g": 0 if is_mirror else 1,
     }
 
 
@@ -422,9 +466,10 @@ def _save_shard(path: Path, steps: List[Dict[str, Any]]) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--checkpoint", default=str(REPO_ROOT / "checkpoints" / "galcon_gen8_pure.pt"))
+    ap.add_argument("--league-dir", default="", help="Optional directory containing pure self-play league checkpoints (g86_soup4.pt, g86_b44.pt, g85_b29.pt, val_ep1.pt)")
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--games", type=int, default=1500)
-    ap.add_argument("--seed-base", type=int, default=500000)
+    ap.add_argument("--games", type=int, default=720)
+    ap.add_argument("--seed-base", type=int, default=700000)
     ap.add_argument("--shard-games", type=int, default=60)
     ap.add_argument("--override-weight", type=float, default=2.5)
     ap.add_argument("--workers", type=int, default=6)
@@ -432,14 +477,27 @@ def main() -> int:
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    # Build deterministic balanced schedule: 25% 16p / 25% 20p / 50% 26p; 60% beam / 20% search / 20% pure
     board_cycle = ("16p", "26p", "20p", "26p")
-    opp_cycle = ("beam", "beam", "beam", "search", "pure")
+    use_league = bool(args.league_dir)
+    if use_league:
+        # 21-game cycle (coprime to 4 -> exact 25/25/50 board balance per opponent!) spanning
+        # 7 pure-self-play + built-in heuristic styles & 3 distinct architectures (2L, 4L, 6L).
+        opp_cycle = (
+            "g86_soup4_beam", "g86_soup4_beam", "g86_soup4_beam", "g86_soup4_beam",
+            "g86_b44_search", "g86_b44_search", "g86_b44_search",
+            "g85_b29_search", "g85_b29_search", "g85_b29_search",
+            "val_ep1_beam", "val_ep1_beam", "val_ep1_beam",
+            "div_beam", "div_beam", "div_beam",
+            "pure", "pure",
+            "tactical", "rusher", "macro",
+        )
+    else:
+        opp_cycle = ("beam", "beam", "beam", "search", "pure")
     n_shards = (args.games + args.shard_games - 1) // args.shard_games
 
     t0 = time.time()
     tot_games = tot_ticks = tot_s2 = tot_ovr = tot_aw = tot_al = tot_ag = 0
-    print(f"=== Collecting {args.games} Beam-ExIt games ({n_shards} shards x {args.shard_games}g, {args.workers} workers) ===", flush=True)
+    print(f"=== Collecting {args.games} Beam-ExIt games ({n_shards} shards x {args.shard_games}g, {args.workers} workers, league={use_league}) ===", flush=True)
     print(f"Checkpoint: {args.checkpoint} | out: {out_dir}", flush=True)
 
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
@@ -456,7 +514,7 @@ def main() -> int:
                 board = board_cycle[g % len(board_cycle)]
                 opp_kind = opp_cycle[g % len(opp_cycle)]
                 beam_seat = 1 if ((g // 4) % 2 == 0) else 2
-                jobs.append((str(args.checkpoint), seed, board, opp_kind, beam_seat, float(args.override_weight)))
+                jobs.append((str(args.checkpoint), str(args.league_dir), seed, board, opp_kind, beam_seat, float(args.override_weight), use_league))
             ts = time.time()
             shard_steps: List[Dict[str, Any]] = []
             s_ovr = s_s2 = s_tk = s_aw = s_al = s_ag = 0
