@@ -952,3 +952,54 @@ def test_expand_gen8_depth_parity_and_gradients(tmp_path: Path) -> None:
     assert meta["warm_start_source_games"] == 475560
     assert verify_depth_expansion_parity(src, loaded, atol=1e-6)["max"] <= 1e-6
 
+
+def test_gen8_directml_attn_bias_parity() -> None:
+    try:
+        import torch_directml
+    except ImportError:
+        pytest.skip("torch_directml not installed")
+
+    dml = torch_directml.device()
+    torch.manual_seed(123)
+    B, T = 3, 20
+    tok = torch.randn(B, T, 48)
+    pair = torch.randn(B, T, T, 10)
+    glob = torch.randn(B, 16)
+    mask = torch.ones(B, T, dtype=torch.bool)
+    mask[:, -3:] = False
+
+    for per_layer in (True, False):
+        m_cpu = build_galcon_gen8_transformer(
+            d_model=64,
+            n_heads=4,
+            n_layers=2,
+            dim_ff=128,
+            pair_dim=10,
+            per_layer_pair_bias=per_layer,
+        ).eval()
+        # Ensure non-zero CLS biases so dropped column writes are always caught
+        with torch.no_grad():
+            m_cpu.w_cls_to_ent.uniform_(-0.5, 0.5)
+            m_cpu.w_ent_to_cls.uniform_(-0.5, 0.5)
+
+        m_dml = build_galcon_gen8_transformer(
+            d_model=64,
+            n_heads=4,
+            n_layers=2,
+            dim_ff=128,
+            pair_dim=10,
+            per_layer_pair_bias=per_layer,
+        ).to(dml).eval()
+        m_dml.load_state_dict(m_cpu.state_dict())
+
+        with torch.no_grad():
+            fb_cpu = m_cpu._build_attn_bias(pair, mask)
+            fb_dml = m_dml._build_attn_bias(pair.to(dml), mask.to(dml)).cpu()
+            assert (fb_cpu - fb_dml).abs().max().item() < 1e-4
+
+            hc_cpu, he_cpu = m_cpu.encode(tok, pair, glob, mask)
+            hc_dml, he_dml = m_dml.encode(tok.to(dml), pair.to(dml), glob.to(dml), mask.to(dml))
+            assert (hc_cpu - hc_dml.cpu()).abs().max().item() < 1e-4
+            assert ((he_cpu - he_dml.cpu()).abs() * mask.unsqueeze(-1)).max().item() < 1e-4
+
+

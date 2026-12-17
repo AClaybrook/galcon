@@ -654,6 +654,18 @@ class GalconGen8Transformer(nn.Module):
                     b1 = min(B, b0 + chunk)
                     eb = self.pair_mlp(pf[b0:b1]).view(b1 - b0, T, T, L, H).permute(3, 0, 4, 1, 2)
                     full_bias[:, b0:b1, :, 1:, 1:] = eb
+            elif pf.device.type == "privateuseone":
+                # DirectML drops non-contiguous 5D column slice writes ([:, :, :, 1:, 0]); build via torch.cat
+                ent_bias = self.pair_mlp(pf).view(B, T, T, L, H).permute(3, 0, 4, 1, 2)
+                dtype = ent_bias.dtype
+                z0 = ent_bias.new_zeros((L, B, H, 1, 1))
+                c2e = self.w_cls_to_ent.to(dtype).view(L, 1, H, 1, 1).expand(L, B, H, 1, T)
+                e2c = self.w_ent_to_cls.to(dtype).view(L, 1, H, 1, 1).expand(L, B, H, T, 1)
+                full_bias = torch.cat([torch.cat([z0, c2e], dim=-1), torch.cat([e2c, ent_bias], dim=-1)], dim=-2)
+                mask_val = -1e4 if dtype == torch.float16 else -1e9
+                pad_f = (1.0 - tok_mask.to(dtype)) * mask_val
+                pad_col = torch.cat([ent_bias.new_zeros((1, B, 1, 1, 1)), pad_f.view(1, B, 1, 1, T)], dim=-1)
+                return full_bias + pad_col
             else:
                 ent_bias = self.pair_mlp(pf).view(B, T, T, L, H).permute(3, 0, 4, 1, 2)  # (L, B, H, T, T)
                 dtype = ent_bias.dtype
@@ -663,10 +675,7 @@ class GalconGen8Transformer(nn.Module):
             full_bias[:, :, :, 1:, 0] = self.w_ent_to_cls.to(dtype).view(L, 1, H, 1)
             if not (tok_mask.device.type == "cpu" and bool(tok_mask.all())):
                 mask_val = -1e4 if dtype == torch.float16 else -1e9
-                if tok_mask.device.type == "privateuseone":
-                    pad_f = (1.0 - tok_mask.to(dtype)) * mask_val
-                    full_bias[:, :, :, :, 1:] = full_bias[:, :, :, :, 1:] + pad_f.view(1, B, 1, 1, T)
-                elif torch.is_grad_enabled():
+                if torch.is_grad_enabled():
                     pad_ent = ~tok_mask
                     full_bias[:, :, :, :, 1:] = full_bias[:, :, :, :, 1:].masked_fill(
                         pad_ent[None, :, None, None, :], mask_val
@@ -679,6 +688,16 @@ class GalconGen8Transformer(nn.Module):
         ent_bias = self.pair_mlp(pf).permute(0, 3, 1, 2)  # (B, H, T, T)
         dtype = ent_bias.dtype
 
+        if pf.device.type == "privateuseone":
+            z0 = ent_bias.new_zeros((B, H, 1, 1))
+            c2e = self.w_cls_to_ent.to(dtype).view(1, H, 1, 1).expand(B, H, 1, T)
+            e2c = self.w_ent_to_cls.to(dtype).view(1, H, 1, 1).expand(B, H, T, 1)
+            full_bias = torch.cat([torch.cat([z0, c2e], dim=-1), torch.cat([e2c, ent_bias], dim=-1)], dim=-2)
+            mask_val = -1e4 if dtype == torch.float16 else -1e9
+            pad_f = (1.0 - tok_mask.to(dtype)) * mask_val
+            pad_col = torch.cat([ent_bias.new_zeros((B, 1, 1, 1)), pad_f.view(B, 1, 1, T)], dim=-1)
+            return full_bias + pad_col
+
         full_bias = ent_bias.new_zeros((B, H, T + 1, T + 1))
         full_bias[:, :, 1:, 1:] = ent_bias
         full_bias[:, :, 0, 1:] = self.w_cls_to_ent.to(dtype).view(1, H, 1)
@@ -686,10 +705,7 @@ class GalconGen8Transformer(nn.Module):
 
         if not (tok_mask.device.type == "cpu" and bool(tok_mask.all())):
             mask_val = -1e4 if dtype == torch.float16 else -1e9
-            if tok_mask.device.type == "privateuseone":
-                pad_f = (1.0 - tok_mask.to(dtype)) * mask_val
-                full_bias[:, :, :, 1:] = full_bias[:, :, :, 1:] + pad_f.view(B, 1, 1, T)
-            elif torch.is_grad_enabled():
+            if torch.is_grad_enabled():
                 pad_ent = ~tok_mask
                 full_bias[:, :, :, 1:] = full_bias[:, :, :, 1:].masked_fill(pad_ent[:, None, None, :], mask_val)
             else:
