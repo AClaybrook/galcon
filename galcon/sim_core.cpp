@@ -1487,6 +1487,31 @@ struct SimState {
         return s;
     }
 
+    int32_t score_by_prod_then_ships(bool alive1, bool alive2) const {
+        auto round2_pos = [](double v) { return std::floor(v * 100.0 + 0.5) / 100.0; };
+        int32_t best_pid = 0;
+        double best_prod = -1.0;
+        double best_ships = -1.0;
+        bool tie = false;
+        const int32_t pids[2] = {1, 2};
+        const bool alive[2] = {alive1, alive2};
+        for (int32_t k = 0; k < 2; ++k) {
+            if (!alive[k]) continue;
+            const int32_t pid = pids[k];
+            const double pr = round2_pos(total_production(pid));
+            const double sh = round2_pos(total_ships(pid));
+            if (pr > best_prod || (pr == best_prod && sh > best_ships)) {
+                best_pid = pid;
+                best_prod = pr;
+                best_ships = sh;
+                tie = false;
+            } else if (pr == best_prod && sh == best_ships) {
+                tie = true;
+            }
+        }
+        return tie ? 0 : best_pid;
+    }
+
     void check_terminal() {
         bool alive1 = false, alive2 = false;
         for (int32_t i = 0; i < n_planets; ++i) {
@@ -1516,17 +1541,7 @@ struct SimState {
         }
         if (tick >= max_ticks) {
             done = 1;
-            const double s1 = total_ships(1);
-            const double s2 = total_ships(2);
-            const double pr1 = total_production(1);
-            const double pr2 = total_production(2);
-            const double sc1 = s1 + 12.0 * (pr1 / prod_divisor);
-            const double sc2 = s2 + 12.0 * (pr2 / prod_divisor);
-            if (std::fabs(sc1 - sc2) < 1e-3) {
-                winner = 0;
-            } else {
-                winner = (sc1 > sc2) ? 1 : 2;
-            }
+            winner = score_by_prod_then_ships(alive1, alive2);
         }
     }
 
@@ -2509,7 +2524,10 @@ double sim_eval_heuristic(const SimState* st, int32_t player, int32_t horizon) {
     }
     const int32_t np = st->n_planets;
     if (np <= 0) return 0.0;
-    const int32_t H = (horizon > 0 && horizon <= 64) ? horizon : 24;
+    const int32_t H_req = (horizon > 0 && horizon <= 64) ? horizon : 24;
+    const int32_t rem_ticks = (st->max_ticks > st->tick) ? (st->max_ticks - st->tick) : H_req;
+    const bool reaches_timeout = (st->max_ticks > 0 && st->tick < st->max_ticks && rem_ticks <= H_req);
+    const int32_t H = (reaches_timeout && rem_ticks > 0) ? rem_ticks : H_req;
     const int32_t opp = (player == 1) ? 2 : 1;
     const double step_dist_raw = st->fleet_speed * st->tick_dt;
     const double step_dist = (step_dist_raw > 1e-6) ? step_dist_raw : 1e-6;
@@ -2619,6 +2637,15 @@ double sim_eval_heuristic(const SimState* st, int32_t player, int32_t horizon) {
     const double fut_ship_adv = (fut_my_ships - fut_en_ships) / fut_ship_denom;
     const double prod_adv = (my_prod - en_prod) / prod_denom;
     const double fut_prod_adv = (fut_my_prod - fut_en_prod) / fut_denom;
+    if (reaches_timeout) {
+        // Projection reaches exact max_ticks timeout: official rule is production-first, ship tiebreak.
+        const double pd = fut_my_prod - fut_en_prod;
+        const double sd = fut_my_ships - fut_en_ships;
+        if (std::fabs(pd) > 0.5) {
+            return std::tanh(2.4 * fut_prod_adv + 0.35 * fut_ship_adv + 0.25 * prod_adv);
+        }
+        return std::tanh(2.0 * fut_ship_adv + 0.40 * ship_adv + 0.30 * fut_prod_adv);
+    }
     const double raw = 0.45 * ship_adv + 0.90 * fut_ship_adv + 0.50 * prod_adv + 1.10 * fut_prod_adv;
     return std::tanh(raw);
 }

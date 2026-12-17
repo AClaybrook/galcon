@@ -1838,6 +1838,24 @@ class GalconSim:
     def total_production(self, player: int) -> float:
         return sum(p.production for p in self.planets.values() if p.owner == player)
 
+    def _score_by_prod_then_ships(self, alive: Sequence[int]) -> int:
+        """Official Galcon timeout scoring: highest total production wins, tiebreak total ships (0.01 rounding), else 0."""
+        best_pid = 0
+        best_prod = -1.0
+        best_ships = -1.0
+        tie = False
+        for pid in sorted(alive):
+            pr = math.floor(self.total_production(pid) * 100.0 + 0.5) / 100.0
+            sh = math.floor(self.total_ships(pid) * 100.0 + 0.5) / 100.0
+            if pr > best_prod or (pr == best_prod and sh > best_ships):
+                best_pid = pid
+                best_prod = pr
+                best_ships = sh
+                tie = False
+            elif pr == best_prod and sh == best_ships:
+                tie = True
+        return 0 if tie else best_pid
+
     def _check_terminal(self) -> None:
         alive = []
         for pid in (1, 2):
@@ -1855,14 +1873,7 @@ class GalconSim:
             return
         if self.tick >= self.max_ticks:
             self.done = True
-            s1, s2 = self.total_ships(1), self.total_ships(2)
-            p1, p2 = self.total_production(1), self.total_production(2)
-            score1 = s1 + 12.0 * (p1 / PRODUCTION_DIVISOR)
-            score2 = s2 + 12.0 * (p2 / PRODUCTION_DIVISOR)
-            if abs(score1 - score2) < 1e-3:
-                self._winner = 0
-            else:
-                self._winner = 1 if score1 > score2 else 2
+            self._winner = self._score_by_prod_then_ships(alive)
 
     def winner(self) -> int:
         return self._winner

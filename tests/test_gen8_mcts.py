@@ -343,3 +343,59 @@ def test_batched_search_root_and_chunked_attn_bias_parity(small_model) -> None:
     assert (ref_ab - fast_ab).abs().max().item() == 0.0
 
 
+def test_official_prod_first_timeout_rule_py_and_cpp():
+    """Verify official Galcon timeout scoring (production-first, ship tiebreak) in Python and C++."""
+    from galcon.sim import GalconSim, Planet
+
+    # Case 1: P1 has higher production (105 vs 100) despite far fewer ships (20 vs 500) -> P1 wins
+    for use_cpp in (False, True):
+        planets = [
+            Planet(id=1, owner=1, ships=20.0, x=80.0, y=100.0, production=105.0, radius=24.0),
+            Planet(id=2, owner=2, ships=500.0, x=320.0, y=100.0, production=100.0, radius=24.0),
+        ]
+        sim = GalconSim(planets, [], width=400.0, height=200.0, max_ticks=1, use_cpp=use_cpp)
+        sim.step({})
+        assert sim.done and sim.winner() == 1, f"use_cpp={use_cpp} got winner={sim.winner()}"
+
+    # Case 2: Equal production (100 vs 100), P2 has more ships (120 vs 100) -> P2 wins
+    for use_cpp in (False, True):
+        planets = [
+            Planet(id=1, owner=1, ships=100.0, x=80.0, y=100.0, production=100.0, radius=24.0),
+            Planet(id=2, owner=2, ships=120.0, x=320.0, y=100.0, production=100.0, radius=24.0),
+        ]
+        sim = GalconSim(planets, [], width=400.0, height=200.0, max_ticks=1, use_cpp=use_cpp)
+        sim.step({})
+        assert sim.done and sim.winner() == 2, f"use_cpp={use_cpp} got winner={sim.winner()}"
+
+    # Case 3: Exact tie in production and ships -> draw (0)
+    for use_cpp in (False, True):
+        planets = [
+            Planet(id=1, owner=1, ships=100.0, x=80.0, y=100.0, production=100.0, radius=24.0),
+            Planet(id=2, owner=2, ships=100.0, x=320.0, y=100.0, production=100.0, radius=24.0),
+        ]
+        sim = GalconSim(planets, [], width=400.0, height=200.0, max_ticks=1, use_cpp=use_cpp)
+        sim.step({})
+        assert sim.done and sim.winner() == 0, f"use_cpp={use_cpp} got winner={sim.winner()}"
+
+
+def test_beam_search_board_aware_root_pct_variants(small_model):
+    """Beam search enables root send-sizing/trim variants on <=16p and keeps >16p untouched."""
+    ag = GalconGen8BeamSearchAgent(model=small_model, device="cpu", search_start_t=0.0, conf_skip_prob=1.0)
+    assert ag.root_pct_variants is True
+    assert ag.root_pct_max_planets == 16
+    assert ag._aug_max_candidates == 10
+
+    sim16 = _board_sim("16", 77)
+    sim20 = _board_sim("20", 77)
+    o16 = ag.act(sim16, 1)
+    o20 = ag.act(sim20, 1)
+    assert isinstance(o16, list) and isinstance(o20, list)
+
+    # On 20p (> root_pct_max_planets=16), default beam must match root_pct_variants=False bit-for-bit
+    ag_off = GalconGen8BeamSearchAgent(
+        model=small_model, device="cpu", search_start_t=0.0, conf_skip_prob=1.0, root_pct_variants=False
+    )
+    assert ag_off.act(sim20, 1) == o20
+
+
+

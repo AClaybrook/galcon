@@ -1018,9 +1018,10 @@ class GalconGen8MCTSAgent(GalconGen8SearchAgent):
             return out_ord, out_acts
 
         seen = {a.sig() for a in out_acts}
+        cap = max(int(self.max_candidates), int(getattr(self, "_aug_max_candidates", self.max_candidates)))
 
         def _try_add(subs: List[Tuple[int, int, np.ndarray]], rel_lp: float) -> None:
-            if len(out_ord) >= self.max_candidates:
+            if len(out_ord) >= cap:
                 return
             ords = decode_gen8_suborders_to_orders(sim, enc, subs)
             if not ords:
@@ -1250,6 +1251,9 @@ class GalconGen8BeamSearchAgent(GalconGen8MCTSAgent):
         override_margin: float = 0.025,
         early_stop_margin: float = 0.25,
         decided_value: float = 0.92,
+        root_pct_variants: bool = True,
+        root_pct_max_planets: int = 16,
+        root_pct_max_candidates: int = 10,
         **kwargs: Any,
     ) -> None:
         kwargs.setdefault("v3_above_planets", 0)
@@ -1260,6 +1264,7 @@ class GalconGen8BeamSearchAgent(GalconGen8MCTSAgent):
             override_margin=override_margin,
             early_stop_margin=early_stop_margin,
             decided_value=decided_value,
+            root_pct_variants=bool(root_pct_variants),
             **kwargs,
         )
         self.beam_k = max(2, int(beam_k))
@@ -1273,6 +1278,8 @@ class GalconGen8BeamSearchAgent(GalconGen8MCTSAgent):
         self.root_op_k = max(1, int(root_op_k))
         self.opp_worst_weight = float(opp_worst_weight)
         self.mid_weight = float(mid_weight)
+        self.root_pct_max_planets = max(0, int(root_pct_max_planets))
+        self._aug_max_candidates = max(int(self.max_candidates), int(root_pct_max_candidates))
 
     def _rollout_step_policy(
         self,
@@ -1429,6 +1436,8 @@ class GalconGen8BeamSearchAgent(GalconGen8MCTSAgent):
         opp = 3 - player
         mp = max(1, len(enc.planet_ids))
         net = ctx["net"]
+        if self.root_pct_variants and (self.root_pct_max_planets == 0 or mp <= self.root_pct_max_planets):
+            ordered, _ = self._augment_root_candidates(sim, enc, ordered, ctx.get("ar_subs"), mp)
 
         # Stage 1: exact Search v3 1-ply screen over all root candidates
         horizon1 = self.rollout_horizon_open if match_t < self.opening_swap_t else self.rollout_horizon_mid
