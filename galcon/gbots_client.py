@@ -254,7 +254,7 @@ BOT_ALIASES: Dict[str, tuple[str, Optional[str], str]] = {
     "gen8_search": ("gen8_search", "checkpoints/galcon_gen8_pure.pt", "Gen 8 opening-aware C++ batch lookahead + adaptive 2-ply tiebreak search"),
     "gen8_mcts": ("gen8_mcts", "checkpoints/galcon_gen8_pure.pt", "Gen 8 Search v4/v5: board-size-aware batched PUCT over macro actions (24 sims; Search v3 above 20 planets)"),
     "gen8_beam": ("gen8_beam", "checkpoints/galcon_gen8_pure.pt", "Gen 8 Matched-Horizon Progressive 4-Ply Reactive Beam Search (top-4->2, 2-tick reactive plies, symmetric top-2 opponent replies)"),
-    "hydra": ("gen8", "checkpoints/galcon_gen8_pure.pt", "Hydra (Gen 8.7d 6L/D=128 soup3): 100% pure self-play multi-target relational transformer"),
+    "hydra": ("gen8", "checkpoints/galcon_gen8_pure.pt", "Hydra (Gen 8.7d 6L/D=128 soup8): 100% pure self-play multi-target relational transformer"),
     "hydra_pure": ("gen8", "checkpoints/galcon_gen8_pure.pt", "Hydra Pure: zero-search multi-target relational transformer"),
     "hydra_search": ("gen8_search", "checkpoints/galcon_gen8_pure.pt", "Hydra Search v3: opening-aware C++ batch lookahead + adaptive 2-ply tiebreak search"),
     "hydra_mcts": ("gen8_mcts", "checkpoints/galcon_gen8_pure.pt", "Hydra Search v4/v5: board-size-aware batched PUCT MCTS (24 sims <=20p; Search v3 >20p)"),
