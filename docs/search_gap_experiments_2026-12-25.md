@@ -5,7 +5,8 @@ still the best bot. All results are Preliminary.
 
 Games are seat-paired in esparano's arena sim (upstream 80e503b) against `gz_1.0.0_pure` and `wafflenn_ce1b`. Elo is
 relative to the named baseline, with a 95% CI paired over seeds. Outside bots were used for evaluation only. Every
-game is in `docs/data/search_gap_2026-12-25.csv`; the prototype search and test scripts were not kept in the repo.
+game is in `docs/data/search_gap_2026-12-25.csv`; the prototype search
+is `docs/prototypes/sampled_tree_search.py`. The match and hybrid-bot scripts were not kept.
 
 ## 1. The gap is in policy plus search, not the value head
 
