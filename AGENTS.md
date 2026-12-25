@@ -7,7 +7,7 @@ esparano's frozen `galcon-bot-arena` ladders (clone into `external/galcon-bot-ar
 
 ## Current Handoff
 
-Snapshot, Dec 22 2026. Overwrite it, don't append.
+Snapshot, Dec 25 2026. Overwrite it, don't append.
 
 - **Champion:** soup3, the average of Gen 8.7d b5+b6+b7 (6L/128d), in `checkpoints/galcon_gen8_pure.pt`
   (sha256 dbe1d05a30bd…, #109). Play it with `hydra_beam` (#111).
@@ -15,6 +15,9 @@ Snapshot, Dec 22 2026. Overwrite it, don't append.
     soup4, which also had none, collapsed at lr 4e-5 with aux on. Resume the trainer state, or use a lower lr.
 - **No-training ideas tried on Dec 22:** checkpoint averaging, deeper search and wider search gave no confirmed gain. Read
   `docs/no_training_experiments_2026-12-22.md` before retrying any of them.
+- **Search gap, Dec 25 (CPU only):** no confirmed gain. Our plain policy is close to galconzero's; its lead comes from
+  search with a policy that suits it. Next idea: use the sampled tree search as the ExIt teacher, trained towards visit
+  counts. Read `docs/search_gap_experiments_2026-12-25.md` before more search or cut-off tuning.
 - **Judge candidates against outside bots,** not only our own champion. Late 8.7d blends beat soup3 head-to-head but
   not the outside bots.
 - **soup4 (previous champion) vs wafflenn_av1_s5** (arena sim, 200 games per board, seeds 90000+, not seat-paired):
